@@ -291,13 +291,21 @@ fn run_single_job(
     let mut n_steps = 0usize;
     let mut tool_call_count = 0usize;
     let mut finish_reason: &'static str = "length";
+    let mut decoder = tok.decode_stream(false);
 
     let mut check_stop_and_emit = |tid: u32| -> bool {
         let is_end = tid == TOK_EOS || tid == TOK_EOT;
         let piece = if is_end {
             String::new()
         } else {
-            tok.decode(&[tid], false).unwrap_or_default()
+            match decoder.step(tid) {
+                Ok(Some(text)) => text,
+                Ok(None) => return false,
+                Err(e) => {
+                    let _ = job.tx.send(StreamEvent::Error(e.to_string()));
+                    return true;
+                }
+            }
         };
         let d = parser.push(tid, &piece);
         if !d.content.is_empty() {
@@ -488,7 +496,7 @@ fn run_single_job(
                         block_start,
                         job.params.temperature,
                         job.params.seed,
-                        0.25,
+                        0.36,
                     )
                 };
                 let v_out = eng.forward_tree16(&tree.tokens, &tree.depths, &tree.masks)?;

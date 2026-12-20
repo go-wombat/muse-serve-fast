@@ -405,10 +405,10 @@ impl MgxEngine {
                 ],
             )
         } else if m <= 16 {
-            // Wave-5A verified optimal SM86 3-stage cp.async + coalesced sc_off_gm dispatch:
-            // BN=64 for wide mlp_gu (N>=8192: 4.80ms = 743 GB/s), BN=32 for qkvg/o_proj/mlp_dn (2.67ms)!
+            // On dual 5060 Ti, Verify-16 also benefits from BN=64 on narrow projections.
+            // Smaller batches keep the wide-MLP-only dispatch.
             // Wave-5D: m == 32 falls through to BM=32 BN=64 `gemm_fq4_i8_mma_prefill` (single weight read!)
-            let (kern, bn, blk) = if mat.n >= 8192 {
+            let (kern, bn, blk) = if m == 16 || mat.n >= 8192 {
                 (rs.k.gemm_fq4_i8_mma_bn64, 64u32, 128u32)
             } else {
                 (rs.k.gemm_fq4_i8_mma, 32u32, 128u32)
@@ -1037,7 +1037,7 @@ impl MgxEngine {
             return if seq_len < 1024 { 1 } else { 4 };
         }
         if m == 16 {
-            return if seq_len < 512 { 1 } else { 4 };
+            return if seq_len < 512 { 1 } else { 6 };
         }
         if seq_len < 128 {
             1

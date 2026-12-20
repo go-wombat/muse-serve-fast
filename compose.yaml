@@ -1,0 +1,48 @@
+services:
+  muse:
+    image: ideo-dev:2
+    pull_policy: never
+    restart: unless-stopped
+    user: "1000:1000"
+    gpus: all
+    read_only: true
+    tmpfs:
+      - /tmp:rw,size=256m
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ports:
+      - "192.168.1.195:8891:8080"
+    volumes:
+      - ./target/release/mgx:/mgx:ro
+      - /home/inlanger/models/muse-mgx/muse-glimmer-1.5-30b-int4.mgx:/models/target.mgx:ro
+      - /home/inlanger/models/muse-mgx/muse-glimmer-1.5-30b-dflash2-int4.mgx:/models/draft.mgx:ro
+    environment:
+      HOME: /tmp
+      RAYON_NUM_THREADS: "10"
+      MGX_PP2_PREFILL: "0"
+    entrypoint: ["/mgx"]
+    command:
+      - serve
+      - --model
+      - /models/target.mgx
+      - --draft
+      - /models/draft.mgx
+      - --model-name
+      - muse-glimmer-1.5-30b
+      - --topology
+      - tp2
+      - --ctx
+      - "32768"
+      - --effort
+      - high
+      - --spec-mode
+      - ze
+      - --burst-edit
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+networks:
+  default:
+    name: strata_default
+    external: true
