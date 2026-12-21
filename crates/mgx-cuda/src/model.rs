@@ -15,7 +15,7 @@ use mgx_core::{HostEmbedTable, MgxFile, MuseGlimmerConfig};
 use std::collections::HashMap;
 
 use crate::dflash2::{DFlash2Engine, DraftBlockResult, DFLASH_NUM_SLOTS, DFLASH_TAPS};
-use crate::gpu::{Arg, Buf, Gpu, GraphExec, HostBuf, Kernel};
+use crate::gpu::{Arg, Buf, Event, Gpu, GraphExec, HostBuf, Kernel};
 use crate::handoff::{
     Topology, Tp2Exchange, MAX_EXCHANGE_TOKENS, SLOT_SC_OFFSET, SYNC_SLOT_LM_HEAD, SYNC_SLOT_PP_FINAL_XQ,
     SYNC_SLOT_PP_MB0, TOPK_EXCHANGE,
@@ -263,6 +263,22 @@ struct RankState {
     kv: RankKv,
     pp_peer_kv: Option<RankKv>,
     s: RankScratch,
+    attn_rx: Option<(Event, Event)>,
+}
+
+impl Drop for RankState {
+    fn drop(&mut self) {
+        if let Some((start, done)) = self.attn_rx {
+            self.gpu.destroy_event(start);
+            self.gpu.destroy_event(done);
+        }
+    }
+}
+
+enum Projection {
+    Local,
+    Published,
+    Receiving(Event),
 }
 
 pub struct MgxEngine {
@@ -324,7 +340,8 @@ impl MgxEngine {
                 kv_tot as f64 / 1e9,
                 (w.vram_bytes + kv_tot) as f64 / 1e9
             );
-            ranks.push(RankState { gpu, k, w, kv, pp_peer_kv, s });
+            let attn_rx = if r == 1 { Some((gpu.event()?, gpu.event()?)) } else { None };
+            ranks.push(RankState { gpu, k, w, kv, pp_peer_kv, s, attn_rx });
         }
 
         ranks[0].gpu.bind();
@@ -377,17 +394,34 @@ impl MgxEngine {
         self.pp_synced = 0;
     }
 
-    fn launch_mlp_down(
+    fn launch_tp_projection(
         rs: &RankState,
         mat: &Fq4Matrix,
         m: usize,
         ex: Option<&Tp2Exchange>,
         mode: u8,
-    ) -> Result<bool> {
-        // Only the long down projection hides enough transfer time to justify fusion.
+        sync_slot: usize,
+        flag_val: u32,
+    ) -> Result<Projection> {
         if let Some(ex) = ex.filter(|_| m == 16 && mode == 2 && mat.n % 64 == 0) {
-            // The MLP exchange always uses the odd slot (2 * layer + 1).
-            let buf = if rs.w.rank == 0 { ex.buf_g0_to_g1(1) } else { ex.buf_g1_to_g0(1) };
+            let ping = sync_slot & 1;
+            let bytes = m * mat.n;
+            // Even slots carry attention. Rank 1 can reuse the merged attention
+            // scratch to receive rank 0's packed Q8 rows during its own projection.
+            if let (0, Some((start, done))) = (ping, rs.attn_rx) {
+                let src = ex.payload_buf.host_ptr().wrapping_add(crate::handoff::OFF_BUF_G0_TO_G1);
+                let len = bytes + bytes / 16; // one fp16 scale per 32 values
+                debug_assert!(len <= rs.s.part_o.bytes);
+                rs.gpu.record(start, false)?;
+                rs.gpu.wait_event(start, true)?;
+                rs.gpu.wait_value_side(ex.flag_g0_to_g1(sync_slot * 4), flag_val)?;
+                rs.gpu.htod_ptr_side(rs.s.part_o.ptr, src, len)?;
+                rs.gpu.record(done, true)?;
+                Self::launch_fq4_linear(rs, mat, rs.s.partial_h.ptr, m)?;
+                return Ok(Projection::Receiving(done));
+            }
+            let buf = if rs.w.rank == 0 { ex.buf_g0_to_g1(ping) } else { ex.buf_g1_to_g0(ping) };
+            let sc_offset = if ping == 0 { bytes } else { SLOT_SC_OFFSET };
             rs.gpu.launch(
                 rs.k.gemm_fq4_i8_mma_bn64_q8,
                 ((mat.n / 64) as u32, 1, 1),
@@ -404,13 +438,13 @@ impl MgxEngine {
                     Arg::I(mat.n as i32),
                     Arg::I(mat.k as i32),
                     Arg::P(buf),
-                    Arg::P(buf + SLOT_SC_OFFSET as u64),
+                    Arg::P(buf + sc_offset as u64),
                 ],
             )?;
-            return Ok(true);
+            return Ok(Projection::Published);
         }
         Self::launch_fq4_linear(rs, mat, rs.s.partial_h.ptr, m)?;
-        Ok(false)
+        Ok(Projection::Local)
     }
 
     fn launch_fq4_linear(rs: &RankState, mat: &Fq4Matrix, out_ptr: u64, m: usize) -> Result<()> {
@@ -732,7 +766,7 @@ impl MgxEngine {
             )?;
 
             // Row-parallel o_proj -> Fused AllReduce + PostAttnNorm + Residual + PreFFNNorm + INT8 Quant!
-            Self::launch_fq4_linear(rs, &lw.o_proj, rs.s.partial_h.ptr, m)?;
+            let output = Self::launch_tp_projection(rs, &lw.o_proj, m, ex, attn_wc_mode, l * 2, flag_val)?;
             Self::tp2_allreduce_postnorm_fused(
                 rs,
                 ex,
@@ -745,7 +779,7 @@ impl MgxEngine {
                 l * 2,
                 flag_val,
                 attn_wc_mode,
-                false,
+                output,
                 false,
             )?;
 
@@ -764,7 +798,7 @@ impl MgxEngine {
                     Arg::I(i_loc as i32),
                 ],
             )?;
-            let published = Self::launch_mlp_down(rs, &lw.mlp_dn, m, ex, mlp_wc_mode)?;
+            let output = Self::launch_tp_projection(rs, &lw.mlp_dn, m, ex, mlp_wc_mode, l * 2 + 1, flag_val)?;
 
             // Fused AllReduce + PostFFNNorm + Residual + NEXT Layer input_norm (or final_norm!) + INT8 Quant!
             let (next_norm_ptr, quant_last_only) = if l + 1 < n_layers {
@@ -786,7 +820,7 @@ impl MgxEngine {
                 l * 2 + 1,
                 flag_val,
                 mlp_wc_mode,
-                published,
+                output,
                 quant_last_only,
             )?;
         }
@@ -976,7 +1010,7 @@ impl MgxEngine {
         sync_slot: usize,
         flag_val: u32,
         wc_mode: u8, // 1 = BF16 WC, 2 = Q8_0 WC, 4 = Q4_0 WC
-        published: bool,
+        output: Projection,
         quant_last_only: bool,
     ) -> Result<()> {
         let (peer_bf16, peer_qs, peer_sc, peer_mode) = if let Some(ex) = ex {
@@ -1011,7 +1045,7 @@ impl MgxEngine {
                         Arg::I(h as i32),
                     ],
                 )?;
-            } else if wc_mode == 2 && !published {
+            } else if wc_mode == 2 && !matches!(output, Projection::Published) {
                 rs.gpu.launch(
                     rs.k.tp2_publish_q8_wc,
                     (((h * m) as u32).div_ceil(1024), 1, 1),
@@ -1036,13 +1070,18 @@ impl MgxEngine {
                 )?;
             }
             rs.gpu.write_value(my_flag, flag_val)?;
-            rs.gpu.wait_value(peer_flag, flag_val)?;
-            if wc_mode == 4 {
-                (0u64, peer_buf, peer_buf + SLOT_SC_OFFSET as u64, 4i32)
-            } else if wc_mode == 2 {
-                (0u64, peer_buf, peer_buf + SLOT_SC_OFFSET as u64, 2i32)
+            if let Projection::Receiving(done) = output {
+                rs.gpu.wait_event(done, false)?;
+                (0u64, rs.s.part_o.ptr, rs.s.part_o.ptr + (m * h) as u64, 2i32)
             } else {
-                (peer_buf, 0u64, 0u64, 1i32)
+                rs.gpu.wait_value(peer_flag, flag_val)?;
+                if wc_mode == 4 {
+                    (0u64, peer_buf, peer_buf + SLOT_SC_OFFSET as u64, 4i32)
+                } else if wc_mode == 2 {
+                    (0u64, peer_buf, peer_buf + SLOT_SC_OFFSET as u64, 2i32)
+                } else {
+                    (peer_buf, 0u64, 0u64, 1i32)
+                }
             }
         } else {
             (0u64, 0u64, 0u64, 0i32)
@@ -2335,11 +2374,11 @@ impl MgxEngine {
                     Arg::I(n_q as i32), Arg::I(n_kv as i32), Arg::I(layer_splits as i32),
                 ])?;
                 rec(&mut ei)?; // 3: attn_merge_q
-                Self::launch_fq4_linear(rs, &lw.o_proj, rs.s.partial_h.ptr, m)?;
+                let output = Self::launch_tp_projection(rs, &lw.o_proj, m, ex, attn_wc_mode, l * 2, flag_val)?;
                 rec(&mut ei)?; // 4: o_proj
                 Self::tp2_allreduce_postnorm_fused(
                     rs, ex, lw.post_attn_norm.ptr, lw.pre_ffn_norm.ptr, m, h,
-                    cfg.post_norm_eps, cfg.rms_norm_eps, l * 2, flag_val, attn_wc_mode, false, false,
+                    cfg.post_norm_eps, cfg.rms_norm_eps, l * 2, flag_val, attn_wc_mode, output, false,
                 )?;
                 rec(&mut ei)?; // 5: tp2_attn_fused
                 Self::launch_fq4_linear(rs, &lw.mlp_gu, rs.s.mlp_gu.ptr, m)?;
@@ -2349,7 +2388,7 @@ impl MgxEngine {
                     Arg::P(rs.s.x_gsum.ptr), Arg::I(i_loc as i32),
                 ])?;
                 rec(&mut ei)?; // 7: swiglu
-                let published = Self::launch_mlp_down(rs, &lw.mlp_dn, m, ex, mlp_wc_mode)?;
+                let output = Self::launch_tp_projection(rs, &lw.mlp_dn, m, ex, mlp_wc_mode, l * 2 + 1, flag_val)?;
                 rec(&mut ei)?; // 8: mlp_dn
                 let (next_norm_ptr, quant_last_only) = if l + 1 < n_layers {
                     (rs.w.layers[l + 1].input_norm.ptr, false)
@@ -2358,7 +2397,7 @@ impl MgxEngine {
                 };
                 Self::tp2_allreduce_postnorm_fused(
                     rs, ex, lw.post_ffn_norm.ptr, next_norm_ptr, m, h,
-                    cfg.post_norm_eps, cfg.rms_norm_eps, l * 2 + 1, flag_val, mlp_wc_mode, published, quant_last_only,
+                    cfg.post_norm_eps, cfg.rms_norm_eps, l * 2 + 1, flag_val, mlp_wc_mode, output, quant_last_only,
                 )?;
                 rec(&mut ei)?; // 9: tp2_mlp_fused
             }
