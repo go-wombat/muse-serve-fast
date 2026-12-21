@@ -1011,14 +1011,14 @@ impl MgxEngine {
             } else if wc_mode == 2 && !published {
                 rs.gpu.launch(
                     rs.k.tp2_publish_q8_wc,
-                    ((h as u32).div_ceil(256), m as u32, 1),
-                    256,
+                    (((h * m) as u32).div_ceil(1024), 1, 1),
+                    128,
                     0,
                     &[
                         Arg::P(rs.s.partial_h.ptr),
                         Arg::P(my_buf),
                         Arg::P(my_buf + SLOT_SC_OFFSET as u64),
-                        Arg::I(h as i32),
+                        Arg::I((h * m) as i32),
                     ],
                 )?;
             } else if wc_mode == 1 {

@@ -337,8 +337,8 @@ extern "C" __global__ void gemm_fq4_i8_mma_bn16(
 }
 
 // Wave-5A Verify SM86 INT8 Tensor Core GEMM (BM=16, BN=64, BK=256) for wide N >= 8192 (mlp_gu!)
-// 3-stage cp.async + 1 __syncthreads()/group + coalesced sc_off_gm via cp.async!
-// 13.0 KB A + 27.6 KB W + 0.8 KB so = 41.4 KB smem -> 2 CTAs/SM, 2 full groups in flight!
+// Double-buffer the main tiles. A third stage on the Q8 path staggers PCIe writes
+// across two waves of CTAs on the RTX 5060 Ti.
 // Grid: (ceil(N / 64), ceil(M / 16)), Block: 128
 template<bool PUBLISH>
 __device__ __forceinline__ void fq4_bn64(
@@ -363,17 +363,16 @@ __device__ __forceinline__ void fq4_bn64(
     int n_groups = K >> 8;
     size_t row_words = (size_t)(K >> 3);
 
-    __shared__ __align__(16) int32_t s_A[3][16][68];
-    __shared__ __align__(16) uint32_t s_W[3][64][36];
-    __shared__ __align__(16) half2 s_so[3][64];
+    constexpr int stages = PUBLISH ? 3 : 2;
+    __shared__ __align__(16) int32_t s_A[stages][16][68];
+    __shared__ __align__(16) uint32_t s_W[stages][64][32];
+    __shared__ __align__(16) half2 s_so[stages][64];
 
     int wn0 = wid * 16;
     int wn1 = wid * 16 + 8;
     float a00 = 0.0f, a01 = 0.0f, a02 = 0.0f, a03 = 0.0f;
     float a10 = 0.0f, a11 = 0.0f, a12 = 0.0f, a13 = 0.0f;
 
-    int shift = (tid & 1) << 2;
-    int w_sub = tid >> 1;
     int w_lane_c = threadIdx.x & 7;
     int w_lane_r = threadIdx.x >> 3;
 
@@ -392,7 +391,8 @@ __device__ __forceinline__ void fq4_bn64(
             int rn = wave * 16 + w_lane_r;
             int gn = n_cta + rn;
             const void* src = (gn < N) ? (const void*)(qw + (size_t)gn * row_words + (g << 5) + (w_lane_c << 2)) : (const void*)qw;
-            cp_async_16(&s_W[stage][rn][w_lane_c * 4], src, gn < N);
+            // Swizzle 16-byte segments so each eight-row MMA tile spans all 32 banks.
+            cp_async_16(&s_W[stage][rn][(w_lane_c ^ (rn & 7)) * 4], src, gn < N);
         }
         if (threadIdx.x < 16) {
             int gn4 = n_cta + (threadIdx.x << 2);
@@ -409,38 +409,33 @@ __device__ __forceinline__ void fq4_bn64(
     int gm8 = gm0 + 8;
 
     for (int g = 0; g < n_groups; g++) {
-        int cur = g % 3;
+        int cur = g % stages;
         if (g + 1 < n_groups) {
             cp_async_wait<1>();
         } else {
             cp_async_wait<0>();
         }
         __syncthreads();
-
-        if (g + 2 < n_groups) {
-            issue_stage((g + 2) % 3, g + 2);
+        if constexpr (PUBLISH) {
+            if (g + 2 < n_groups) issue_stage((g + 2) % stages, g + 2);
         }
 
         int c00 = 0, c01 = 0, c02 = 0, c03 = 0;
         int c10 = 0, c11 = 0, c12 = 0, c13 = 0;
         #pragma unroll
         for (int ks = 0; ks < 8; ks++) {
-            int k_i32 = ks * 8 + tid;
-            int ma0 = s_A[cur][gid][k_i32];
-            int ma1 = s_A[cur][gid + 8][k_i32];
-            int ma2 = s_A[cur][gid][k_i32 + 4];
-            int ma3 = s_A[cur][gid + 8][k_i32 + 4];
-
-            int kw = ks * 4;
-            uint32_t w00 = s_W[cur][wn0 + gid][kw + w_sub];
-            uint32_t w01 = s_W[cur][wn0 + gid][kw + 2 + w_sub];
-            int b00 = (int)((w00 >> shift) & 0x0F0F0F0Fu);
-            int b01 = (int)((w01 >> shift) & 0x0F0F0F0Fu);
-
-            uint32_t w10 = s_W[cur][wn1 + gid][kw + w_sub];
-            uint32_t w11 = s_W[cur][wn1 + gid][kw + 2 + w_sub];
-            int b10 = (int)((w10 >> shift) & 0x0F0F0F0Fu);
-            int b11 = (int)((w11 >> shift) & 0x0F0F0F0Fu);
+            // Each packed word contains four low weights and the next four high.
+            // Use the same K permutation for the activation and weight fragments.
+            int k_i32 = ks * 8 + tid * 2;
+            int2 lo = *reinterpret_cast<const int2*>(&s_A[cur][gid][k_i32]);
+            int2 hi = *reinterpret_cast<const int2*>(&s_A[cur][gid + 8][k_i32]);
+            int ma0 = lo.x, ma1 = hi.x, ma2 = lo.y, ma3 = hi.y;
+            uint32_t w0 = s_W[cur][wn0 + gid][(ks ^ gid) * 4 + tid];
+            uint32_t w1 = s_W[cur][wn1 + gid][(ks ^ gid) * 4 + tid];
+            int b00 = w0 & 0x0F0F0F0Fu;
+            int b01 = (w0 >> 4) & 0x0F0F0F0Fu;
+            int b10 = w1 & 0x0F0F0F0Fu;
+            int b11 = (w1 >> 4) & 0x0F0F0F0Fu;
 
             asm volatile(
                 "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
@@ -460,13 +455,18 @@ __device__ __forceinline__ void fq4_bn64(
         float gs8 = (gm8 < M) ? __ldg(&x_gsum[(size_t)gm8 * n_groups + g]) : 0.0f;
         float2 f00 = __half22float2(s_so[cur][wn0 + 2 * tid]);
         float2 f01 = __half22float2(s_so[cur][wn0 + 2 * tid + 1]);
+        float2 f10 = __half22float2(s_so[cur][wn1 + 2 * tid]);
+        float2 f11 = __half22float2(s_so[cur][wn1 + 2 * tid + 1]);
+        // All fragments are in registers before the shared slot is reused.
+        if (!PUBLISH && g + 2 < n_groups) {
+            __syncthreads();
+            issue_stage(cur, g + 2);
+        }
         a00 = __fmaf_rn(f00.x, __fmaf_rn(f00.y, gs0, (float)c00), a00);
         a01 = __fmaf_rn(f01.x, __fmaf_rn(f01.y, gs0, (float)c01), a01);
         a02 = __fmaf_rn(f00.x, __fmaf_rn(f00.y, gs8, (float)c02), a02);
         a03 = __fmaf_rn(f01.x, __fmaf_rn(f01.y, gs8, (float)c03), a03);
 
-        float2 f10 = __half22float2(s_so[cur][wn1 + 2 * tid]);
-        float2 f11 = __half22float2(s_so[cur][wn1 + 2 * tid + 1]);
         a10 = __fmaf_rn(f10.x, __fmaf_rn(f10.y, gs0, (float)c10), a10);
         a11 = __fmaf_rn(f11.x, __fmaf_rn(f11.y, gs0, (float)c11), a11);
         a12 = __fmaf_rn(f10.x, __fmaf_rn(f10.y, gs8, (float)c12), a12);
@@ -500,20 +500,8 @@ __device__ __forceinline__ void fq4_bn64(
         int part = threadIdx.x & 7;
         uint4 v = reinterpret_cast<const uint4*>(tile[row])[part];
         reinterpret_cast<uint4*>(y + row * N + n_cta)[part] = v;
-        const uint16_t* p = reinterpret_cast<const uint16_t*>(&v);
-        float mx = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < 8; j++) mx = fmaxf(mx, fabsf(bf16_to_f32(p[j])));
-        mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 2));
-        mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 1));
-        half sc = __float2half(fmaxf(mx, 1e-12f) / 127.0f);
-        float inv = 1.0f / fmaxf(__half2float(sc), 1e-12f);
-        uint2 packed;
-        #pragma unroll
-        for (int j = 0; j < 8; j++) {
-            int q = __float2int_rn(bf16_to_f32(p[j]) * inv);
-            reinterpret_cast<int8_t*>(&packed)[j] = (int8_t)max(-127, min(127, q));
-        }
+        half sc;
+        uint2 packed = pack_q8x8(v, sc);
         // The stream's default cuStreamWriteValue32 fence precedes the peer signal.
         reinterpret_cast<uint2*>(peer_qs + row * N + n_cta)[part] = packed;
         if ((part & 3) == 0) peer_sc[(row * N + n_cta) / 32 + part / 4] = sc;
@@ -1130,10 +1118,7 @@ extern "C" __global__ void __launch_bounds__(128, 3) lm_head_fq4_i8_mma_bn64_top
 // ============================================================================
 // Wave-3 High-Intensity Prefill SM86 INT8 Tensor Core GEMM (BM=64, BN=64, BK=256)
 // 8 warps/CTA (256 threads): 4x2 warp grid -> each warp handles 16 M x 32 N (4 n8 tiles!)
-// Halves global weight traffic vs BM=32! 2-stage cp.async (52.7 KB smem -> set dynamic/static smem!)
-// Actually 1-stage cp.async? Wait: static smem limit is 48 KB!
-// Keep within 48 KB static smem: 1 stage A[64][68] (17.4 KB) + 2 stages W[2][64][36] (18.4 KB) = 36 KB!
-// -> 2 CTAs/SM (16 warps/SM) AND 2x less W global traffic!
+// One activation tile and two swizzled weight tiles use 33 KiB, plus scales and sums.
 // Grid: (ceil(N / 64), ceil(M / 64)), Block: 256 (8 warps)
 // ============================================================================
 extern "C" __global__ void __launch_bounds__(256, 2) gemm_fq4_i8_mma_prefill64(
@@ -1156,12 +1141,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) gemm_fq4_i8_mma_prefill64(
     int n_groups = K >> 8;
     size_t row_words = (size_t)(K >> 3);
 
-    // 2 stages A (34.8 KB) would exceed 48 KB static smem, so 1 stage A (17.4 KB) + 2 stages W (18.4 KB) = 36.2 KB!
-    // Wait: use 2-stage for BOTH inside 48 KB by using BM=64, BN=64 with 2-stage W + 1-stage A? Even cleaner:
-    // A[64, 68] = 17,408 B + W[64, 36] = 9,216 B -> 26,624 B per stage -> 1 stage fits 3 CTAs/SM,
-    // or double-buffered with BK=128 (half-group)! Keep BK=256 with 2-stage W (18.4 KB) + 1-stage A (17.4 KB) = 35.8 KB!
     __shared__ __align__(16) int32_t s_A[64][68];
-    __shared__ __align__(16) uint32_t s_W[2][64][36];
+    __shared__ __align__(16) uint32_t s_W[2][64][32];
     __shared__ float s_gsum[64];
     __shared__ __align__(16) half2 s_so[2][64];
 
@@ -1174,8 +1155,6 @@ extern "C" __global__ void __launch_bounds__(256, 2) gemm_fq4_i8_mma_prefill64(
         #pragma unroll
         for (int r = 0; r < 4; r++) acc[ni][r] = 0.0f;
 
-    int shift = (tid & 1) << 2;
-    int w_sub = tid >> 1;
     int w_lane_c = threadIdx.x & 7;  // 0..7
     int w_lane_r = threadIdx.x >> 3; // 0..31 (2 waves of 32 rows = 64 rows!)
     int a_lane_c = threadIdx.x & 15; // 0..15
@@ -1187,7 +1166,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) gemm_fq4_i8_mma_prefill64(
             int rn = wave * 32 + w_lane_r;
             int gn = n_cta + rn;
             const void* src = (gn < N) ? (const void*)(qw + (size_t)gn * row_words + (g << 5) + (w_lane_c << 2)) : (const void*)qw;
-            cp_async_16(&s_W[stage][rn][w_lane_c * 4], src, gn < N);
+            cp_async_16(&s_W[stage][rn][(w_lane_c ^ (rn & 7)) * 4], src, gn < N);
         }
         if (threadIdx.x < 16) {
             int gn4 = n_cta + (threadIdx.x << 2);
@@ -1234,19 +1213,17 @@ extern "C" __global__ void __launch_bounds__(256, 2) gemm_fq4_i8_mma_prefill64(
         int mr = wm * 16 + gid;
         #pragma unroll
         for (int ks = 0; ks < 8; ks++) {
-            int k_i32 = ks * 8 + tid;
-            int ma0 = s_A[mr][k_i32];
-            int ma1 = s_A[mr + 8][k_i32];
-            int ma2 = s_A[mr][k_i32 + 4];
-            int ma3 = s_A[mr + 8][k_i32 + 4];
-            int kw = ks * 4;
+            int k_i32 = ks * 8 + tid * 2;
+            int2 lo = *reinterpret_cast<const int2*>(&s_A[mr][k_i32]);
+            int2 hi = *reinterpret_cast<const int2*>(&s_A[mr + 8][k_i32]);
+            int ma0 = lo.x, ma1 = hi.x, ma2 = lo.y, ma3 = hi.y;
+            int kw = (ks ^ gid) * 4;
             #pragma unroll
             for (int ni = 0; ni < 4; ni++) {
                 int nr = wn + ni * 8 + gid;
-                uint32_t w0 = s_W[cur][nr][kw + w_sub];
-                uint32_t w1 = s_W[cur][nr][kw + 2 + w_sub];
-                int b0 = (int)((w0 >> shift) & 0x0F0F0F0Fu);
-                int b1 = (int)((w1 >> shift) & 0x0F0F0F0Fu);
+                uint32_t w = s_W[cur][nr][kw + tid];
+                int b0 = w & 0x0F0F0F0Fu;
+                int b1 = (w >> 4) & 0x0F0F0F0Fu;
                 asm volatile(
                     "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
                     "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
@@ -1291,7 +1268,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) gemm_fq4_i8_mma_prefill64(
 }
 
 // Wave-2 Prefill SM86 INT8 Tensor Core GEMM (BM=32, BN=64, BK=256)
-// 2-stage cp.async pipeline + ZERO bank conflicts (+4 padding), 36.4 KB smem -> 2 CTAs/SM!
+// Two cp.async stages. Each weight row uses the same XOR layout as Verify-16.
 // 4 warps/CTA: each warp handles 32 M x 16 N (2 m16 x 2 n8 = 4 MMAs/ks, 32 MMAs/group).
 // Grid: (ceil(N / 64), ceil(M / 32)), Block: 128
 extern "C" __global__ void gemm_fq4_i8_mma_prefill(
@@ -1314,9 +1291,8 @@ extern "C" __global__ void gemm_fq4_i8_mma_prefill(
     int n_groups = K >> 8;
     size_t row_words = (size_t)(K >> 3);
 
-    // 2 stages: 17.4 KB A + 18.4 KB W = 36.4 KB smem!
     __shared__ __align__(16) int32_t s_A[2][32][68];
-    __shared__ __align__(16) uint32_t s_W[2][64][36];
+    __shared__ __align__(16) uint32_t s_W[2][64][32];
     __shared__ float s_gsum[2][32];
     __shared__ __align__(16) half2 s_so[2][64];
 
@@ -1328,8 +1304,6 @@ extern "C" __global__ void gemm_fq4_i8_mma_prefill(
             #pragma unroll
             for (int r = 0; r < 4; r++) acc[mi][ni][r] = 0.0f;
 
-    int shift = (tid & 1) << 2;
-    int w_sub = tid >> 1;
     int w_lane_c = threadIdx.x & 7;
     int w_lane_r = threadIdx.x >> 3;
     int a_lane_c = threadIdx.x & 15;
@@ -1351,7 +1325,7 @@ extern "C" __global__ void gemm_fq4_i8_mma_prefill(
             int rn = wave * 16 + w_lane_r;
             int gn = n_cta + rn;
             const void* src = (gn < N) ? (const void*)(qw + (size_t)gn * row_words + (g << 5) + (w_lane_c << 2)) : (const void*)qw;
-            cp_async_16(&s_W[stage][rn][w_lane_c * 4], src, gn < N);
+            cp_async_16(&s_W[stage][rn][(w_lane_c ^ (rn & 7)) * 4], src, gn < N);
         }
         if (threadIdx.x < 16) {
             int gn4 = n_cta + (threadIdx.x << 2);
@@ -1388,24 +1362,25 @@ extern "C" __global__ void gemm_fq4_i8_mma_prefill(
 
         #pragma unroll
         for (int ks = 0; ks < 8; ks++) {
-            int k_i32 = ks * 8 + tid;
+            int k_i32 = ks * 8 + tid * 2;
             int a0[2], a1[2], a2[2], a3[2];
             #pragma unroll
             for (int mi = 0; mi < 2; mi++) {
                 int mr = mi * 16 + gid;
-                a0[mi] = s_A[cur][mr][k_i32];
-                a1[mi] = s_A[cur][mr + 8][k_i32];
-                a2[mi] = s_A[cur][mr][k_i32 + 4];
-                a3[mi] = s_A[cur][mr + 8][k_i32 + 4];
+                int2 lo = *reinterpret_cast<const int2*>(&s_A[cur][mr][k_i32]);
+                int2 hi = *reinterpret_cast<const int2*>(&s_A[cur][mr + 8][k_i32]);
+                a0[mi] = lo.x;
+                a1[mi] = hi.x;
+                a2[mi] = lo.y;
+                a3[mi] = hi.y;
             }
-            int kw = ks * 4;
+            int kw = (ks ^ gid) * 4;
             #pragma unroll
             for (int ni = 0; ni < 2; ni++) {
                 int nr = wn_base + ni * 8 + gid;
-                uint32_t w0 = s_W[cur][nr][kw + w_sub];
-                uint32_t w1 = s_W[cur][nr][kw + 2 + w_sub];
-                int b0 = (int)((w0 >> shift) & 0x0F0F0F0Fu);
-                int b1 = (int)((w1 >> shift) & 0x0F0F0F0Fu);
+                uint32_t w = s_W[cur][nr][kw + tid];
+                int b0 = w & 0x0F0F0F0Fu;
+                int b1 = (w >> 4) & 0x0F0F0F0Fu;
                 #pragma unroll
                 for (int mi = 0; mi < 2; mi++) {
                     asm volatile(

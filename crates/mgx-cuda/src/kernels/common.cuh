@@ -36,6 +36,25 @@ __device__ __forceinline__ uint16_t f32_to_bf16(float f) {
     return __bfloat16_as_ushort(__float2bfloat16_rn(f));
 }
 
+// Four adjacent lanes quantize one 32-value Q8 group, eight BF16 values per lane.
+__device__ __forceinline__ uint2 pack_q8x8(uint4 v, half& sc) {
+    const uint16_t* p = reinterpret_cast<const uint16_t*>(&v);
+    float mx = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 8; j++) mx = fmaxf(mx, fabsf(bf16_to_f32(p[j])));
+    mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 2));
+    mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 1));
+    sc = __float2half(fmaxf(mx, 1e-12f) / 127.0f);
+    float inv = 1.0f / fmaxf(__half2float(sc), 1e-12f);
+    uint2 packed;
+    #pragma unroll
+    for (int j = 0; j < 8; j++) {
+        int q = __float2int_rn(bf16_to_f32(p[j]) * inv);
+        reinterpret_cast<int8_t*>(&packed)[j] = (int8_t)max(-127, min(127, q));
+    }
+    return packed;
+}
+
 __device__ __forceinline__ float warp_sum(float v) {
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {

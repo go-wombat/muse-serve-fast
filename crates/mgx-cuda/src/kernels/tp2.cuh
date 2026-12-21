@@ -37,44 +37,28 @@ extern "C" __global__ void tp2_publish_bf16_wc(
 }
 
 // Block-32 Q8_0 compressed WC publish: [M, H] BF16 -> qs [M, H] int8 + sc [M, H/32] fp16.
-// 8 warps = 256 elements/CTA -> 16 x uint4 (256B = 2 full 128B PCIe WC lines!) + 1 x uint4 (16B) scales!
-// Only the 16 writer lanes call __threadfence_system() (16x fewer PCIe system fences than before!).
-// Grid: (ceil(H / 256), M), Block: 256
+// Each warp packs 256 values; four lanes share the maximum for a single Q8 group.
 extern "C" __global__ void tp2_publish_q8_wc(
     const uint16_t* __restrict__ src,
     int8_t* __restrict__ wc_qs,
     half* __restrict__ wc_sc,
-    int H
+    int total
 ) {
-    int m = blockIdx.y;
-    int wid = threadIdx.x >> 5;
-    int g32 = blockIdx.x * 8 + wid;
-    int lane = threadIdx.x & 31;
-    if (g32 * 32 >= H) return;
-
-    const uint16_t* row = src + (size_t)m * H;
-    int i = g32 * 32 + lane;
-    float v = bf16_to_f32(row[i]);
-    float amax = warp_max(fabsf(v));
-    float sc = fmaxf(amax, 1e-12f) / 127.0f;
-    half sc_h = __float2half(sc);
-    float inv_sc = 1.0f / fmaxf(__half2float(sc_h), 1e-12f);
-    int8_t q = (int8_t)max(-127, min(127, __float2int_rn(v * inv_sc)));
-
-    __shared__ __align__(16) int8_t sq[256];
-    __shared__ __align__(16) half s_sc[8];
-    sq[threadIdx.x] = q;
-    if (lane == 0) s_sc[wid] = sc_h;
-    __syncthreads();
-    if (threadIdx.x < 16) {
-        reinterpret_cast<uint4*>(wc_qs + (size_t)m * H + blockIdx.x * 256)[threadIdx.x] =
-            reinterpret_cast<const uint4*>(sq)[threadIdx.x];
-        if (threadIdx.x == 0) {
-            reinterpret_cast<uint4*>(wc_sc + (size_t)m * (H >> 5) + blockIdx.x * 8)[0] =
-                *reinterpret_cast<const uint4*>(s_sc);
-        }
-        __threadfence_system();
+    __shared__ __align__(16) half scales[32];
+    int v = blockIdx.x * 128 + threadIdx.x;
+    if (v * 8 < total) {
+        uint4 raw = reinterpret_cast<const uint4*>(src)[v];
+        half sc;
+        uint2 packed = pack_q8x8(raw, sc);
+        reinterpret_cast<uint2*>(wc_qs)[v] = packed;
+        if ((threadIdx.x & 3) == 0) scales[threadIdx.x >> 2] = sc;
     }
+    __syncthreads();
+    int idx = blockIdx.x * 4 + threadIdx.x;
+    if (threadIdx.x < 4 && idx * 256 < total) {
+        reinterpret_cast<uint4*>(wc_sc)[idx] = reinterpret_cast<const uint4*>(scales)[threadIdx.x];
+    }
+    // cuStreamWriteValue32 with default flags fences the writes before signaling.
 }
 
 // Block-32 symmetric Q4_0 quantizer -> Write-Combined mapped host memory!
