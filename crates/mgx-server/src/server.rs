@@ -381,11 +381,14 @@ fn run_single_job(
         }
     } else {
         let mut gov = SpecGovernor::default();
+        let mut adaptive = (spec_mode == SpecMode::TreeZe && job.params.temperature > 1e-5)
+            .then(crate::sampling::AdaptiveZe::new);
         let mut stopped = check_stop_and_emit(anchor);
         if !stopped {
             completion_tokens += 1;
         }
         while !stopped && completion_tokens < max_tok && eng.pos + DFLASH_BLOCK_SIZE < eng.max_ctx {
+            let round = Instant::now();
             // Wave-5D: Confidence-gated wide M=32 CUDA-graphed linear burst-edit verify!
             // Uses BM=32 BN=64 single-weight-read Tensor Core GEMMs + exact ZE / MZE verification!
             if burst_edit
@@ -409,7 +412,9 @@ fn run_single_job(
                     suffix_drafter.on_accept(acc_toks.len(), bonus_tok);
                     cached_tokens.push(anchor);
                     cached_tokens.extend_from_slice(&acc_toks);
-                    gov.observe_draft(acc_toks.len() + 1);
+                    if adaptive.is_none() {
+                        gov.observe_draft(acc_toks.len() + 1);
+                    }
                     n_steps += 1;
 
                     for &tok_id in &acc_toks {
@@ -445,7 +450,11 @@ fn run_single_job(
                 }
             }
 
-            if !used_suffix && !gov.should_draft() {
+            if !used_suffix
+                && !adaptive
+                    .as_ref()
+                    .map_or_else(|| gov.should_draft(), |policy| policy.should_draft())
+            {
                 let block_start = eng.pos;
                 let step = eng.forward(&[anchor])?;
                 eng.commit_dflash_context(1, block_start)?;
@@ -462,6 +471,9 @@ fn run_single_job(
                     sample_from_dist(&pd, rng.next_f32())
                 };
                 n_steps += 1;
+                if let Some(policy) = &mut adaptive {
+                    policy.observe_single(round.elapsed().as_micros() as f64);
+                }
                 if check_stop_and_emit(next_tok) {
                     stopped = true;
                 } else {
@@ -488,6 +500,14 @@ fn run_single_job(
             if spec_mode != SpecMode::Linear {
                 let tree = if used_suffix {
                     linear_draft_tree16(anchor, &draft_ids)
+                } else if let Some(policy) = &mut adaptive {
+                    policy.tree(
+                        cached_tokens,
+                        anchor,
+                        dr_opt.as_ref().unwrap(),
+                        block_start,
+                        &job.params,
+                    )
                 } else {
                     let dr = dr_opt.as_ref().unwrap();
                     build_ze_tree16(
@@ -510,10 +530,14 @@ fn run_single_job(
                 eng.commit_verified_tree_dflash(block_start, &acc_path)?;
                 if used_suffix {
                     suffix_drafter.on_accept(acc_toks.len(), bonus_tok);
+                } else if let Some(policy) = &mut adaptive {
+                    policy.observe_tree(acc_toks.len() + 1, round.elapsed().as_micros() as f64);
                 }
                 cached_tokens.push(anchor);
                 cached_tokens.extend_from_slice(&acc_toks);
-                gov.observe_draft(acc_toks.len() + 1);
+                if adaptive.is_none() {
+                    gov.observe_draft(acc_toks.len() + 1);
+                }
                 n_steps += 1;
 
                 for &tok_id in &acc_toks {

@@ -90,6 +90,116 @@ pub fn build_ze_tree16(
     seed: u64,
     beta: f64,
 ) -> DraftTree16 {
+    ranked_tree16(anchor, dr, abs_pos, temperature, seed, (beta, 1.0, 0.0))
+}
+
+// Scoped to one request. A tree is scored only after its entire 15-token
+// horizon is known, using tokens the target has already committed.
+const RANKINGS: [(f64, f64, f64); 7] = [
+    // ZE strength, race exponent, log-probability mix
+    (0.20, 1.0, 0.25),
+    (0.36, 1.0, 0.00),
+    (0.36, 1.0, 0.25),
+    (0.20, 1.0, 0.50),
+    (1.60, 0.3, 0.00),
+    (0.36, 1.0, 0.10),
+    (0.36, 1.0, 0.50),
+];
+
+pub(crate) struct AdaptiveZe {
+    scores: [f64; RANKINGS.len()],
+    pending: std::collections::VecDeque<(usize, [DraftTree16; RANKINGS.len()], f64)>,
+    single_us: f64,
+    tree_us: f64,
+    accepted: f64,
+    single_left: usize,
+    probe: usize,
+}
+
+impl AdaptiveZe {
+    pub fn new() -> Self {
+        Self {
+            scores: [0.0; RANKINGS.len()],
+            pending: Default::default(),
+            // Warm-start estimates measured on dual RTX 5060 Ti with TP2.
+            single_us: 21_940.0,
+            tree_us: 30_080.0,
+            accepted: 4.0,
+            single_left: 0,
+            probe: 0,
+        }
+    }
+
+    pub fn should_draft(&self) -> bool {
+        self.single_left == 0
+    }
+
+    pub fn observe_single(&mut self, us: f64) {
+        self.single_us = self.single_us * 0.8 + us * 0.2;
+        self.single_left -= 1;
+        if self.single_left == 0 {
+            self.probe = 2;
+        }
+    }
+
+    pub fn observe_tree(&mut self, n: usize, us: f64) {
+        self.tree_us = self.tree_us * 0.95 + us * 0.05;
+        self.accepted = self.accepted * 0.8 + n as f64 * 0.2;
+        self.probe = self.probe.saturating_sub(1);
+        if self.probe == 0 && self.accepted * self.single_us < self.tree_us {
+            self.single_left = 4;
+        }
+    }
+
+    pub fn tree(
+        &mut self,
+        history: &[u32],
+        anchor: u32,
+        dr: &DraftBlockResult,
+        pos: usize,
+        params: &SampleParams,
+    ) -> DraftTree16 {
+        while self
+            .pending
+            .front()
+            .is_some_and(|(start, _, _)| start + DFLASH_BLOCK_SIZE <= history.len())
+        {
+            let (start, trees, cost) = self.pending.pop_front().unwrap();
+            for (score, t) in self.scores.iter_mut().zip(trees.iter()) {
+                let mut node = 0;
+                for tok in &history[start + 1..start + DFLASH_BLOCK_SIZE] {
+                    let Some(&next) = t.children[node].iter().find(|&&ch| t.tokens[ch] == *tok)
+                    else {
+                        break;
+                    };
+                    node = next;
+                }
+                *score = *score * 0.96 + (t.depths[node] + 1) as f64 / cost;
+            }
+        }
+        let mut pick = 0;
+        for i in 1..RANKINGS.len() {
+            if self.scores[i] > self.scores[pick] {
+                pick = i;
+            }
+        }
+        let trees = RANKINGS.map(|ranking| {
+            ranked_tree16(anchor, dr, pos, params.temperature, params.seed, ranking)
+        });
+        let chosen = trees[pick].clone();
+        self.pending.push_back((history.len(), trees, self.tree_us));
+        chosen
+    }
+}
+
+fn ranked_tree16(
+    anchor: u32,
+    dr: &DraftBlockResult,
+    abs_pos: usize,
+    temperature: f32,
+    seed: u64,
+    (beta, power, mix): (f64, f64, f64),
+) -> DraftTree16 {
     let greedy = temperature <= 1e-5;
     let mut tokens = [0u32; DFLASH_BLOCK_SIZE];
     let mut parents = [0u8; DFLASH_BLOCK_SIZE];
@@ -151,7 +261,11 @@ pub fn build_ze_tree16(
             for c in 0..DFLASH_TOP_K {
                 if q[c] > 1e-7 {
                     let u_val = exp_race_u(seed, abs_pos + e, dr.cand_ids[e][c]);
-                    let lw = (beta / q[c]) * u_val.ln();
+                    let lw = if power == 1.0 {
+                        (beta / q[c]) * u_val.ln()
+                    } else {
+                        -beta * (-u_val.ln() / q[c]).powf(power)
+                    };
                     log_w[c] = lw;
                     if lw > wmax {
                         wmax = lw;
@@ -168,6 +282,9 @@ pub fn build_ze_tree16(
             for c in 0..DFLASH_TOP_K {
                 if log_w[c].is_finite() {
                     log_w[c] -= lse;
+                    if mix > 0.0 {
+                        log_w[c] = log_w[c] * (1.0 - mix) + q[c].ln() * mix;
+                    }
                 }
             }
         } else {
