@@ -269,23 +269,6 @@ extern "C" __global__ void attn_gqa16_tc_stage1(
     __shared__ float s_alpha[16];
     __shared__ float s_ksc[32];
 
-    // Load Q[16, 128] BF16 -> s_Q[16][128] FP16 (pre-scaled by `scale`? Better keep Q unscaled and scale S so FP16 dynamic range stays clean!)
-    for (int qh = 0; qh < 16; qh++) {
-        float qv = bf16_to_f32(q[((size_t)t * n_q + (q_base + qh)) * 128 + threadIdx.x]);
-        s_Q[qh][threadIdx.x] = __float2half(qv);
-    }
-    __syncthreads();
-
-    // Persistent O accumulators in registers!
-    // Each warp wid (0..3) owns 32 columns of D: d_base = wid * 32, 4 n8 tiles x 4 floats = 16 floats!
-    float o_acc[4][4];
-    #pragma unroll
-    for (int ni = 0; ni < 4; ni++)
-        #pragma unroll
-        for (int r = 0; r < 4; r++) o_acc[ni][r] = 0.0f;
-
-    int d_base = wid * 32;
-
     // Load V while computing QK and fetch the next K during softmax and PV.
     int ring_start = is_sliding ? lo % ring_cap : 0;
     auto issue = [&](int p0, bool key) {
@@ -305,6 +288,23 @@ extern "C" __global__ void attn_gqa16_tc_stage1(
     GlobalKvTile<2> tile;
     if (is_sliding) issue(lo, true);
     else tile.fetch(lo, hi, n_kv, kvh, k_cache, v_cache, k_scale, v_scale);
+
+    // Load Q[16, 128] BF16 -> s_Q[16][128] FP16 (pre-scaled by `scale`? Better keep Q unscaled and scale S so FP16 dynamic range stays clean!)
+    for (int qh = 0; qh < 16; qh++) {
+        float qv = bf16_to_f32(q[((size_t)t * n_q + (q_base + qh)) * 128 + threadIdx.x]);
+        s_Q[qh][threadIdx.x] = __float2half(qv);
+    }
+    __syncthreads();
+
+    // Persistent O accumulators in registers!
+    // Each warp wid (0..3) owns 32 columns of D: d_base = wid * 32, 4 n8 tiles x 4 floats = 16 floats!
+    float o_acc[4][4];
+    #pragma unroll
+    for (int ni = 0; ni < 4; ni++)
+        #pragma unroll
+        for (int r = 0; r < 4; r++) o_acc[ni][r] = 0.0f;
+
+    int d_base = wid * 32;
 
     for (int p0 = lo; p0 < hi; p0 += 32) {
         int tile_len = min(32, hi - p0);
@@ -344,18 +344,19 @@ extern "C" __global__ void attn_gqa16_tc_stage1(
         int c1 = c0 + 1;
         float sc0 = is_sliding ? scale : (scale * s_ksc[c0]);
         float sc1 = is_sliding ? scale : (scale * s_ksc[c1]);
-        auto allow_col = [&](int col) -> bool {
-            if (col >= tile_len) return false;
-            if (!tree_mask) return true;
-            int kp = p0 + col;
-            if (kp < base_pos) return true;
-            int j = kp - base_pos;
-            return ((tmask >> j) & 1u) != 0u;
-        };
-        s_S[gid][c0]     = allow_col(c0) ? (s0 * sc0) : -1e30f;
-        s_S[gid][c1]     = allow_col(c1) ? (s1 * sc1) : -1e30f;
-        s_S[gid + 8][c0] = allow_col(c0) ? (s2 * sc0) : -1e30f;
-        s_S[gid + 8][c1] = allow_col(c1) ? (s3 * sc1) : -1e30f;
+        float a = s0 * sc0, b = s1 * sc1, c = s2 * sc0, d = s3 * sc1;
+        if (p0 + 32 > hi || (tree_mask && p0 + 32 > base_pos)) {
+            auto masked = [&](int col) {
+                int j = p0 + col - base_pos;
+                return col >= tile_len || (tree_mask && j >= 0 && !(tmask & (1u << j)));
+            };
+            if (masked(c0)) a = c = -1e30f;
+            if (masked(c1)) b = d = -1e30f;
+        }
+        s_S[gid][c0] = a;
+        s_S[gid][c1] = b;
+        s_S[gid + 8][c0] = c;
+        s_S[gid + 8][c1] = d;
         __syncthreads();
 
         if (is_sliding) {
@@ -590,24 +591,6 @@ extern "C" __global__ void attn_gqa16_tc_prefill2(
     __shared__ __align__(16) half s_V[32][136];
     __shared__ float s_ksc[32];
 
-    // One query per warp. Keep Q and the softmax state local throughout.
-    const int tt = wid == 0 ? t0 : t1;
-    const int pos = wid == 0 ? pos0 : pos1;
-    int lo = is_sliding ? max(0, pos - swa_window + 1) : 0;
-    uint32_t qa[8][4];
-    #pragma unroll
-    for (int ks = 0; ks < 8; ++ks) {
-        #pragma unroll
-        for (int u = 0; u < 4; ++u) {
-            int idx = ((size_t)(has1 ? tt : t0) * n_q + q_base + gid + 8*(u & 1)) * 128
-                      + ks*16 + 8*(u >> 1) + 2*tid;
-            half2 h = __floats2half2_rn(bf16_to_f32(q[idx]), bf16_to_f32(q[idx + 1]));
-            qa[ks][u] = *reinterpret_cast<uint32_t*>(&h);
-        }
-    }
-    float o[16][4] = {};
-    float rm[2] = {-1e30f,-1e30f};
-    float rl[2] = {};
     // With the sliding window plus one extra query, the tile can wrap only once.
     // Load V while computing QK and fetch the next K during softmax and PV.
     int ring_start = is_sliding ? k_start % ring_cap : 0;
@@ -631,6 +614,24 @@ extern "C" __global__ void attn_gqa16_tc_prefill2(
     if (is_sliding) issue(k_start, true);
     else tile.fetch(k_start, k_end, n_kv, kvh, k_cache, v_cache, k_scale, v_scale);
 
+    // One query per warp. Keep Q and the softmax state local throughout.
+    const int tt = wid == 0 ? t0 : t1;
+    const int pos = wid == 0 ? pos0 : pos1;
+    int lo = is_sliding ? max(0, pos - swa_window + 1) : 0;
+    uint32_t qa[8][4];
+    #pragma unroll
+    for (int ks = 0; ks < 8; ++ks) {
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            int idx = ((size_t)(has1 ? tt : t0) * n_q + q_base + gid + 8*(u & 1)) * 128
+                      + ks*16 + 8*(u >> 1) + 2*tid;
+            half2 h = __floats2half2_rn(bf16_to_f32(q[idx]), bf16_to_f32(q[idx + 1]));
+            qa[ks][u] = *reinterpret_cast<uint32_t*>(&h);
+        }
+    }
+    float o[16][4] = {};
+    float rm[2] = {-1e30f,-1e30f};
+    float rl[2] = {};
     for (int p0 = k_start; p0 < k_end; p0 += 32) {
         if (is_sliding) {
             issue(p0, false);
@@ -674,7 +675,17 @@ extern "C" __global__ void attn_gqa16_tc_prefill2(
                 for (int j = 0; j < 2; ++j) {
                     int col = 8*c + 2*tid + j;
                     float sc = is_sliding ? scale : scale * s_ksc[col];
-                    s[c][j] = p0+col >= lo && p0+col <= pos ? score[c][2*u+j] * sc : -1e30f;
+                    s[c][j] = score[c][2*u+j] * sc;
+                }
+            }
+            if (p0 < lo || p0 + 31 > pos) {
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    #pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        int key = p0 + 8*c + 2*tid + j;
+                        if (key < lo || key > pos) s[c][j] = -1e30f;
+                    }
                 }
             }
             // Match the full-warp reduction order: columns XOR 16, 8, 4, 2, 1.

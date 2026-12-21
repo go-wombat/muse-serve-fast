@@ -1121,7 +1121,8 @@ extern "C" __global__ void __launch_bounds__(128, 3) lm_head_fq4_i8_mma_bn64_top
 // One activation tile and two swizzled weight tiles plus scales and sums use 33 KiB.
 // Grid: (ceil(M / 64), ceil(N / 64)), Block: 128. Adjacent blocks reuse packed weights.
 // ============================================================================
-extern "C" __global__ void __launch_bounds__(128, 2) gemm_fq4_i8_mma_prefill64(
+template<bool Full>
+__device__ __forceinline__ void prefill_tile64(
     const uint32_t* __restrict__ qw,
     const half2* __restrict__ sc_off,
     const int8_t* __restrict__ xq,
@@ -1130,7 +1131,9 @@ extern "C" __global__ void __launch_bounds__(128, 2) gemm_fq4_i8_mma_prefill64(
     uint16_t* __restrict__ y,
     int M,
     int N,
-    int K
+    int K,
+    int32_t (&s_A)[64][64], uint32_t (&s_W)[2][64][32],
+    float (&s_gsum)[2][64], half2 (&s_so)[2][64]
 ) {
     int wid = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
@@ -1140,11 +1143,6 @@ extern "C" __global__ void __launch_bounds__(128, 2) gemm_fq4_i8_mma_prefill64(
     int n_cta = blockIdx.y * 64;
     int n_groups = K >> 8;
     size_t row_words = (size_t)(K >> 3);
-
-    __shared__ __align__(16) int32_t s_A[64][64];
-    __shared__ __align__(16) uint32_t s_W[2][64][32];
-    __shared__ float s_gsum[2][64];
-    __shared__ __align__(16) half2 s_so[2][64];
 
     int wm = wid >> 1;
     int wn = (wid & 1) * 32;
@@ -1158,21 +1156,21 @@ extern "C" __global__ void __launch_bounds__(128, 2) gemm_fq4_i8_mma_prefill64(
         for (int wave = 0; wave < 4; wave++) {
             int rn = wave * 16 + w_lane_r;
             int gn = n_cta + rn;
-            const void* src = (gn < N) ? (const void*)(qw + (size_t)gn * row_words + (g << 5) + (w_lane_c << 2)) : (const void*)qw;
-            cp_async_16(&s_W[stage][rn][(w_lane_c ^ (rn & 7)) * 4], src, gn < N);
+            const void* src = (Full || gn < N) ? (const void*)(qw + (size_t)gn * row_words + (g << 5) + (w_lane_c << 2)) : (const void*)qw;
+            cp_async_16(&s_W[stage][rn][(w_lane_c ^ (rn & 7)) * 4], src, Full || gn < N);
         }
         if (threadIdx.x < 16) {
             int gn4 = n_cta + (threadIdx.x << 2);
-            const void* src = (gn4 + 3 < N) ? (const void*)(sc_off + (size_t)g * N + gn4) : (const void*)sc_off;
-            cp_async_16_ca(&s_so[stage][threadIdx.x << 2], src, gn4 + 3 < N);
+            const void* src = (Full || gn4 + 3 < N) ? (const void*)(sc_off + (size_t)g * N + gn4) : (const void*)sc_off;
+            cp_async_16_ca(&s_so[stage][threadIdx.x << 2], src, Full || gn4 + 3 < N);
         }
         // Fetch each group's strided activation sums together with its weights.
         if (threadIdx.x < 64) {
             int gm = m_cta + threadIdx.x;
             uint32_t dst = __cvta_generic_to_shared(&s_gsum[stage][threadIdx.x]);
-            const float* src = gm < M ? x_gsum + (size_t)gm * n_groups + g : x_gsum;
+            const float* src = Full || gm < M ? x_gsum + (size_t)gm * n_groups + g : x_gsum;
             asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;"
-                         :: "r"(dst), "l"(src), "r"(gm < M ? 4 : 0) : "memory");
+                         :: "r"(dst), "l"(src), "r"(Full || gm < M ? 4 : 0) : "memory");
         }
     };
     auto issue_a = [&](int g, int part) {
@@ -1181,8 +1179,8 @@ extern "C" __global__ void __launch_bounds__(128, 2) gemm_fq4_i8_mma_prefill64(
             int rm = wave * 16 + (threadIdx.x >> 3);
             int a_lane_c = part * 8 + (threadIdx.x & 7);
             int gm = m_cta + rm;
-            const void* src = (gm < M) ? (const void*)(xq + (size_t)gm * K + (g << 8) + (a_lane_c << 4)) : (const void*)xq;
-            cp_async_16(&s_A[rm][(a_lane_c ^ ((rm & 3) * 2)) * 4], src, gm < M);
+            const void* src = (Full || gm < M) ? (const void*)(xq + (size_t)gm * K + (g << 8) + (a_lane_c << 4)) : (const void*)xq;
+            cp_async_16(&s_A[rm][(a_lane_c ^ ((rm & 3) * 2)) * 4], src, Full || gm < M);
         }
     };
 
@@ -1261,21 +1259,52 @@ extern "C" __global__ void __launch_bounds__(128, 2) gemm_fq4_i8_mma_prefill64(
     for (int mi = 0; mi < 2; ++mi) {
         int gm0 = m_cta + wm * 32 + mi * 16 + gid;
         int gm8 = gm0 + 8;
-        float xs0 = (gm0 < M) ? x_scale[gm0] : 0.0f;
-        float xs8 = (gm8 < M) ? x_scale[gm8] : 0.0f;
+        float xs0 = (Full || gm0 < M) ? x_scale[gm0] : 0.0f;
+        float xs8 = (Full || gm8 < M) ? x_scale[gm8] : 0.0f;
         #pragma unroll
         for (int ni = 0; ni < 4; ni++) {
             int gn0 = n_cta + wn + ni * 8 + 2 * tid;
-            int gn1 = gn0 + 1;
-            if (gm0 < M) {
-                if (gn0 < N) y[(size_t)gm0 * N + gn0] = f32_to_bf16(acc[mi][ni][0] * xs0);
-                if (gn1 < N) y[(size_t)gm0 * N + gn1] = f32_to_bf16(acc[mi][ni][1] * xs0);
-            }
-            if (gm8 < M) {
-                if (gn0 < N) y[(size_t)gm8 * N + gn0] = f32_to_bf16(acc[mi][ni][2] * xs8);
-                if (gn1 < N) y[(size_t)gm8 * N + gn1] = f32_to_bf16(acc[mi][ni][3] * xs8);
+            if constexpr (Full) {
+                *reinterpret_cast<ushort2*>(y + (size_t)gm0 * N + gn0) = make_ushort2(
+                    f32_to_bf16(acc[mi][ni][0] * xs0), f32_to_bf16(acc[mi][ni][1] * xs0));
+                *reinterpret_cast<ushort2*>(y + (size_t)gm8 * N + gn0) = make_ushort2(
+                    f32_to_bf16(acc[mi][ni][2] * xs8), f32_to_bf16(acc[mi][ni][3] * xs8));
+            } else {
+                int gn1 = gn0 + 1;
+                if (gm0 < M) {
+                    if (gn0 < N) y[(size_t)gm0 * N + gn0] = f32_to_bf16(acc[mi][ni][0] * xs0);
+                    if (gn1 < N) y[(size_t)gm0 * N + gn1] = f32_to_bf16(acc[mi][ni][1] * xs0);
+                }
+                if (gm8 < M) {
+                    if (gn0 < N) y[(size_t)gm8 * N + gn0] = f32_to_bf16(acc[mi][ni][2] * xs8);
+                    if (gn1 < N) y[(size_t)gm8 * N + gn1] = f32_to_bf16(acc[mi][ni][3] * xs8);
+                }
             }
         }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128, 2) gemm_fq4_i8_mma_prefill64(
+    const uint32_t* __restrict__ qw,
+    const half2* __restrict__ sc_off,
+    const int8_t* __restrict__ xq,
+    const float* __restrict__ x_scale,
+    const float* __restrict__ x_gsum,
+    uint16_t* __restrict__ y,
+    int M,
+    int N,
+    int K
+) {
+    __shared__ __align__(16) int32_t s_A[64][64];
+    __shared__ __align__(16) uint32_t s_W[2][64][32];
+    __shared__ float s_gsum[2][64];
+    __shared__ __align__(16) half2 s_so[2][64];
+
+    // A complete tile needs no zero fill and can store each BF16 pair together.
+    if ((blockIdx.x + 1) * 64 <= M && (blockIdx.y + 1) * 64 <= N && !(N & 1)) {
+        prefill_tile64<true>(qw, sc_off, xq, x_scale, x_gsum, y, M, N, K, s_A, s_W, s_gsum, s_so);
+    } else {
+        prefill_tile64<false>(qw, sc_off, xq, x_scale, x_gsum, y, M, N, K, s_A, s_W, s_gsum, s_so);
     }
 }
 

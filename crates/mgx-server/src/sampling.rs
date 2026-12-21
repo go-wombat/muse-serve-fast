@@ -338,7 +338,9 @@ fn ranked_tree16(
         children[par].push(node);
         cand_slot[node] = c_idx;
         log_reach[node] = sc;
-        push_children(node, d, c_idx, sc, &mut frontier);
+        if node + 1 < DFLASH_BLOCK_SIZE {
+            push_children(node, d, c_idx, sc, &mut frontier);
+        }
     }
 
     DraftTree16 {
