@@ -33,6 +33,7 @@ struct RankKernels {
     gemv_fq4_i8: Kernel,
     gemm_fq4_i8_mma: Kernel,
     gemm_fq4_i8_mma_bn64: Kernel,
+    gemm_fq4_i8_mma_bn64_q8: Kernel,
     gemm_fq4_i8_mma_prefill: Kernel,
     gemm_fq4_i8_mma_prefill64: Kernel,
     lm_head_fq4_i8_f32: Kernel,
@@ -69,6 +70,7 @@ impl RankKernels {
             gemv_fq4_i8: gpu.kernel("gemv_fq4_i8")?,
             gemm_fq4_i8_mma: gpu.kernel("gemm_fq4_i8_mma")?,
             gemm_fq4_i8_mma_bn64: gpu.kernel("gemm_fq4_i8_mma_bn64")?,
+            gemm_fq4_i8_mma_bn64_q8: gpu.kernel("gemm_fq4_i8_mma_bn64_q8")?,
             gemm_fq4_i8_mma_prefill: gpu.kernel("gemm_fq4_i8_mma_prefill")?,
             gemm_fq4_i8_mma_prefill64: gpu.kernel("gemm_fq4_i8_mma_prefill64")?,
             lm_head_fq4_i8_f32: gpu.kernel("lm_head_fq4_i8_f32")?,
@@ -370,6 +372,42 @@ impl MgxEngine {
 
     pub fn reset(&mut self) {
         self.pos = 0;
+    }
+
+    fn launch_mlp_down(
+        rs: &RankState,
+        mat: &Fq4Matrix,
+        m: usize,
+        ex: Option<&Tp2Exchange>,
+        mode: u8,
+    ) -> Result<bool> {
+        // Only the long down projection hides enough transfer time to justify fusion.
+        if let Some(ex) = ex.filter(|_| m == 16 && mode == 2 && mat.n % 64 == 0) {
+            // The MLP exchange always uses the odd slot (2 * layer + 1).
+            let buf = if rs.w.rank == 0 { ex.buf_g0_to_g1(1) } else { ex.buf_g1_to_g0(1) };
+            rs.gpu.launch(
+                rs.k.gemm_fq4_i8_mma_bn64_q8,
+                ((mat.n / 64) as u32, 1, 1),
+                128,
+                0,
+                &[
+                    Arg::P(mat.qw.ptr),
+                    Arg::P(mat.sc_off_gm.ptr),
+                    Arg::P(rs.s.xq.ptr),
+                    Arg::P(rs.s.x_scale.ptr),
+                    Arg::P(rs.s.x_gsum.ptr),
+                    Arg::P(rs.s.partial_h.ptr),
+                    Arg::I(m as i32),
+                    Arg::I(mat.n as i32),
+                    Arg::I(mat.k as i32),
+                    Arg::P(buf),
+                    Arg::P(buf + SLOT_SC_OFFSET as u64),
+                ],
+            )?;
+            return Ok(true);
+        }
+        Self::launch_fq4_linear(rs, mat, rs.s.partial_h.ptr, m)?;
+        Ok(false)
     }
 
     fn launch_fq4_linear(rs: &RankState, mat: &Fq4Matrix, out_ptr: u64, m: usize) -> Result<()> {
@@ -705,6 +743,7 @@ impl MgxEngine {
                 flag_val,
                 attn_wc_mode,
                 false,
+                false,
             )?;
 
             // Fused MLP gate+up -> single-pass smem SwiGLU + INT8 quant -> row-parallel down_proj
@@ -722,7 +761,7 @@ impl MgxEngine {
                     Arg::I(i_loc as i32),
                 ],
             )?;
-            Self::launch_fq4_linear(rs, &lw.mlp_dn, rs.s.partial_h.ptr, m)?;
+            let published = Self::launch_mlp_down(rs, &lw.mlp_dn, m, ex, mlp_wc_mode)?;
 
             // Fused AllReduce + PostFFNNorm + Residual + NEXT Layer input_norm (or final_norm!) + INT8 Quant!
             let (next_norm_ptr, quant_last_only) = if l + 1 < n_layers {
@@ -744,6 +783,7 @@ impl MgxEngine {
                 l * 2 + 1,
                 flag_val,
                 mlp_wc_mode,
+                published,
                 quant_last_only,
             )?;
         }
@@ -933,6 +973,7 @@ impl MgxEngine {
         sync_slot: usize,
         flag_val: u32,
         wc_mode: u8, // 1 = BF16 WC, 2 = Q8_0 WC, 4 = Q4_0 WC
+        published: bool,
         quant_last_only: bool,
     ) -> Result<()> {
         let (peer_bf16, peer_qs, peer_sc, peer_mode) = if let Some(ex) = ex {
@@ -967,7 +1008,7 @@ impl MgxEngine {
                         Arg::I(h as i32),
                     ],
                 )?;
-            } else if wc_mode == 2 {
+            } else if wc_mode == 2 && !published {
                 rs.gpu.launch(
                     rs.k.tp2_publish_q8_wc,
                     ((h as u32).div_ceil(256), m as u32, 1),
@@ -980,7 +1021,7 @@ impl MgxEngine {
                         Arg::I(h as i32),
                     ],
                 )?;
-            } else {
+            } else if wc_mode == 1 {
                 let total = m * h;
                 let n_vec = (total / 8) as u32;
                 rs.gpu.launch(
@@ -2306,7 +2347,7 @@ impl MgxEngine {
                 rec(&mut ei)?; // 4: o_proj
                 Self::tp2_allreduce_postnorm_fused(
                     rs, ex, lw.post_attn_norm.ptr, lw.pre_ffn_norm.ptr, m, h,
-                    cfg.post_norm_eps, cfg.rms_norm_eps, l * 2, flag_val, attn_wc_mode, false,
+                    cfg.post_norm_eps, cfg.rms_norm_eps, l * 2, flag_val, attn_wc_mode, false, false,
                 )?;
                 rec(&mut ei)?; // 5: tp2_attn_fused
                 Self::launch_fq4_linear(rs, &lw.mlp_gu, rs.s.mlp_gu.ptr, m)?;
@@ -2316,7 +2357,7 @@ impl MgxEngine {
                     Arg::P(rs.s.x_gsum.ptr), Arg::I(i_loc as i32),
                 ])?;
                 rec(&mut ei)?; // 7: swiglu
-                Self::launch_fq4_linear(rs, &lw.mlp_dn, rs.s.partial_h.ptr, m)?;
+                let published = Self::launch_mlp_down(rs, &lw.mlp_dn, m, ex, mlp_wc_mode)?;
                 rec(&mut ei)?; // 8: mlp_dn
                 let (next_norm_ptr, quant_last_only) = if l + 1 < n_layers {
                     (rs.w.layers[l + 1].input_norm.ptr, false)
@@ -2325,7 +2366,7 @@ impl MgxEngine {
                 };
                 Self::tp2_allreduce_postnorm_fused(
                     rs, ex, lw.post_ffn_norm.ptr, next_norm_ptr, m, h,
-                    cfg.post_norm_eps, cfg.rms_norm_eps, l * 2 + 1, flag_val, mlp_wc_mode, quant_last_only,
+                    cfg.post_norm_eps, cfg.rms_norm_eps, l * 2 + 1, flag_val, mlp_wc_mode, published, quant_last_only,
                 )?;
                 rec(&mut ei)?; // 9: tp2_mlp_fused
             }

@@ -340,7 +340,8 @@ extern "C" __global__ void gemm_fq4_i8_mma_bn16(
 // 3-stage cp.async + 1 __syncthreads()/group + coalesced sc_off_gm via cp.async!
 // 13.0 KB A + 27.6 KB W + 0.8 KB so = 41.4 KB smem -> 2 CTAs/SM, 2 full groups in flight!
 // Grid: (ceil(N / 64), ceil(M / 16)), Block: 128
-extern "C" __global__ void gemm_fq4_i8_mma_bn64(
+template<bool PUBLISH>
+__device__ __forceinline__ void fq4_bn64(
     const uint32_t* __restrict__ qw,
     const half2* __restrict__ sc_off_gm,
     const int8_t* __restrict__ xq,
@@ -349,7 +350,9 @@ extern "C" __global__ void gemm_fq4_i8_mma_bn64(
     uint16_t* __restrict__ y,
     int M,
     int N,
-    int K
+    int K,
+    int8_t* __restrict__ peer_qs,
+    half* __restrict__ peer_sc
 ) {
     int wid = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
@@ -474,6 +477,48 @@ extern "C" __global__ void gemm_fq4_i8_mma_bn64(
     int gn01 = gn00 + 1;
     int gn10 = n_cta + wn1 + 2 * tid;
     int gn11 = gn10 + 1;
+    if constexpr (PUBLISH) {
+        // TP2 verify only: a full 16x64 tile. Reorder the MMA output into
+        // eight adjacent BF16 values per thread, then share a scale across four lanes.
+        __shared__ __align__(16) uint16_t tile[16][72];
+        {
+            float xs = x_scale[gm0];
+            tile[gm0][gn00 - n_cta] = f32_to_bf16(a00 * xs);
+            tile[gm0][gn01 - n_cta] = f32_to_bf16(a01 * xs);
+            tile[gm0][gn10 - n_cta] = f32_to_bf16(a10 * xs);
+            tile[gm0][gn11 - n_cta] = f32_to_bf16(a11 * xs);
+        }
+        {
+            float xs = x_scale[gm8];
+            tile[gm8][gn00 - n_cta] = f32_to_bf16(a02 * xs);
+            tile[gm8][gn01 - n_cta] = f32_to_bf16(a03 * xs);
+            tile[gm8][gn10 - n_cta] = f32_to_bf16(a12 * xs);
+            tile[gm8][gn11 - n_cta] = f32_to_bf16(a13 * xs);
+        }
+        __syncthreads();
+        int row = threadIdx.x >> 3;
+        int part = threadIdx.x & 7;
+        uint4 v = reinterpret_cast<const uint4*>(tile[row])[part];
+        reinterpret_cast<uint4*>(y + row * N + n_cta)[part] = v;
+        const uint16_t* p = reinterpret_cast<const uint16_t*>(&v);
+        float mx = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; j++) mx = fmaxf(mx, fabsf(bf16_to_f32(p[j])));
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 2));
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 1));
+        half sc = __float2half(fmaxf(mx, 1e-12f) / 127.0f);
+        float inv = 1.0f / fmaxf(__half2float(sc), 1e-12f);
+        uint2 packed;
+        #pragma unroll
+        for (int j = 0; j < 8; j++) {
+            int q = __float2int_rn(bf16_to_f32(p[j]) * inv);
+            reinterpret_cast<int8_t*>(&packed)[j] = (int8_t)max(-127, min(127, q));
+        }
+        // The stream's default cuStreamWriteValue32 fence precedes the peer signal.
+        reinterpret_cast<uint2*>(peer_qs + row * N + n_cta)[part] = packed;
+        if ((part & 3) == 0) peer_sc[(row * N + n_cta) / 32 + part / 4] = sc;
+        return;
+    }
     if (gm0 < M) {
         float xs = x_scale[gm0];
         if (gn00 < N) y[(size_t)gm0 * N + gn00] = f32_to_bf16(a00 * xs);
@@ -488,6 +533,36 @@ extern "C" __global__ void gemm_fq4_i8_mma_bn64(
         if (gn10 < N) y[(size_t)gm8 * N + gn10] = f32_to_bf16(a12 * xs);
         if (gn11 < N) y[(size_t)gm8 * N + gn11] = f32_to_bf16(a13 * xs);
     }
+}
+
+extern "C" __global__ void gemm_fq4_i8_mma_bn64(
+    const uint32_t* __restrict__ qw,
+    const half2* __restrict__ sc_off_gm,
+    const int8_t* __restrict__ xq,
+    const float* __restrict__ x_scale,
+    const float* __restrict__ x_gsum,
+    uint16_t* __restrict__ y,
+    int M,
+    int N,
+    int K
+) {
+    fq4_bn64<false>(qw, sc_off_gm, xq, x_scale, x_gsum, y, M, N, K, nullptr, nullptr);
+}
+
+extern "C" __global__ void gemm_fq4_i8_mma_bn64_q8(
+    const uint32_t* __restrict__ qw,
+    const half2* __restrict__ sc_off_gm,
+    const int8_t* __restrict__ xq,
+    const float* __restrict__ x_scale,
+    const float* __restrict__ x_gsum,
+    uint16_t* __restrict__ y,
+    int M,
+    int N,
+    int K,
+    int8_t* __restrict__ peer_qs,
+    half* __restrict__ peer_sc
+) {
+    fq4_bn64<true>(qw, sc_off_gm, xq, x_scale, x_gsum, y, M, N, K, peer_qs, peer_sc);
 }
 
 // ============================================================================
