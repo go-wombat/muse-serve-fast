@@ -7,7 +7,7 @@
 //!   - 2-stage `cp.async` bank-conflict-free SM86 INT8 Tensor Core GEMM (`BM=32, BN=64`) for `M>32`
 //! - Grouped-Head (`G=16`) SM86 FP16 Tensor Core FlashAttention & FlashDecoding + fused gate+INT8 quant
 //! - NCCL-free TP=2 via coalesced `uint4` WC mapped host memory + fused `AllReduce + PostNorm + Res + Next PreNorm + INT8 Quant`
-//! - Hybrid KV cache: 39 SWA-2048 BF16 ring layers (`52 MB/GPU`) + 13 Global NoPE INT8 layers
+//! - Hybrid KV cache: 39 SWA-2048 FP16 ring layers (`52 MB/GPU`) + 13 Global NoPE INT8 layers
 //! - Dual-GPU CUDA Graph capture for `M = 1` and `M = 16`
 
 use anyhow::{bail, Result};

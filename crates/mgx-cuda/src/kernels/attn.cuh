@@ -16,7 +16,7 @@
 // ============================================================================
 
 // Apply QK-norm + optional NeoX RoPE to Q and K, and write K, V into either:
-//   is_sliding == 1: BF16 ring buffer (slot = kv_pos % ring_cap)
+//   is_sliding == 1: FP16 ring buffer (slot = kv_pos % ring_cap)
 //   is_sliding == 0: INT8 per-token-head global KV cache (slot = kv_pos)
 // Supports Verify-16 Tree via optional `tree_pos_off[16]` (RoPE uses base_pos + depth;
 // KV slot uses base_pos + t so all 16 tree nodes coexist cleanly!).
@@ -111,8 +111,9 @@ extern "C" __global__ void qk_norm_rope_kv_write(
         if (is_sliding) {
             int slot = kv_pos % ring_cap;
             size_t off = ((size_t)slot * n_kv + kvh) * 128 + d;
-            reinterpret_cast<uint16_t*>(k_cache)[off] = f32_to_bf16(y);
-            reinterpret_cast<uint16_t*>(v_cache)[off] = f32_to_bf16(v);
+            // Store exactly the BF16-rounded inputs used by the FP16 attention MMA.
+            reinterpret_cast<half*>(k_cache)[off] = __float2half(bf16_to_f32(f32_to_bf16(y)));
+            reinterpret_cast<half*>(v_cache)[off] = __float2half(bf16_to_f32(f32_to_bf16(v)));
         } else {
             float ky = bf16_to_f32(f32_to_bf16(y));
             float ka = warp_max(fabsf(ky));
@@ -152,7 +153,7 @@ extern "C" __global__ void qk_norm_rope_kv_write(
 // Grid: (n_kv, M, n_splits), Block: 128 (4 warps)
 extern "C" __global__ void attn_gqa16_tc_stage1(
     const uint16_t* __restrict__ q,      // [M, n_q, 128] BF16 (n_q = n_kv * 16)
-    const void* __restrict__ k_cache,    // BF16 ring if sliding, int8 if global
+    const void* __restrict__ k_cache,    // FP16 ring if sliding, int8 if global
     const void* __restrict__ v_cache,
     const half* __restrict__ k_scale,    // [max_ctx, n_kv] fp16 (global only)
     const half* __restrict__ v_scale,
@@ -206,11 +207,10 @@ extern "C" __global__ void attn_gqa16_tc_stage1(
         return;
     }
 
-    // Bank-conflict-free shared memory (~23 KB total -> 4 CTAs/SM!)
-    // +2 half padding (stride 130 half = 65 banks, 34 half = 17 banks -> ZERO bank conflicts!)
-    __shared__ __align__(16) half s_Q[16][130];   // 4.16 KB
-    __shared__ __align__(16) half s_K[32][130];   // 8.32 KB
-    __shared__ __align__(16) half s_VT[128][34];  // 8.70 KB (transposed V: [d][t_loc])
+    // Every row is 16-byte aligned for cp.async and ldmatrix.
+    __shared__ __align__(16) half s_Q[16][136];
+    __shared__ __align__(16) half s_K[32][136];
+    __shared__ __align__(16) half s_V[32][136];
     __shared__ float s_S[16][34];                 // 2.18 KB
     __shared__ __align__(16) half s_P[16][34];    // 1.09 KB
     __shared__ float s_m[16];
@@ -239,42 +239,27 @@ extern "C" __global__ void attn_gqa16_tc_stage1(
 
     int d_base = wid * 32;
 
-    // Loop over KV in tiles of 32 tokens
+    // Load V while computing QK and fetch the next K during softmax and PV.
+    auto issue = [&](int p0, bool key) {
+        const half* src = static_cast<const half*>(key ? k_cache : v_cache);
+        #pragma unroll
+        for (int wave = 0; wave < 4; ++wave) {
+            int tl = wave * 8 + (threadIdx.x >> 4);
+            int d0 = (threadIdx.x & 15) * 8;
+            int slot = (p0 + tl) % ring_cap;
+            int off = (slot * n_kv + kvh) * 128 + d0;
+            half* dst = key ? s_K[tl] : s_V[tl];
+            cp_async_16_ca(dst + d0, src + off, p0 + tl < hi);
+        }
+        cp_async_commit();
+    };
+    if (is_sliding) issue(lo, true);
+
     for (int p0 = lo; p0 < hi; p0 += 32) {
         int tile_len = min(32, hi - p0);
-
-        // 1. Load K[32, 128] & V[32, 128] into s_K[32][130] & s_VT[128][34] using coalesced reads!
         if (is_sliding) {
-            const uint16_t* kc = reinterpret_cast<const uint16_t*>(k_cache);
-            const uint16_t* vc = reinterpret_cast<const uint16_t*>(v_cache);
-            // 128 threads = 16 uint4s per row (1 row per iteration? No: 128 threads = 1 row of 128 BF16!)
-            // Coalesced 16-byte loads: 16 threads per row (8 BF16 each) -> 8 rows per wave, 4 waves = 32 rows!
-            int r_in_wave = threadIdx.x >> 4; // 0..7
-            int c8 = threadIdx.x & 15;        // 0..15 (uint4 col = 8 BF16s)
-            int d0 = c8 * 8;
-            #pragma unroll
-            for (int wave = 0; wave < 4; wave++) {
-                int tl = wave * 8 + r_in_wave;
-                if (tl < tile_len) {
-                    int slot = (p0 + tl) % ring_cap;
-                    size_t base = ((size_t)slot * n_kv + kvh) * 128 + d0;
-                    uint4 ku = *reinterpret_cast<const uint4*>(kc + base);
-                    uint4 vu = *reinterpret_cast<const uint4*>(vc + base);
-                    const uint16_t* kp = reinterpret_cast<const uint16_t*>(&ku);
-                    const uint16_t* vp = reinterpret_cast<const uint16_t*>(&vu);
-                    #pragma unroll
-                    for (int k = 0; k < 8; k++) {
-                        s_K[tl][d0 + k] = __float2half(bf16_to_f32(kp[k]));
-                        s_VT[d0 + k][tl] = __float2half(bf16_to_f32(vp[k]));
-                    }
-                } else {
-                    #pragma unroll
-                    for (int k = 0; k < 8; k++) {
-                        s_K[tl][d0 + k] = __float2half(0.0f);
-                        s_VT[d0 + k][tl] = __float2half(0.0f);
-                    }
-                }
-            }
+            issue(p0, false);
+            cp_async_wait<1>();
         } else {
             // Global INT8 KV: 8 threads per row (16 INT8s = 1 uint4 each) -> 16 rows per wave, 2 waves = 32 rows!
             const int8_t* kc = reinterpret_cast<const int8_t*>(k_cache);
@@ -300,14 +285,14 @@ extern "C" __global__ void attn_gqa16_tc_stage1(
                     for (int k = 0; k < 16; k++) {
                         // Store K unscaled (INT8 in [-127..127] exact in FP16!) and multiply by ksc after QK^T!
                         s_K[tl][d0 + k] = __float2half((float)kp[k]);
-                        s_VT[d0 + k][tl] = __float2half((float)vp[k] * vsc);
+                        s_V[tl][d0 + k] = __float2half((float)vp[k] * vsc);
                     }
                 } else {
                     if (c16 == 0) s_ksc[tl] = 0.0f;
                     #pragma unroll
                     for (int k = 0; k < 16; k++) {
                         s_K[tl][d0 + k] = __float2half(0.0f);
-                        s_VT[d0 + k][tl] = __float2half(0.0f);
+                        s_V[tl][d0 + k] = __float2half(0.0f);
                     }
                 }
             }
@@ -321,13 +306,15 @@ extern "C" __global__ void attn_gqa16_tc_stage1(
         #pragma unroll
         for (int ks = 0; ks < 8; ks++) {
             int k0 = ks * 16;
-            uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_Q[gid][k0 + 2 * tid]);
-            uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_Q[gid + 8][k0 + 2 * tid]);
-            uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_Q[gid][k0 + 8 + 2 * tid]);
-            uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_Q[gid + 8][k0 + 8 + 2 * tid]);
+            uint32_t a0, a1, a2, a3;
+            uint32_t sq = __cvta_generic_to_shared(&s_Q[lane & 15][k0 + (lane >> 4) * 8]);
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                         : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(sq) : "memory");
 
-            uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_K[kn_base + gid][k0 + 2 * tid]);
-            uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_K[kn_base + gid][k0 + 8 + 2 * tid]);
+            uint32_t b0, b1;
+            uint32_t sm = __cvta_generic_to_shared(&s_K[kn_base + (lane & 7)][k0 + (lane & 8)]);
+            asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
+                         : "=r"(b0), "=r"(b1) : "r"(sm) : "memory");
 
             asm volatile(
                 "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
@@ -355,6 +342,10 @@ extern "C" __global__ void attn_gqa16_tc_stage1(
         s_S[gid + 8][c1] = allow_col(c1) ? (s3 * sc1) : -1e30f;
         __syncthreads();
 
+        if (is_sliding) {
+            if (p0 + 32 < hi) issue(p0 + 32, true);
+            else cp_async_commit(); // Keep the V group penultimate for wait<1> on the last tile.
+        }
         // 3. Online Softmax across the 32 columns for each of the 16 Q rows!
         // 4 warps each process 4 rows (1 warp = 32 lanes = 32 columns -> ZERO block syncs inside!)
         #pragma unroll
@@ -374,6 +365,7 @@ extern "C" __global__ void attn_gqa16_tc_stage1(
                 s_m[row] = new_m;
             }
         }
+        if (is_sliding) cp_async_wait<1>();
         __syncthreads();
 
         // 4. Rescale O accumulators in registers by s_alpha[gid] / s_alpha[gid+8]
@@ -399,9 +391,10 @@ extern "C" __global__ void attn_gqa16_tc_stage1(
 
             #pragma unroll
             for (int ni = 0; ni < 4; ni++) {
-                int dr = d_base + ni * 8 + gid;
-                uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_VT[dr][k0 + 2 * tid]);
-                uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_VT[dr][k0 + 8 + 2 * tid]);
+                uint32_t b0, b1;
+                uint32_t sm = __cvta_generic_to_shared(&s_V[k0 + (lane & 15)][d_base + ni * 8]);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
+                             : "=r"(b0), "=r"(b1) : "r"(sm) : "memory");
                 asm volatile(
                     "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                     "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
@@ -413,6 +406,7 @@ extern "C" __global__ void attn_gqa16_tc_stage1(
         __syncthreads();
     }
 
+    if (is_sliding) cp_async_wait<0>();
     // Write partial (m, l) and O[16, 128] to global scratch!
     if (threadIdx.x < 16) {
         int h = q_base + threadIdx.x;
@@ -628,8 +622,8 @@ extern "C" __global__ void attn_gqa16_tc_prefill2(
                     const uint16_t* vp = reinterpret_cast<const uint16_t*>(&vu);
                     #pragma unroll
                     for (int k = 0; k < 8; k++) {
-                        s_K[tl][d0 + k] = __float2half(bf16_to_f32(kp[k]));
-                        s_VT[d0 + k][tl] = __float2half(bf16_to_f32(vp[k]));
+                        s_K[tl][d0 + k] = __ushort_as_half(kp[k]);
+                        s_VT[d0 + k][tl] = __ushort_as_half(vp[k]);
                     }
                 } else {
                     #pragma unroll
