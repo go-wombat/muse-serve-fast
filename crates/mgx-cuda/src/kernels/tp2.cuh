@@ -342,6 +342,7 @@ extern "C" __global__ void tp2_reduce_postnorm_res_fused(
     // Pass 2: Apply post_norm_w, add to residual, store updated residual to HBM AND s_v,
     // and accumulate ss_pre for fused next PreNorm!
     float ss_pre = 0.0f;
+    #pragma unroll 26
     for (int i = threadIdx.x; i < H; i += 256) {
         float normed = bf16_to_f32(f32_to_bf16(bf16_to_f32(s_v[i]) * inv_rms_post * post_norm_w[i]));
         uint16_t r_new = f32_to_bf16(bf16_to_f32(res_row[i]) + normed);
@@ -368,6 +369,7 @@ extern "C" __global__ void tp2_reduce_postnorm_res_fused(
 
     // Pass 3: Next PreNorm + amax (pure on-chip s_v!)
     float amax = 0.0f;
+    #pragma unroll 26
     for (int i = threadIdx.x; i < H; i += 256) {
         uint16_t yb = f32_to_bf16(bf16_to_f32(s_v[i]) * inv_rms_pre * next_pre_norm_w[i]);
         s_v[i] = yb;

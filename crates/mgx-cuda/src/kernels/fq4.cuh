@@ -1121,7 +1121,7 @@ extern "C" __global__ void __launch_bounds__(128, 3) lm_head_fq4_i8_mma_bn64_top
 // One activation tile and two swizzled weight tiles plus scales and sums use 33 KiB.
 // Grid: (ceil(M / 64), ceil(N / 64)), Block: 128. Adjacent blocks reuse packed weights.
 // ============================================================================
-extern "C" __global__ void __launch_bounds__(128, 3) gemm_fq4_i8_mma_prefill64(
+extern "C" __global__ void __launch_bounds__(128, 2) gemm_fq4_i8_mma_prefill64(
     const uint32_t* __restrict__ qw,
     const half2* __restrict__ sc_off,
     const int8_t* __restrict__ xq,

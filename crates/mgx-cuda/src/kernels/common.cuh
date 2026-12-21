@@ -257,6 +257,7 @@ extern "C" __global__ void swiglu_quant_i8_g256(
     const uint4* uv4 = reinterpret_cast<const uint4*>(u_row);
     uint4* sv4 = reinterpret_cast<uint4*>(s_act);
     int n_vec = I_half >> 3;
+    #pragma unroll 3
     for (int v = threadIdx.x; v < n_vec; v += 512) {
         uint4 gu_v = gv4[v];
         uint4 uu_v = uv4[v];
@@ -288,6 +289,7 @@ extern "C" __global__ void swiglu_quant_i8_g256(
     __syncthreads();
     float inv_sc = 1.0f / smem[0];
 
+    #pragma unroll 3
     for (int g = wid; g < n_groups; g += 16) {
         int base = (g << 8) + (lane << 3);
         uint4 a8 = *reinterpret_cast<const uint4*>(s_act + base);

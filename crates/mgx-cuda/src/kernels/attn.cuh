@@ -148,6 +148,57 @@ extern "C" __global__ void qk_norm_rope_kv_write(
     }
 }
 
+// The global attention kernels stage the next INT8 tile in registers during MMA.
+template<int Waves>
+struct GlobalKvTile {
+    uint4 ku[Waves], vu[Waves];
+    half ks[Waves], vs[Waves];
+
+    __device__ __forceinline__ void fetch(int pos, int hi, int n_kv, int kvh,
+                                        const void* k_cache, const void* v_cache,
+                                        const half* k_scale, const half* v_scale) {
+        #pragma unroll
+        for (int i = 0; i < Waves; ++i) {
+            int p = pos + i * (32 / Waves) + (threadIdx.x >> 3);
+            int col = threadIdx.x & 7;
+            size_t row = (size_t)p * n_kv + kvh;
+            ks[i] = p < hi ? k_scale[row] : __float2half(0.f);
+            vs[i] = p < hi ? v_scale[row] : __float2half(0.f);
+            ku[i] = p < hi ? static_cast<const uint4*>(k_cache)[row * 8 + col] : uint4{};
+            vu[i] = p < hi ? static_cast<const uint4*>(v_cache)[row * 8 + col] : uint4{};
+        }
+    }
+
+    __device__ __forceinline__ void decode(half s_K[][136], half s_V[][136], float* s_ksc) {
+        // XOR maps signed bytes to 0..255. Insert each as the low byte of
+        // 1024.0h (spacing 1), then subtract 1152 to recover the exact integer.
+        auto unpack = [](uint32_t x, half2* dst, half2 factor, bool scale_v) {
+            uint32_t u = x ^ 0x80808080u;
+            uint32_t a = __byte_perm(u, 0x64646464u, 0x4140);
+            uint32_t b = __byte_perm(u, 0x64646464u, 0x4342);
+            half2 bias = __float2half2_rn(1152.f);
+            half2 low = __hsub2(*reinterpret_cast<half2*>(&a), bias);
+            half2 high = __hsub2(*reinterpret_cast<half2*>(&b), bias);
+            dst[0] = scale_v ? __hmul2(low, factor) : low;
+            dst[1] = scale_v ? __hmul2(high, factor) : high;
+        };
+        #pragma unroll
+        for (int wave = 0; wave < Waves; ++wave) {
+            int tl = wave * (32 / Waves) + (threadIdx.x >> 3);
+            int col = threadIdx.x & 7;
+            half2* dk = reinterpret_cast<half2*>(&s_K[tl][col * 16]);
+            half2* dv = reinterpret_cast<half2*>(&s_V[tl][col * 16]);
+            if (col == 0) s_ksc[tl] = __half2float(ks[wave]);
+            half2 factor = __half2half2(vs[wave]);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                unpack(reinterpret_cast<uint32_t*>(&ku[wave])[j], dk + 2 * j, factor, false);
+                unpack(reinterpret_cast<uint32_t*>(&vu[wave])[j], dv + 2 * j, factor, true);
+            }
+        }
+    }
+};
+
 // Grouped-Head (G=16) SM86 FP16 Tensor Core Split-KV FlashAttention!
 // ONE CTA processes ALL 16 Q heads for (kvh, t, s) in 32-token KV tiles!
 // Grid: (n_kv, M, n_splits), Block: 128 (4 warps)
@@ -213,8 +264,8 @@ extern "C" __global__ void attn_gqa16_tc_stage1(
     __shared__ __align__(16) half s_V[32][136];
     __shared__ float s_S[16][34];                 // 2.18 KB
     __shared__ __align__(16) half s_P[16][34];    // 1.09 KB
-    __shared__ float s_m[16];
-    __shared__ float s_l[16];
+    float row_m[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+    float row_l[4] = {};
     __shared__ float s_alpha[16];
     __shared__ float s_ksc[32];
 
@@ -222,10 +273,6 @@ extern "C" __global__ void attn_gqa16_tc_stage1(
     for (int qh = 0; qh < 16; qh++) {
         float qv = bf16_to_f32(q[((size_t)t * n_q + (q_base + qh)) * 128 + threadIdx.x]);
         s_Q[qh][threadIdx.x] = __float2half(qv);
-    }
-    if (threadIdx.x < 16) {
-        s_m[threadIdx.x] = -1e30f;
-        s_l[threadIdx.x] = 0.0f;
     }
     __syncthreads();
 
@@ -240,20 +287,24 @@ extern "C" __global__ void attn_gqa16_tc_stage1(
     int d_base = wid * 32;
 
     // Load V while computing QK and fetch the next K during softmax and PV.
+    int ring_start = is_sliding ? lo % ring_cap : 0;
     auto issue = [&](int p0, bool key) {
         const half* src = static_cast<const half*>(key ? k_cache : v_cache);
         #pragma unroll
         for (int wave = 0; wave < 4; ++wave) {
             int tl = wave * 8 + (threadIdx.x >> 4);
             int d0 = (threadIdx.x & 15) * 8;
-            int slot = (p0 + tl) % ring_cap;
+            int slot = ring_start + (p0 - lo) + tl;
+            if (slot >= ring_cap) slot -= ring_cap;
             int off = (slot * n_kv + kvh) * 128 + d0;
             half* dst = key ? s_K[tl] : s_V[tl];
             cp_async_16_ca(dst + d0, src + off, p0 + tl < hi);
         }
         cp_async_commit();
     };
+    GlobalKvTile<2> tile;
     if (is_sliding) issue(lo, true);
+    else tile.fetch(lo, hi, n_kv, kvh, k_cache, v_cache, k_scale, v_scale);
 
     for (int p0 = lo; p0 < hi; p0 += 32) {
         int tile_len = min(32, hi - p0);
@@ -261,46 +312,11 @@ extern "C" __global__ void attn_gqa16_tc_stage1(
             issue(p0, false);
             cp_async_wait<1>();
         } else {
-            // Global INT8 KV: 8 threads per row (16 INT8s = 1 uint4 each) -> 16 rows per wave, 2 waves = 32 rows!
-            const int8_t* kc = reinterpret_cast<const int8_t*>(k_cache);
-            const int8_t* vc = reinterpret_cast<const int8_t*>(v_cache);
-            int r_in_wave = threadIdx.x >> 3; // 0..15
-            int c16 = threadIdx.x & 7;        // 0..7
-            int d0 = c16 * 16;
-            #pragma unroll
-            for (int wave = 0; wave < 2; wave++) {
-                int tl = wave * 16 + r_in_wave;
-                if (tl < tile_len) {
-                    int pos = p0 + tl;
-                    size_t sc_idx = (size_t)pos * n_kv + kvh;
-                    float ksc = __half2float(k_scale[sc_idx]);
-                    float vsc = __half2float(v_scale[sc_idx]);
-                    if (c16 == 0) s_ksc[tl] = ksc;
-                    size_t base = sc_idx * 128 + d0;
-                    uint4 ku = *reinterpret_cast<const uint4*>(kc + base);
-                    uint4 vu = *reinterpret_cast<const uint4*>(vc + base);
-                    const int8_t* kp = reinterpret_cast<const int8_t*>(&ku);
-                    const int8_t* vp = reinterpret_cast<const int8_t*>(&vu);
-                    #pragma unroll
-                    for (int k = 0; k < 16; k++) {
-                        // Store K unscaled (INT8 in [-127..127] exact in FP16!) and multiply by ksc after QK^T!
-                        s_K[tl][d0 + k] = __float2half((float)kp[k]);
-                        s_V[tl][d0 + k] = __float2half((float)vp[k] * vsc);
-                    }
-                } else {
-                    if (c16 == 0) s_ksc[tl] = 0.0f;
-                    #pragma unroll
-                    for (int k = 0; k < 16; k++) {
-                        s_K[tl][d0 + k] = __float2half(0.0f);
-                        s_V[tl][d0 + k] = __float2half(0.0f);
-                    }
-                }
-            }
+            tile.decode(s_K, s_V, s_ksc);
+            if (p0 + 32 < hi) tile.fetch(p0 + 32, hi, n_kv, kvh, k_cache, v_cache, k_scale, v_scale);
         }
         __syncthreads();
 
-        // 2. Compute S[16, 32] = Q[16, 128] @ K[32, 128]^T using SM86 FP16 Tensor Cores!
-        // Warp wid (0..3) computes 8 columns: n_base = wid * 8 .. wid * 8 + 7!
         int kn_base = wid * 8;
         float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
         #pragma unroll
@@ -353,17 +369,15 @@ extern "C" __global__ void attn_gqa16_tc_stage1(
             int row = wid * 4 + r;
             float val = s_S[row][lane];
             float row_max = warp_max(val);
-            float prev_m = s_m[row];
+            float prev_m = row_m[r];
             float new_m = fmaxf(prev_m, row_max);
             float p = (val > -1e29f) ? __expf(val - new_m) : 0.0f;
             float p_sum = warp_sum(p);
             s_P[row][lane] = __float2half(p);
-            if (lane == 0) {
-                float alpha = (prev_m > -1e29f) ? __expf(prev_m - new_m) : 0.0f;
-                s_alpha[row] = alpha;
-                s_l[row] = s_l[row] * alpha + p_sum;
-                s_m[row] = new_m;
-            }
+            float alpha = (prev_m > -1e29f) ? __expf(prev_m - new_m) : 0.0f;
+            if (lane == 0) s_alpha[row] = alpha;
+            row_l[r] = row_l[r] * alpha + p_sum;
+            row_m[r] = new_m;
         }
         if (is_sliding) cp_async_wait<1>();
         __syncthreads();
@@ -408,11 +422,14 @@ extern "C" __global__ void attn_gqa16_tc_stage1(
 
     if (is_sliding) cp_async_wait<0>();
     // Write partial (m, l) and O[16, 128] to global scratch!
-    if (threadIdx.x < 16) {
-        int h = q_base + threadIdx.x;
-        size_t ml_off = (((size_t)t * n_q + h) * n_splits + s) * 2;
-        part_ml[ml_off] = s_m[threadIdx.x];
-        part_ml[ml_off + 1] = s_l[threadIdx.x];
+    if (lane == 0) {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            int h = q_base + wid * 4 + r;
+            size_t ml_off = (((size_t)t * n_q + h) * n_splits + s) * 2;
+            part_ml[ml_off] = row_m[r];
+            part_ml[ml_off + 1] = row_l[r];
+        }
     }
     int h0 = q_base + gid;
     int h8 = q_base + gid + 8;
@@ -610,55 +627,17 @@ extern "C" __global__ void attn_gqa16_tc_prefill2(
     };
 
     // Prefetch the next global INT8 tile before computing on this one.
-    uint4 ku[4], vu[4];
-    half ks[4], vs[4];
-    auto fetch = [&](int pos) {
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            int p = pos + i * 8 + (threadIdx.x >> 3);
-            int col = threadIdx.x & 7;
-            size_t row = (size_t)p * n_kv + kvh;
-            ks[i] = p < k_end ? k_scale[row] : __float2half(0.f);
-            vs[i] = p < k_end ? v_scale[row] : __float2half(0.f);
-            ku[i] = p < k_end ? static_cast<const uint4*>(k_cache)[row * 8 + col] : uint4{};
-            vu[i] = p < k_end ? static_cast<const uint4*>(v_cache)[row * 8 + col] : uint4{};
-        }
-    };
+    GlobalKvTile<4> tile;
     if (is_sliding) issue(k_start, true);
-    else fetch(k_start);
+    else tile.fetch(k_start, k_end, n_kv, kvh, k_cache, v_cache, k_scale, v_scale);
 
     for (int p0 = k_start; p0 < k_end; p0 += 32) {
         if (is_sliding) {
             issue(p0, false);
             cp_async_wait<1>();
         } else {
-            // XOR maps signed bytes to 0..255. Insert each as the low byte of
-            // 1024.0h (spacing 1), then subtract 1152 to recover the exact integer.
-            auto unpack = [](uint32_t x, half2* dst, half2 factor, bool scale_v) {
-                uint32_t u = x ^ 0x80808080u;
-                uint32_t a = __byte_perm(u, 0x64646464u, 0x4140);
-                uint32_t b = __byte_perm(u, 0x64646464u, 0x4342);
-                half2 bias = __float2half2_rn(1152.f);
-                half2 lo = __hsub2(*reinterpret_cast<half2*>(&a), bias);
-                half2 hi = __hsub2(*reinterpret_cast<half2*>(&b), bias);
-                dst[0] = scale_v ? __hmul2(lo, factor) : lo;
-                dst[1] = scale_v ? __hmul2(hi, factor) : hi;
-            };
-            #pragma unroll
-            for (int wave = 0; wave < 4; ++wave) {
-                int tl = wave * 8 + (threadIdx.x >> 3);
-                int col = threadIdx.x & 7;
-                half2* dk = reinterpret_cast<half2*>(&s_K[tl][col * 16]);
-                half2* dv = reinterpret_cast<half2*>(&s_V[tl][col * 16]);
-                if (col == 0) s_ksc[tl] = __half2float(ks[wave]);
-                half2 factor = __half2half2(vs[wave]);
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    unpack(reinterpret_cast<uint32_t*>(&ku[wave])[j], dk + 2 * j, factor, false);
-                    unpack(reinterpret_cast<uint32_t*>(&vu[wave])[j], dv + 2 * j, factor, true);
-                }
-            }
-            if (p0 + 32 < k_end) fetch(p0 + 32);
+            tile.decode(s_K, s_V, s_ksc);
+            if (p0 + 32 < k_end) tile.fetch(p0 + 32, k_end, n_kv, kvh, k_cache, v_cache, k_scale, v_scale);
         }
         __syncthreads();
 
