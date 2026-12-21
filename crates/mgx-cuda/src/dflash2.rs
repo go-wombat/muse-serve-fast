@@ -577,7 +577,7 @@ impl DFlash2Engine {
         } else if m >= 64 {
             do_launch(
                 self.k.gemm_fq4_i8_mma_prefill64,
-                ((n as u32).div_ceil(64), (m as u32).div_ceil(64), 1),
+                ((m as u32).div_ceil(64), (n as u32).div_ceil(64), 1),
                 128,
                 &[
                     Arg::P(qw_ptr),

@@ -272,8 +272,9 @@ pub struct MgxEngine {
     pub pos: usize,
     pub use_graphs: bool,
     embed: HostEmbedTable,
-    host_emb_stage: HostBuf,
-    host_pp_kv: Option<HostBuf>,
+    host_stage: HostBuf,
+    // Exclusive end of the prefix shared by the TP and PP KV caches.
+    pp_synced: usize,
     ranks: Vec<RankState>,
     exchange: Option<Tp2Exchange>,
     graphs: HashMap<(usize, usize, bool), Vec<GraphExec>>,
@@ -327,14 +328,11 @@ impl MgxEngine {
         }
 
         ranks[0].gpu.bind();
-        let host_emb_stage = HostBuf::new(crate::handoff::MAX_EXCHANGE_TOKENS * cfg.hidden_size * 2, false)?;
-        let host_pp_kv = if any_pp {
-            // KV staging and the two BF16 tap rows reuse the same pinned space.
-            let tap_bytes = MAX_EXCHANGE_TOKENS * 2 * cfg.hidden_size * 2;
-            Some(HostBuf::new(tap_bytes.max(32 * 1024 * 1024), false)?)
-        } else {
-            None
-        };
+        // Embedding upload, KV transfer and DFlash tap transfer are separated
+        // by stream syncs. Reuse the same pinned space for all three phases.
+        let emb_bytes = MAX_EXCHANGE_TOKENS * cfg.hidden_size * 2;
+        let stage_bytes = if any_pp { (2 * emb_bytes).max(32 * 1024 * 1024) } else { emb_bytes };
+        let host_stage = HostBuf::new(stage_bytes, false)?;
         let exchange = if tp_size == 2 {
             Some(Tp2Exchange::new()?)
         } else {
@@ -346,10 +344,10 @@ impl MgxEngine {
             topology,
             max_ctx,
             pos: 0,
+            pp_synced: 0,
             use_graphs: true,
             embed,
-            host_emb_stage,
-            host_pp_kv,
+            host_stage,
             ranks,
             exchange,
             graphs: HashMap::new(),
@@ -376,6 +374,7 @@ impl MgxEngine {
 
     pub fn reset(&mut self) {
         self.pos = 0;
+        self.pp_synced = 0;
     }
 
     fn launch_mlp_down(
@@ -474,7 +473,7 @@ impl MgxEngine {
                 ],
             )
         } else if m >= 64 {
-            let grid = ((mat.n as u32).div_ceil(64), (m as u32).div_ceil(64), 1);
+            let grid = ((m as u32).div_ceil(64), (mat.n as u32).div_ceil(64), 1);
             rs.gpu.launch(
                 rs.k.gemm_fq4_i8_mma_prefill64,
                 grid,
@@ -667,7 +666,7 @@ impl MgxEngine {
                 rs.gpu.launch(
                     rs.k.attn_gqa16_tc_prefill2,
                     (n_kv as u32, (m as u32).div_ceil(2), 1),
-                    128,
+                    64,
                     0,
                     &[
                         Arg::P(rs.s.q_rot.ptr),
@@ -1113,15 +1112,31 @@ impl MgxEngine {
             bail!("context overflow: {} + {} > {}", self.pos, tokens.len(), self.max_ctx);
         }
         let pp = self.ranks.len() == 2 && !self.ranks[0].w.pp_peer.is_empty();
+        let pp_mb = if pp && tokens.len() >= 128 {
+            std::env::var("MGX_PP2_MB")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&v| v == 64 || v == 128 || v == 256)
+                .unwrap_or(128)
+        } else {
+            0
+        };
         let limit = if pp { MAX_EXCHANGE_TOKENS } else { MAX_CHUNK_M };
         let keep_from = if prefill { end.saturating_sub(2048) } else { self.pos };
         let mut out = Vec::new();
-        for (i, chunk) in tokens.chunks(limit).enumerate() {
+        let mut remaining = tokens;
+        while !remaining.is_empty() {
             let start = self.pos;
+            // Before the DFlash window both exchange slots can form one pipeline
+            // of up to 32 micro-batches. Keep tap-producing chunks within one slot.
+            let wide = pp_mb * 32 >= 2 * limit && start + 2 * limit <= keep_from;
+            let len = if wide { 2 * limit } else { remaining.len().min(limit) };
+            let (chunk, rest) = remaining.split_at(len);
+            remaining = rest;
             let last = start + chunk.len() == end;
             let taps = self.dflash.is_some() && start + chunk.len() > keep_from;
             out = if pp && chunk.len() >= 128 && (start == 0 || chunk.len() >= 256) {
-                self.forward_pp2_prefill(chunk, last, i == 0, taps)?
+                self.forward_pp2_prefill(chunk, pp_mb, last, taps)?
             } else {
                 self.forward_chunk_impl(chunk, last, false)?
             };
@@ -1380,7 +1395,7 @@ impl MgxEngine {
                 rs.gpu.launch(
                     rs.k.attn_gqa16_tc_prefill2,
                     (n_kv as u32, (mb_len as u32).div_ceil(2), 1),
-                    128,
+                    64,
                     0,
                     &[
                         Arg::P(rs.s.q_rot.ptr),
@@ -1549,7 +1564,7 @@ impl MgxEngine {
         let swa_row_b = n_kv * hd * 2;
         let glob_row_b = n_kv * hd;
         let sc_row_b = n_kv * 2;
-        let host_base = self.host_pp_kv.as_ref().unwrap().host_ptr();
+        let host_base = self.host_stage.host_ptr();
         let half_cap = 16 * 1024 * 1024usize;
 
         // Process in slices of <= 512 tokens so each direction fits in <= 6 MB (well under 16 MB)!
@@ -1576,6 +1591,10 @@ impl MgxEngine {
                         let idx = if use_subset { swa_sub } else { swa_full };
                         swa_sub += 1;
                         swa_full += 1;
+                        // Earlier positions have already wrapped out of this ring.
+                        if cur_pos + cur_cnt <= (pos_start + count).saturating_sub(SWA_RING_CAP) {
+                            continue;
+                        }
                         let r0 = cur_pos % SWA_RING_CAP;
                         let len1 = cur_cnt.min(SWA_RING_CAP - r0);
                         let len2 = cur_cnt - len1;
@@ -1657,8 +1676,8 @@ impl MgxEngine {
     fn forward_pp2_prefill(
         &mut self,
         tokens: &[u32],
+        pp_mb: usize,
         compute_logits: bool,
-        first_chunk: bool,
         capture_taps: bool,
     ) -> Result<Vec<Vec<(u32, f32)>>> {
         let m = tokens.len();
@@ -1666,26 +1685,22 @@ impl MgxEngine {
         let start_pos = self.pos;
         let split = self.ranks[0].w.pp_split;
         let n_layers = self.cfg.num_hidden_layers;
-        // TP decode can change either half of the prefix. Consecutive PP chunks
-        // already have both halves, including the previous chunk's new rows.
-        if first_chunk && start_pos > 0 {
-            self.sync_pp_kv_bidir(0, start_pos, false)?;
+        // A cached request may rewind the prefix or append TP-generated tokens.
+        self.pp_synced = self.pp_synced.min(start_pos);
+        if self.pp_synced < start_pos {
+            self.sync_pp_kv_bidir(self.pp_synced, start_pos - self.pp_synced, false)?;
         }
 
         // Gather token embeddings on CPU once into pinned staging buffer
         {
-            let dst: &mut [u16] = self.host_emb_stage.as_mut_slice();
+            let dst: &mut [u16] = self.host_stage.as_mut_slice();
             self.embed.gather_into(tokens, &mut dst[..m * h]);
         }
-        let host_emb_base = self.host_emb_stage.host_ptr();
+        let host_emb_base = self.host_stage.host_ptr();
 
-        let pp_mb: usize = std::env::var("MGX_PP2_MB")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&v| v == 64 || v == 128 || v == 256)
-            .unwrap_or(128);
         let n_mb = m.div_ceil(pp_mb);
         assert!(n_mb <= 32);
+        debug_assert!(!capture_taps || m <= MAX_EXCHANGE_TOKENS);
         let mut pos_arr = [0i32; 32];
         for mb in 0..n_mb {
             pos_arr[mb] = (start_pos + mb * pp_mb) as i32;
@@ -2027,11 +2042,12 @@ impl MgxEngine {
 
         // Sync the newly written complement KV heads (`~6 MB/dir` for 512 tok -> ~3 ms DMA!)
         self.sync_pp_kv_bidir(start_pos, m, true)?;
+        self.pp_synced = start_pos + m;
 
         // If DFlash-2 is attached, copy GPU1's compact taps 37 & 49 (`[m, 2, H]` <= 13.6 MB) to GPU0!
         if capture_taps {
             let tap_bytes = m * 2 * h * 2;
-            let host_p = self.host_pp_kv.as_ref().unwrap().host_ptr();
+            let host_p = self.host_stage.host_ptr();
             self.ranks[1].gpu.dtoh_ptr(host_p, self.ranks[1].s.tap_buf2.ptr, tap_bytes)?;
             self.ranks[1].gpu.sync()?;
             self.ranks[0].gpu.htod_ptr(self.ranks[0].s.tap_buf2.ptr, host_p, tap_bytes)?;
@@ -2090,19 +2106,20 @@ impl MgxEngine {
         let m = tokens.len();
         let h = self.cfg.hidden_size;
         let start_pos = self.pos;
+        self.pp_synced = self.pp_synced.min(start_pos);
         if start_pos + m > self.max_ctx {
             bail!("context overflow: {} + {} > {}", start_pos, m, self.max_ctx);
         }
 
         {
-            let dst: &mut [u16] = self.host_emb_stage.as_mut_slice();
+            let dst: &mut [u16] = self.host_stage.as_mut_slice();
             self.embed.gather_into(tokens, &mut dst[..m * h]);
         }
         let emb_bytes = m * h * 2;
         let pos_i32 = start_pos as i32;
 
         for rs in &self.ranks {
-            rs.gpu.htod_ptr(rs.s.h.ptr, self.host_emb_stage.host_ptr(), emb_bytes)?;
+            rs.gpu.htod_ptr(rs.s.h.ptr, self.host_stage.host_ptr(), emb_bytes)?;
             rs.gpu.htod_async(rs.s.pos_dev.ptr, &[pos_i32])?;
         }
 
@@ -2221,12 +2238,12 @@ impl MgxEngine {
         let start_pos = self.pos;
         let tokens = vec![1000u32; m];
         {
-            let dst: &mut [u16] = self.host_emb_stage.as_mut_slice();
+            let dst: &mut [u16] = self.host_stage.as_mut_slice();
             self.embed.gather_into(&tokens, &mut dst[..m * h]);
         }
         let pos_i32 = start_pos as i32;
         for rs in &self.ranks {
-            rs.gpu.htod_ptr(rs.s.h.ptr, self.host_emb_stage.host_ptr(), m * h * 2)?;
+            rs.gpu.htod_ptr(rs.s.h.ptr, self.host_stage.host_ptr(), m * h * 2)?;
             rs.gpu.htod_async(rs.s.pos_dev.ptr, &[pos_i32])?;
         }
         let n_splits = Self::choose_splits(start_pos + m, m);
@@ -2296,7 +2313,7 @@ impl MgxEngine {
                 rec(&mut ei)?; // 1: qk_rope
                 let layer_splits = if is_sliding { n_splits.min(8) } else { n_splits };
                 if m >= 32 && layer_splits == 1 {
-                    rs.gpu.launch(rs.k.attn_gqa16_tc_prefill2, (n_kv as u32, (m as u32).div_ceil(2), 1), 128, 0, &[
+                    rs.gpu.launch(rs.k.attn_gqa16_tc_prefill2, (n_kv as u32, (m as u32).div_ceil(2), 1), 64, 0, &[
                         Arg::P(rs.s.q_rot.ptr), Arg::P(kc), Arg::P(vc), Arg::P(ks), Arg::P(vs),
                         Arg::P(rs.s.part_o.ptr), Arg::P(rs.s.part_ml.ptr), Arg::P(rs.s.pos_dev.ptr),
                         Arg::I(m as i32), Arg::I(n_q as i32), Arg::I(n_kv as i32), Arg::I(SWA_RING_CAP as i32),

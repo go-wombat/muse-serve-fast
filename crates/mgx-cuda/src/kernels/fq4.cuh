@@ -1119,7 +1119,7 @@ extern "C" __global__ void __launch_bounds__(128, 3) lm_head_fq4_i8_mma_bn64_top
 // Wave-3 High-Intensity Prefill SM86 INT8 Tensor Core GEMM (BM=64, BN=64, BK=256)
 // Four warps in a 2x2 grid. Reuse each packed weight fragment across 32 rows.
 // One activation tile and two swizzled weight tiles plus scales and sums use 33 KiB.
-// Grid: (ceil(N / 64), ceil(M / 64)), Block: 128 (4 warps)
+// Grid: (ceil(M / 64), ceil(N / 64)), Block: 128. Adjacent blocks reuse packed weights.
 // ============================================================================
 extern "C" __global__ void __launch_bounds__(128, 3) gemm_fq4_i8_mma_prefill64(
     const uint32_t* __restrict__ qw,
@@ -1136,8 +1136,8 @@ extern "C" __global__ void __launch_bounds__(128, 3) gemm_fq4_i8_mma_prefill64(
     int lane = threadIdx.x & 31;
     int gid = lane >> 2;
     int tid = lane & 3;
-    int m_cta = blockIdx.y * 64;
-    int n_cta = blockIdx.x * 64;
+    int m_cta = blockIdx.x * 64;
+    int n_cta = blockIdx.y * 64;
     int n_groups = K >> 8;
     size_t row_words = (size_t)(K >> 3);
 
@@ -1152,8 +1152,6 @@ extern "C" __global__ void __launch_bounds__(128, 3) gemm_fq4_i8_mma_prefill64(
 
     int w_lane_c = threadIdx.x & 7;  // 0..7
     int w_lane_r = threadIdx.x >> 3; // 0..15 (4 waves)
-    int a_lane_c = threadIdx.x & 15; // 0..15
-    int a_lane_r = threadIdx.x >> 4; // 0..7 (8 waves)
 
     auto issue_w = [&](int stage, int g) {
         #pragma unroll
@@ -1177,36 +1175,44 @@ extern "C" __global__ void __launch_bounds__(128, 3) gemm_fq4_i8_mma_prefill64(
                          :: "r"(dst), "l"(src), "r"(gm < M ? 4 : 0) : "memory");
         }
     };
-    auto issue_a = [&](int g) {
+    auto issue_a = [&](int g, int part) {
         #pragma unroll
-        for (int wave = 0; wave < 8; wave++) {
-            int rm = wave * 8 + a_lane_r;
+        for (int wave = 0; wave < 4; wave++) {
+            int rm = wave * 16 + (threadIdx.x >> 3);
+            int a_lane_c = part * 8 + (threadIdx.x & 7);
             int gm = m_cta + rm;
             const void* src = (gm < M) ? (const void*)(xq + (size_t)gm * K + (g << 8) + (a_lane_c << 4)) : (const void*)xq;
-            cp_async_16_ca(&s_A[rm][(a_lane_c ^ ((rm & 3) * 2)) * 4], src, gm < M);
+            cp_async_16(&s_A[rm][(a_lane_c ^ ((rm & 3) * 2)) * 4], src, gm < M);
         }
     };
 
+    // Start the first half of A with W. The two 128-column halves can be
+    // refilled independently once all warps have consumed their half.
     issue_w(0, 0);
+    issue_a(0, 0);
     cp_async_commit();
 
     for (int g = 0; g < n_groups; g++) {
         int cur = g & 1;
         int nxt = cur ^ 1;
-        issue_a(g);
+        issue_a(g, 1);
         cp_async_commit();
-        cp_async_wait<0>();
+        cp_async_wait<1>();
         __syncthreads();
 
-        if (g + 1 < n_groups) {
-            issue_w(nxt, g + 1);
-            cp_async_commit();
-        }
+        if (g + 1 < n_groups) issue_w(nxt, g + 1);
+        cp_async_commit();
 
         int c[2][4][4] = {};
         int mr = wm * 32 + gid;
         #pragma unroll
         for (int ks = 0; ks < 8; ks++) {
+            if (ks == 4) {
+                cp_async_wait<1>();
+                __syncthreads();
+                if (g + 1 < n_groups) issue_a(g + 1, 0);
+                cp_async_commit();
+            }
             int k_i32 = (ks ^ (gid & 3)) * 8 + tid * 2;
             unsigned w_addr = __cvta_generic_to_shared(&s_W[cur][wn + lane][(ks ^ (lane & 7)) * 4]);
             uint32_t packed[4];
@@ -1249,6 +1255,7 @@ extern "C" __global__ void __launch_bounds__(128, 3) gemm_fq4_i8_mma_prefill64(
         }
         __syncthreads();
     }
+    cp_async_wait<0>();
 
     #pragma unroll
     for (int mi = 0; mi < 2; ++mi) {

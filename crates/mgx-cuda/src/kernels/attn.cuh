@@ -531,7 +531,7 @@ extern "C" __global__ void attn_merge_gate_quant_i8_g256(
 
 // Wave-3B: 2-Token-Per-CTA Prefill SM86 FP16 Tensor Core GQA-16 FlashAttention!
 // Processes 2 consecutive tokens (2 x 16 = 32 Q heads) per CTA sharing K/V tiles -> 2x fewer KV reads!
-// Grid: (n_kv, ceil(M / 2), 1), Block: 128 (4 warps)
+// Grid: (n_kv, ceil(M / 2), 1), Block: 64 (2 warps)
 extern "C" __global__ void attn_gqa16_tc_prefill2(
     const uint16_t* __restrict__ q,      // [M, n_q, 128] BF16
     const void* __restrict__ k_cache,
@@ -569,56 +569,65 @@ extern "C" __global__ void attn_gqa16_tc_prefill2(
     int tid = lane & 3;
 
     // Keep K and V in row order. Transpose V in the tensor-core load.
-    __shared__ __align__(16) half s_Q[2][16][136];
     __shared__ __align__(16) half s_K[32][136];
     __shared__ __align__(16) half s_V[32][136];
-    __shared__ float s_S[2][16][34];
-    __shared__ __align__(16) half s_P[2][16][34];
-    __shared__ float s_m[2][16];
-    __shared__ float s_l[2][16];
-    __shared__ float s_alpha[2][16];
     __shared__ float s_ksc[32];
 
-    for (int qh = 0; qh < 16; qh++) {
-        s_Q[0][qh][threadIdx.x] = __float2half(bf16_to_f32(q[((size_t)t0 * n_q + (q_base + qh)) * 128 + threadIdx.x]));
-        if (has1) {
-            s_Q[1][qh][threadIdx.x] = __float2half(bf16_to_f32(q[((size_t)t1 * n_q + (q_base + qh)) * 128 + threadIdx.x]));
+    // One query per warp. Keep Q and the softmax state local throughout.
+    const int tt = wid == 0 ? t0 : t1;
+    const int pos = wid == 0 ? pos0 : pos1;
+    int lo = is_sliding ? max(0, pos - swa_window + 1) : 0;
+    uint32_t qa[8][4];
+    #pragma unroll
+    for (int ks = 0; ks < 8; ++ks) {
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            int idx = ((size_t)(has1 ? tt : t0) * n_q + q_base + gid + 8*(u & 1)) * 128
+                      + ks*16 + 8*(u >> 1) + 2*tid;
+            half2 h = __floats2half2_rn(bf16_to_f32(q[idx]), bf16_to_f32(q[idx + 1]));
+            qa[ks][u] = *reinterpret_cast<uint32_t*>(&h);
         }
     }
-    if (threadIdx.x < 16) {
-        s_m[0][threadIdx.x] = -1e30f; s_l[0][threadIdx.x] = 0.0f;
-        s_m[1][threadIdx.x] = -1e30f; s_l[1][threadIdx.x] = 0.0f;
-    }
-    __syncthreads();
-
-    float o_acc[2][4][4];
-    #pragma unroll
-    for (int ti = 0; ti < 2; ti++)
-        #pragma unroll
-        for (int ni = 0; ni < 4; ni++)
-            #pragma unroll
-            for (int r = 0; r < 4; r++) o_acc[ti][ni][r] = 0.0f;
-
-    int d_base = wid * 32;
-
+    float o[16][4] = {};
+    float rm[2] = {-1e30f,-1e30f};
+    float rl[2] = {};
+    // With the sliding window plus one extra query, the tile can wrap only once.
     // Load V while computing QK and fetch the next K during softmax and PV.
+    int ring_start = is_sliding ? k_start % ring_cap : 0;
     auto issue = [&](int p0, bool key) {
         const half* src = static_cast<const half*>(key ? k_cache : v_cache);
         #pragma unroll
-        for (int wave = 0; wave < 4; ++wave) {
-            int tl = wave * 8 + (threadIdx.x >> 4);
+        for (int wave = 0; wave < 8; ++wave) {
+            int tl = wave * 4 + (threadIdx.x >> 4);
             int d0 = (threadIdx.x & 15) * 8;
-            int slot = (p0 + tl) % ring_cap;
+            int slot = ring_start + (p0 - k_start) + tl;
+            if (slot >= ring_cap) slot -= ring_cap;
             int off = (slot * n_kv + kvh) * 128 + d0;
             half* dst = key ? s_K[tl] : s_V[tl];
             cp_async_16_ca(dst + d0, src + off, p0 + tl < k_end);
         }
         cp_async_commit();
     };
+
+    // Prefetch the next global INT8 tile before computing on this one.
+    uint4 ku[4], vu[4];
+    half ks[4], vs[4];
+    auto fetch = [&](int pos) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int p = pos + i * 8 + (threadIdx.x >> 3);
+            int col = threadIdx.x & 7;
+            size_t row = (size_t)p * n_kv + kvh;
+            ks[i] = p < k_end ? k_scale[row] : __float2half(0.f);
+            vs[i] = p < k_end ? v_scale[row] : __float2half(0.f);
+            ku[i] = p < k_end ? static_cast<const uint4*>(k_cache)[row * 8 + col] : uint4{};
+            vu[i] = p < k_end ? static_cast<const uint4*>(v_cache)[row * 8 + col] : uint4{};
+        }
+    };
     if (is_sliding) issue(k_start, true);
+    else fetch(k_start);
 
     for (int p0 = k_start; p0 < k_end; p0 += 32) {
-        int tile_len = min(32, k_end - p0);
         if (is_sliding) {
             issue(p0, false);
             cp_async_wait<1>();
@@ -636,72 +645,39 @@ extern "C" __global__ void attn_gqa16_tc_prefill2(
                 dst[1] = scale_v ? __hmul2(hi, factor) : hi;
             };
             #pragma unroll
-            for (int wave = 0; wave < 2; wave++) {
-                int tl = wave * 16 + (threadIdx.x >> 3);
+            for (int wave = 0; wave < 4; ++wave) {
+                int tl = wave * 8 + (threadIdx.x >> 3);
                 int col = threadIdx.x & 7;
                 half2* dk = reinterpret_cast<half2*>(&s_K[tl][col * 16]);
                 half2* dv = reinterpret_cast<half2*>(&s_V[tl][col * 16]);
-                if (tl < tile_len) {
-                    size_t row = (size_t)(p0 + tl) * n_kv + kvh;
-                    if (col == 0) s_ksc[tl] = __half2float(k_scale[row]);
-                    half2 vs = __half2half2(v_scale[row]);
-                    uint4 ku = static_cast<const uint4*>(k_cache)[row * 8 + col];
-                    uint4 vu = static_cast<const uint4*>(v_cache)[row * 8 + col];
-                    #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        unpack(reinterpret_cast<uint32_t*>(&ku)[j], dk + 2 * j, vs, false);
-                        unpack(reinterpret_cast<uint32_t*>(&vu)[j], dv + 2 * j, vs, true);
-                    }
-                } else {
-                    if (col == 0) s_ksc[tl] = 0.f;
-                    #pragma unroll
-                    for (int j = 0; j < 8; ++j) dk[j] = dv[j] = __float2half2_rn(0.f);
+                if (col == 0) s_ksc[tl] = __half2float(ks[wave]);
+                half2 factor = __half2half2(vs[wave]);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    unpack(reinterpret_cast<uint32_t*>(&ku[wave])[j], dk + 2 * j, factor, false);
+                    unpack(reinterpret_cast<uint32_t*>(&vu[wave])[j], dv + 2 * j, factor, true);
                 }
             }
+            if (p0 + 32 < k_end) fetch(p0 + 32);
         }
         __syncthreads();
 
-        int kn_base = wid * 8;
-        float s0[2] = {0.f, 0.f}, s1[2] = {0.f, 0.f}, s2[2] = {0.f, 0.f}, s3[2] = {0.f, 0.f};
+        float score[4][4] = {};
         #pragma unroll
-        for (int ks = 0; ks < 8; ks++) {
-            int k0 = ks * 16;
-
-            uint32_t b0, b1;
-            uint32_t sm = __cvta_generic_to_shared(&s_K[kn_base + (lane & 7)][k0 + (lane & 8)]);
-            asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
-                         : "=r"(b0), "=r"(b1) : "r"(sm) : "memory");
+        for (int ks = 0; ks < 8; ++ks) {
             #pragma unroll
-            for (int ti = 0; ti < 2; ti++) {
-                if (ti == 1 && !has1) continue;
-                uint32_t a0, a1, a2, a3;
-                uint32_t sq = __cvta_generic_to_shared(&s_Q[ti][lane & 15][k0 + (lane >> 4) * 8]);
-                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-                             : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(sq) : "memory");
+            for (int c = 0; c < 4; ++c) {
+                uint32_t b0, b1;
+                uint32_t sm = __cvta_generic_to_shared(&s_K[c*8 + (lane & 7)][ks*16 + (lane & 8)]);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
+                             : "=r"(b0), "=r"(b1) : "r"(sm) : "memory");
                 asm volatile(
                     "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                     "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
-                    : "+f"(s0[ti]), "+f"(s1[ti]), "+f"(s2[ti]), "+f"(s3[ti])
-                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+                    : "+f"(score[c][0]), "+f"(score[c][1]), "+f"(score[c][2]), "+f"(score[c][3])
+                    : "r"(qa[ks][0]), "r"(qa[ks][1]), "r"(qa[ks][2]), "r"(qa[ks][3]), "r"(b0), "r"(b1)
                 );
             }
-        }
-
-        int c0 = kn_base + 2 * tid;
-        int c1 = c0 + 1;
-        float sc0 = is_sliding ? scale : (scale * s_ksc[c0]);
-        float sc1 = is_sliding ? scale : (scale * s_ksc[c1]);
-        #pragma unroll
-        for (int ti = 0; ti < 2; ti++) {
-            if (ti == 1 && !has1) continue;
-            int my_pos = (ti == 0) ? pos0 : pos1;
-            int my_lo = is_sliding ? max(0, my_pos - swa_window + 1) : 0;
-            bool ok0 = (c0 < tile_len) && (p0 + c0 >= my_lo) && (p0 + c0 <= my_pos);
-            bool ok1 = (c1 < tile_len) && (p0 + c1 >= my_lo) && (p0 + c1 <= my_pos);
-            s_S[ti][gid][c0]     = ok0 ? (s0[ti] * sc0) : -1e30f;
-            s_S[ti][gid][c1]     = ok1 ? (s1[ti] * sc1) : -1e30f;
-            s_S[ti][gid + 8][c0] = ok0 ? (s2[ti] * sc0) : -1e30f;
-            s_S[ti][gid + 8][c1] = ok1 ? (s3[ti] * sc1) : -1e30f;
         }
         __syncthreads();
         if (is_sliding) {
@@ -709,97 +685,87 @@ extern "C" __global__ void attn_gqa16_tc_prefill2(
             else cp_async_commit();
         }
 
+        uint32_t pa[2][4];
         #pragma unroll
-        for (int ti = 0; ti < 2; ti++) {
-            if (ti == 1 && !has1) continue;
+        for (int u = 0; u < 2; ++u) {
+            float s[4][2];
             #pragma unroll
-            for (int r = 0; r < 4; r++) {
-                int row = wid * 4 + r;
-                float val = s_S[ti][row][lane];
-                float row_max = warp_max(val);
-                float prev_m = s_m[ti][row];
-                float new_m = fmaxf(prev_m, row_max);
-                float p = (val > -1e29f) ? __expf(val - new_m) : 0.0f;
-                float p_sum = warp_sum(p);
-                s_P[ti][row][lane] = __float2half(p);
-                if (lane == 0) {
-                    float alpha = (prev_m > -1e29f) ? __expf(prev_m - new_m) : 0.0f;
-                    s_alpha[ti][row] = alpha;
-                    s_l[ti][row] = s_l[ti][row] * alpha + p_sum;
-                    s_m[ti][row] = new_m;
+            for (int c = 0; c < 4; ++c) {
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    int col = 8*c + 2*tid + j;
+                    float sc = is_sliding ? scale : scale * s_ksc[col];
+                    s[c][j] = p0+col >= lo && p0+col <= pos ? score[c][2*u+j] * sc : -1e30f;
                 }
             }
+            // Match the full-warp reduction order: columns XOR 16, 8, 4, 2, 1.
+            float mx[2];
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                float v = fmaxf(fmaxf(s[0][j],s[2][j]), fmaxf(s[1][j],s[3][j]));
+                v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
+                mx[j] = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
+            }
+            float nm = fmaxf(rm[u], fmaxf(mx[0],mx[1]));
+            float alpha = rm[u] > -1e29f ? __expf(rm[u] - nm) : 0.f;
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                #pragma unroll
+                for (int j = 0; j < 2; ++j)
+                    s[c][j] = s[c][j] > -1e29f ? __expf(s[c][j] - nm) : 0.f;
+                half2 h = __floats2half2_rn(s[c][0], s[c][1]);
+                pa[c>>1][2*(c&1)+u] = *reinterpret_cast<uint32_t*>(&h);
+            }
+            float sum[2];
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                float v = (s[0][j] + s[2][j]) + (s[1][j] + s[3][j]);
+                v += __shfl_xor_sync(0xffffffffu, v, 2);
+                sum[j] = v + __shfl_xor_sync(0xffffffffu, v, 1);
+            }
+            rl[u] = rl[u] * alpha + (sum[0] + sum[1]);
+            rm[u] = nm;
+            #pragma unroll
+            for (int n = 0; n < 16; ++n) {
+                o[n][2*u] *= alpha;
+                o[n][2*u+1] *= alpha;
+            }
         }
+
         if (is_sliding) cp_async_wait<1>();
         __syncthreads();
-
         #pragma unroll
-        for (int ti = 0; ti < 2; ti++) {
-            if (ti == 1 && !has1) continue;
-            float al0 = s_alpha[ti][gid];
-            float al8 = s_alpha[ti][gid + 8];
+        for (int ks = 0; ks < 2; ++ks) {
             #pragma unroll
-            for (int ni = 0; ni < 4; ni++) {
-                o_acc[ti][ni][0] *= al0;
-                o_acc[ti][ni][1] *= al0;
-                o_acc[ti][ni][2] *= al8;
-                o_acc[ti][ni][3] *= al8;
-            }
-        }
-        #pragma unroll
-        for (int ks = 0; ks < 2; ks++) {
-            int k0 = ks * 16;
-            uint32_t pa0[2], pa1[2], pa2[2], pa3[2];
-            #pragma unroll
-            for (int ti = 0; ti < 2; ti++) {
-                pa0[ti] = *reinterpret_cast<const uint32_t*>(&s_P[ti][gid][k0 + 2 * tid]);
-                pa1[ti] = *reinterpret_cast<const uint32_t*>(&s_P[ti][gid + 8][k0 + 2 * tid]);
-                pa2[ti] = *reinterpret_cast<const uint32_t*>(&s_P[ti][gid][k0 + 8 + 2 * tid]);
-                pa3[ti] = *reinterpret_cast<const uint32_t*>(&s_P[ti][gid + 8][k0 + 8 + 2 * tid]);
-            }
-            #pragma unroll
-            for (int ni = 0; ni < 4; ni++) {
+            for (int n = 0; n < 16; ++n) {
                 uint32_t b0, b1;
-                uint32_t sm = __cvta_generic_to_shared(&s_V[k0 + (lane & 15)][d_base + ni * 8]);
+                uint32_t sm = __cvta_generic_to_shared(&s_V[ks*16 + (lane & 15)][n*8]);
                 asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
                              : "=r"(b0), "=r"(b1) : "r"(sm) : "memory");
-                #pragma unroll
-                for (int ti = 0; ti < 2; ti++) {
-                    if (ti == 1 && !has1) continue;
-                    asm volatile(
-                        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
-                        : "+f"(o_acc[ti][ni][0]), "+f"(o_acc[ti][ni][1]), "+f"(o_acc[ti][ni][2]), "+f"(o_acc[ti][ni][3])
-                        : "r"(pa0[ti]), "r"(pa1[ti]), "r"(pa2[ti]), "r"(pa3[ti]), "r"(b0), "r"(b1)
-                    );
-                }
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                    : "+f"(o[n][0]), "+f"(o[n][1]), "+f"(o[n][2]), "+f"(o[n][3])
+                    : "r"(pa[ks][0]), "r"(pa[ks][1]), "r"(pa[ks][2]), "r"(pa[ks][3]), "r"(b0), "r"(b1)
+                );
             }
         }
         __syncthreads();
     }
     if (is_sliding) cp_async_wait<0>();
-
+    // The second warp still helped load tiles for an odd final query.
+    if (tt >= M) return;
     #pragma unroll
-    for (int ti = 0; ti < 2; ti++) {
-        if (ti == 1 && !has1) continue;
-        int tt = (ti == 0) ? t0 : t1;
-        if (threadIdx.x < 16) {
-            int h = q_base + threadIdx.x;
-            size_t ml_off = ((size_t)tt * n_q + h) * 2;
-            part_ml[ml_off] = s_m[ti][threadIdx.x];
-            part_ml[ml_off + 1] = s_l[ti][threadIdx.x];
+    for (int u = 0; u < 2; ++u) {
+        size_t row = (size_t)tt * n_q + q_base + gid + 8*u;
+        if (tid == 0) {
+            part_ml[row*2] = rm[u];
+            part_ml[row*2+1] = rl[u];
         }
-        int h0 = q_base + gid;
-        int h8 = q_base + gid + 8;
-        size_t o0_base = ((size_t)tt * n_q + h0) * 128;
-        size_t o8_base = ((size_t)tt * n_q + h8) * 128;
         #pragma unroll
-        for (int ni = 0; ni < 4; ni++) {
-            int dc0 = d_base + ni * 8 + 2 * tid;
-            part_o[o0_base + dc0]     = o_acc[ti][ni][0];
-            part_o[o0_base + dc0 + 1] = o_acc[ti][ni][1];
-            part_o[o8_base + dc0]     = o_acc[ti][ni][2];
-            part_o[o8_base + dc0 + 1] = o_acc[ti][ni][3];
+        for (int n = 0; n < 16; ++n) {
+            part_o[row*128 + 8*n + 2*tid] = o[n][2*u];
+            part_o[row*128 + 8*n + 2*tid + 1] = o[n][2*u+1];
         }
     }
 }
