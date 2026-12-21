@@ -123,6 +123,7 @@ extern "C" __global__ void dflash_conv_prepare_quant_i8_g256(
     int lane = threadIdx.x & 31;
 
     float amax = 0.0f;
+    #pragma unroll 26
     for (int i = threadIdx.x; i < H; i += 256) {
         int g = i >> 4;
         float c0 = bf16_to_f32(b_tap0[i]) + d_tap0[g];
@@ -153,6 +154,7 @@ extern "C" __global__ void dflash_conv_prepare_quant_i8_g256(
     int n_groups = H >> 8;
     int8_t* qrow = xq + (size_t)t * H;
     float* gs_row = x_gsum + (size_t)t * n_groups;
+    #pragma unroll 4
     for (int g = wid; g < n_groups; g += 8) {
         int base = (g << 8) + (lane << 3);
         int gsum = 0;
@@ -212,6 +214,7 @@ extern "C" __global__ void dflash_conv_finish_add_rmsnorm(
     int lane = threadIdx.x & 31;
 
     float ss = 0.0f;
+    #pragma unroll 26
     for (int i = threadIdx.x; i < H; i += 256) {
         int g = i >> 4;
         float c0 = bf16_to_f32(b_tap0[i]) + d_tap0[g];
@@ -239,6 +242,7 @@ extern "C" __global__ void dflash_conv_finish_add_rmsnorm(
     float inv = s_inv;
 
     float amax = 0.0f;
+    #pragma unroll 26
     for (int i = threadIdx.x; i < H; i += 256) {
         uint16_t yb = f32_to_bf16(bf16_to_f32(s_v[i]) * inv * norm_w[i]);
         y_row[i] = yb;
@@ -267,6 +271,7 @@ extern "C" __global__ void dflash_conv_finish_add_rmsnorm(
     int n_groups = H >> 8;
     int8_t* qrow = xq_slots + (size_t)slot * H;
     float* gs_row = x_gsum_slots + (size_t)slot * n_groups;
+    #pragma unroll 4
     for (int g = wid; g < n_groups; g += 8) {
         int base = (g << 8) + (lane << 3);
         int gsum = 0;
@@ -507,24 +512,41 @@ extern "C" __global__ void __launch_bounds__(128, 4) dflash_bidir_attn_tc_s1(
 
     __shared__ __align__(16) half s_Q[16][136];   // 4.35 KB (272B/row: 16B aligned + 0 bank conflicts!)
     __shared__ __align__(16) half s_K[32][136];   // 8.70 KB (272B/row: 16B aligned for uint4!)
-    __shared__ __align__(16) half s_VT[128][34];  // 8.70 KB
+    __shared__ __align__(16) half s_V[32][136];  // 8.70 KB
     __shared__ float s_S[16][34];                 // 2.18 KB
     __shared__ __align__(16) half s_P[16][34];    // 1.09 KB
-    __shared__ float s_m[16];
-    __shared__ float s_l[16];
+    float row_m[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+    float row_l[4] = {};
     __shared__ float s_alpha[16];
 
-    // Load 16 Q rows (4 tokens x 4 heads) into s_Q[16][130]
-    for (int qr = 0; qr < 16; qr++) {
-        int t = t0 + (qr >> 2);
-        int h = h0 + (qr & 3);
-        s_Q[qr][threadIdx.x] = q[((size_t)t * n_q + h) * 128 + threadIdx.x];
+    // Each tile can straddle the ring wrap or the start of the bidirectional block.
+    int ring_start = k_start % ring_cap;
+    auto issue = [&](int base_k, bool key) {
+        const half* ring = key ? k_ring : v_ring;
+        const half* block = key ? k_blk : v_blk;
+        int d = (threadIdx.x & 15) * 8;
+        #pragma unroll
+        for (int wave = 0; wave < 4; ++wave) {
+            int tl = wave * 8 + (threadIdx.x >> 4);
+            int idx = base_k + tl;
+            int slot = ring_start + idx;
+            if (slot >= ring_cap) slot -= ring_cap;
+            bool past = idx < n_ctx;
+            int row = past ? slot : min(idx - n_ctx, 15);
+            const half* src = (past ? ring : block) + (row * n_kv + kvh) * 128 + d;
+            cp_async_16_ca((key ? s_K[tl] : s_V[tl]) + d, src, idx < hi);
+        }
+        cp_async_commit();
+    };
+    issue(lo, true);
+
+    #pragma unroll
+    for (int wave = 0; wave < 2; wave++) {
+        int qr = wave * 8 + (threadIdx.x >> 4);
+        int d = (threadIdx.x & 15) * 8;
+        int offset = ((t0 + (qr >> 2)) * n_q + h0 + (qr & 3)) * 128 + d;
+        *reinterpret_cast<uint4*>(&s_Q[qr][d]) = *reinterpret_cast<const uint4*>(q + offset);
     }
-    if (threadIdx.x < 16) {
-        s_m[threadIdx.x] = -1e30f;
-        s_l[threadIdx.x] = 0.0f;
-    }
-    __syncthreads();
 
     float o_acc[4][4];
     #pragma unroll
@@ -533,48 +555,10 @@ extern "C" __global__ void __launch_bounds__(128, 4) dflash_bidir_attn_tc_s1(
         for (int r = 0; r < 4; r++) o_acc[ni][r] = 0.0f;
 
     int d_base = wid * 32;
-    int r_in_wave = threadIdx.x >> 4; // 0..7
-    int c8 = threadIdx.x & 15;        // 0..15 (uint4 = 8 halfs)
-    int d0 = c8 * 8;
-
     for (int base_k = lo; base_k < hi; base_k += 32) {
         int tile_len = min(32, hi - base_k);
-
-        // 1. Coalesced uint4 load of 32 K/V tokens (FP16) into s_K[32][130] & s_VT[128][34]
-        #pragma unroll
-        for (int wave = 0; wave < 4; wave++) {
-            int tl = wave * 8 + r_in_wave;
-            if (tl < tile_len) {
-                int idx = base_k + tl;
-                const half* krow;
-                const half* vrow;
-                if (idx < n_ctx) {
-                    int slot = (k_start + idx) % ring_cap;
-                    size_t off = ((size_t)slot * n_kv + kvh) * 128 + d0;
-                    krow = k_ring + off;
-                    vrow = v_ring + off;
-                } else {
-                    int bi = idx - n_ctx;
-                    size_t off = ((size_t)bi * n_kv + kvh) * 128 + d0;
-                    krow = k_blk + off;
-                    vrow = v_blk + off;
-                }
-                uint4 ku = *reinterpret_cast<const uint4*>(krow);
-                uint4 vu = *reinterpret_cast<const uint4*>(vrow);
-                *reinterpret_cast<uint4*>(&s_K[tl][d0]) = ku;
-                const half* vp = reinterpret_cast<const half*>(&vu);
-                #pragma unroll
-                for (int k = 0; k < 8; k++) {
-                    s_VT[d0 + k][tl] = vp[k];
-                }
-            } else {
-                *reinterpret_cast<uint4*>(&s_K[tl][d0]) = make_uint4(0, 0, 0, 0);
-                #pragma unroll
-                for (int k = 0; k < 8; k++) {
-                    s_VT[d0 + k][tl] = __float2half(0.0f);
-                }
-            }
-        }
+        issue(base_k, false);
+        cp_async_wait<1>();
         __syncthreads();
 
         // 2. Q[16, 128] @ K[32, 128]^T via SM86 FP16 Tensor Cores!
@@ -583,13 +567,15 @@ extern "C" __global__ void __launch_bounds__(128, 4) dflash_bidir_attn_tc_s1(
         #pragma unroll
         for (int ks = 0; ks < 8; ks++) {
             int k0 = ks * 16;
-            uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_Q[gid][k0 + 2 * tid]);
-            uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_Q[gid + 8][k0 + 2 * tid]);
-            uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_Q[gid][k0 + 8 + 2 * tid]);
-            uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_Q[gid + 8][k0 + 8 + 2 * tid]);
+            uint32_t a0, a1, a2, a3;
+            uint32_t sq = __cvta_generic_to_shared(&s_Q[lane & 15][k0 + (lane >> 4) * 8]);
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                         : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(sq) : "memory");
 
-            uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_K[kn_base + gid][k0 + 2 * tid]);
-            uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_K[kn_base + gid][k0 + 8 + 2 * tid]);
+            uint32_t b0, b1;
+            uint32_t sm = __cvta_generic_to_shared(&s_K[kn_base + (lane & 7)][k0 + (lane & 8)]);
+            asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
+                         : "=r"(b0), "=r"(b1) : "r"(sm) : "memory");
 
             asm volatile(
                 "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
@@ -601,39 +587,46 @@ extern "C" __global__ void __launch_bounds__(128, 4) dflash_bidir_attn_tc_s1(
 
         int c0 = kn_base + 2 * tid;
         int c1 = c0 + 1;
-        // Exact per-row SWA-2048 mask for tokens t0..t0+3
-        auto valid_for = [&](int qr, int col) -> bool {
-            if (col >= tile_len) return false;
-            int idx = base_k + col;
-            if (idx >= n_ctx) return true; // all 16 block tokens are bidirectional!
-            int t = t0 + (qr >> 2);
-            int row_k_start = max(0, (ctx_len + t) - swa_window + 1);
-            return (k_start + idx) >= row_k_start;
-        };
-        s_S[gid][c0]     = valid_for(gid, c0)     ? (s0 * scale) : -1e30f;
-        s_S[gid][c1]     = valid_for(gid, c1)     ? (s1 * scale) : -1e30f;
-        s_S[gid + 8][c0] = valid_for(gid + 8, c0) ? (s2 * scale) : -1e30f;
-        s_S[gid + 8][c1] = valid_for(gid + 8, c1) ? (s3 * scale) : -1e30f;
+        float a = s0 * scale, b = s1 * scale, c = s2 * scale, d = s3 * scale;
+        // The four sliding windows differ only in the first three context rows.
+        if (base_k < 3 || tile_len < 32) {
+            auto masked = [&](int qr, int col) {
+                int idx = base_k + col;
+                int first = ctx_len + t0 + (qr >> 2) - swa_window + 1;
+                return col >= tile_len || (idx < n_ctx && k_start + idx < first);
+            };
+            if (masked(gid, c0)) a = -1e30f;
+            if (masked(gid, c1)) b = -1e30f;
+            if (masked(gid + 8, c0)) c = -1e30f;
+            if (masked(gid + 8, c1)) d = -1e30f;
+        }
+        s_S[gid][c0] = a;
+        s_S[gid][c1] = b;
+        s_S[gid + 8][c0] = c;
+        s_S[gid + 8][c1] = d;
         __syncthreads();
 
-        // 3. Online Softmax across 32 columns (4 warps x 4 rows)
+        if (base_k + 32 < hi) issue(base_k + 32, true);
+        else cp_async_commit();
+
+        // 3. Online Softmax across the 32 columns for each of the 16 Q rows!
+        // 4 warps each process 4 rows (1 warp = 32 lanes = 32 columns -> ZERO block syncs inside!)
         #pragma unroll
         for (int r = 0; r < 4; r++) {
             int row = wid * 4 + r;
             float val = s_S[row][lane];
             float row_max = warp_max(val);
-            float prev_m = s_m[row];
+            float prev_m = row_m[r];
             float new_m = fmaxf(prev_m, row_max);
             float p = (val > -1e29f) ? __expf(val - new_m) : 0.0f;
             float p_sum = warp_sum(p);
             s_P[row][lane] = __float2half(p);
-            if (lane == 0) {
-                float alpha = (prev_m > -1e29f) ? __expf(prev_m - new_m) : 0.0f;
-                s_alpha[row] = alpha;
-                s_l[row] = s_l[row] * alpha + p_sum;
-                s_m[row] = new_m;
-            }
+            float alpha = (prev_m > -1e29f) ? __expf(prev_m - new_m) : 0.0f;
+            if (lane == 0) s_alpha[row] = alpha;
+            row_l[r] = row_l[r] * alpha + p_sum;
+            row_m[r] = new_m;
         }
+        cp_async_wait<1>();
         __syncthreads();
 
         // 4. Rescale O + P[16, 32] @ V[32, 128] via SM86 FP16 Tensor Cores!
@@ -656,9 +649,10 @@ extern "C" __global__ void __launch_bounds__(128, 4) dflash_bidir_attn_tc_s1(
 
             #pragma unroll
             for (int ni = 0; ni < 4; ni++) {
-                int dr = d_base + ni * 8 + gid;
-                uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_VT[dr][k0 + 2 * tid]);
-                uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_VT[dr][k0 + 8 + 2 * tid]);
+                uint32_t b0, b1;
+                uint32_t sm = __cvta_generic_to_shared(&s_V[k0 + (lane & 15)][d_base + ni * 8]);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
+                             : "=r"(b0), "=r"(b1) : "r"(sm) : "memory");
                 asm volatile(
                     "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                     "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
@@ -670,13 +664,14 @@ extern "C" __global__ void __launch_bounds__(128, 4) dflash_bidir_attn_tc_s1(
         __syncthreads();
     }
 
-    // Write partial (m, l) and O[16, 128]
-    if (threadIdx.x < 16) {
-        int t = t0 + (threadIdx.x >> 2);
-        int h = h0 + (threadIdx.x & 3);
-        size_t ml_off = (((size_t)t * n_q + h) * n_splits + sp) * 2;
-        part_ml[ml_off] = s_m[threadIdx.x];
-        part_ml[ml_off + 1] = s_l[threadIdx.x];
+    cp_async_wait<0>();
+    if (lane == 0) {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            size_t ml_off = (((size_t)(t0 + wid) * n_q + h0 + r) * n_splits + sp) * 2;
+            part_ml[ml_off] = row_m[r];
+            part_ml[ml_off + 1] = row_l[r];
+        }
     }
     int t_lo = t0 + (gid >> 2);
     int h_lo = h0 + (gid & 3);

@@ -545,3 +545,30 @@ extern "C" __global__ void scatter_taps_34_bf16(
         dst[v] = src[v];
     }
 }
+
+// The peer sends BF16 activations, not a separately quantized half.
+// The main GPU computes one scale over the full row after joining both slices.
+extern "C" __global__ void tp2_dflash_swiglu(
+    const uint4* __restrict__ gu, const uint4* __restrict__ peer,
+    uint4* __restrict__ out, int local, int total
+) {
+    int t = blockIdx.y;
+    int v = blockIdx.x * blockDim.x + threadIdx.x;
+    int width = local / 8;
+    int stride = total / 8;
+    if (v >= stride) return;
+    if (v >= width) {
+        out[t * stride + v] = ld_global_cv_u4(peer + t * (stride - width) + v - width);
+        return;
+    }
+    uint4 a = gu[t * (2 * width) + v];
+    uint4 b = gu[t * (2 * width) + v + width];
+    uint4 result;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        float g = bf16_to_f32(reinterpret_cast<const uint16_t*>(&a)[i]);
+        float u = bf16_to_f32(reinterpret_cast<const uint16_t*>(&b)[i]);
+        reinterpret_cast<uint16_t*>(&result)[i] = f32_to_bf16((g / (1.0f + __expf(-g))) * u);
+    }
+    out[t * stride + v] = result;
+}

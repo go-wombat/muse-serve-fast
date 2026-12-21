@@ -37,15 +37,16 @@ pub const OFF_BUF_G0_TO_G1: usize = 0;
 pub const OFF_BUF_G1_TO_G0: usize = 2 * SLOT_BYTES;
 // Q8_0 scale plane inside each slot starts after `MAX_EXCHANGE_TOKENS * HIDDEN_DIM` bytes
 pub const SLOT_SC_OFFSET: usize = MAX_EXCHANGE_TOKENS * HIDDEN_DIM;
-// DFlash-2 2-GPU split lm_head quantized activation broadcast (GPU0 -> GPU1): [15, 6656] i8 + scale + gsum
+// Shared DFlash activation broadcast (16 MLP rows or 15 lm_head rows), plus scales and group sums.
 pub const OFF_DF_XQ_G0_TO_G1: usize = OFF_BUF_G1_TO_G0 + 2 * SLOT_BYTES;
-pub const OFF_DF_XSC_G0_TO_G1: usize = OFF_DF_XQ_G0_TO_G1 + 102400;
+pub const OFF_DF_XSC_G0_TO_G1: usize = OFF_DF_XQ_G0_TO_G1 + 16 * HIDDEN_DIM;
 pub const OFF_DF_XGS_G0_TO_G1: usize = OFF_DF_XSC_G0_TO_G1 + 256;
 pub const PAYLOAD_TOTAL_BYTES: usize = OFF_DF_XGS_G0_TO_G1 + 2048 + 4096;
 
 // Dedicated sync slots for PP=2 micro-batched prefill, 2-GPU split DFlash-2 lm_head & Target lm_head
 pub const SYNC_SLOT_PP_MB0: usize = 400; // 400..431 (up to 32 concurrent micro-batches!)
 pub const SYNC_SLOT_PP_FINAL_XQ: usize = 432;
+pub const SYNC_SLOT_DF_MLP: usize = 440; // One flag in each direction per draft layer.
 pub const SYNC_SLOT_LM_HEAD: usize = 500;
 pub const SYNC_SLOT_DF_XQ: usize = 502;
 pub const SYNC_SLOT_DF_TOPK: usize = 503;
