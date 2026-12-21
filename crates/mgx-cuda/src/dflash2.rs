@@ -578,7 +578,7 @@ impl DFlash2Engine {
             do_launch(
                 self.k.gemm_fq4_i8_mma_prefill64,
                 ((n as u32).div_ceil(64), (m as u32).div_ceil(64), 1),
-                256,
+                128,
                 &[
                     Arg::P(qw_ptr),
                     Arg::P(so_gm_ptr),

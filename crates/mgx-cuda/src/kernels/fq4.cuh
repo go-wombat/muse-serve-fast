@@ -1117,11 +1117,11 @@ extern "C" __global__ void __launch_bounds__(128, 3) lm_head_fq4_i8_mma_bn64_top
 
 // ============================================================================
 // Wave-3 High-Intensity Prefill SM86 INT8 Tensor Core GEMM (BM=64, BN=64, BK=256)
-// 8 warps/CTA (256 threads): 4x2 warp grid -> each warp handles 16 M x 32 N (4 n8 tiles!)
-// One activation tile and two swizzled weight tiles use 33 KiB, plus scales and sums.
-// Grid: (ceil(N / 64), ceil(M / 64)), Block: 256 (8 warps)
+// Four warps in a 2x2 grid. Reuse each packed weight fragment across 32 rows.
+// One activation tile and two swizzled weight tiles plus scales and sums use 33 KiB.
+// Grid: (ceil(N / 64), ceil(M / 64)), Block: 128 (4 warps)
 // ============================================================================
-extern "C" __global__ void __launch_bounds__(256, 2) gemm_fq4_i8_mma_prefill64(
+extern "C" __global__ void __launch_bounds__(128, 3) gemm_fq4_i8_mma_prefill64(
     const uint32_t* __restrict__ qw,
     const half2* __restrict__ sc_off,
     const int8_t* __restrict__ xq,
@@ -1141,29 +1141,24 @@ extern "C" __global__ void __launch_bounds__(256, 2) gemm_fq4_i8_mma_prefill64(
     int n_groups = K >> 8;
     size_t row_words = (size_t)(K >> 3);
 
-    __shared__ __align__(16) int32_t s_A[64][68];
+    __shared__ __align__(16) int32_t s_A[64][64];
     __shared__ __align__(16) uint32_t s_W[2][64][32];
-    __shared__ float s_gsum[64];
+    __shared__ float s_gsum[2][64];
     __shared__ __align__(16) half2 s_so[2][64];
 
-    // 8 warps = 4 M-slices (wm = wid >> 1 -> 0..3, 16 M each) x 2 N-slices (wn = wid & 1 -> 0..1, 32 N = 4 n8 each)
     int wm = wid >> 1;
     int wn = (wid & 1) * 32;
-    float acc[4][4];
-    #pragma unroll
-    for (int ni = 0; ni < 4; ni++)
-        #pragma unroll
-        for (int r = 0; r < 4; r++) acc[ni][r] = 0.0f;
+    float acc[2][4][4] = {};
 
     int w_lane_c = threadIdx.x & 7;  // 0..7
-    int w_lane_r = threadIdx.x >> 3; // 0..31 (2 waves of 32 rows = 64 rows!)
+    int w_lane_r = threadIdx.x >> 3; // 0..15 (4 waves)
     int a_lane_c = threadIdx.x & 15; // 0..15
-    int a_lane_r = threadIdx.x >> 4; // 0..15 (4 waves of 16 rows = 64 rows!)
+    int a_lane_r = threadIdx.x >> 4; // 0..7 (8 waves)
 
     auto issue_w = [&](int stage, int g) {
         #pragma unroll
-        for (int wave = 0; wave < 2; wave++) {
-            int rn = wave * 32 + w_lane_r;
+        for (int wave = 0; wave < 4; wave++) {
+            int rn = wave * 16 + w_lane_r;
             int gn = n_cta + rn;
             const void* src = (gn < N) ? (const void*)(qw + (size_t)gn * row_words + (g << 5) + (w_lane_c << 2)) : (const void*)qw;
             cp_async_16(&s_W[stage][rn][(w_lane_c ^ (rn & 7)) * 4], src, gn < N);
@@ -1173,18 +1168,22 @@ extern "C" __global__ void __launch_bounds__(256, 2) gemm_fq4_i8_mma_prefill64(
             const void* src = (gn4 + 3 < N) ? (const void*)(sc_off + (size_t)g * N + gn4) : (const void*)sc_off;
             cp_async_16_ca(&s_so[stage][threadIdx.x << 2], src, gn4 + 3 < N);
         }
+        // Fetch each group's strided activation sums together with its weights.
+        if (threadIdx.x < 64) {
+            int gm = m_cta + threadIdx.x;
+            uint32_t dst = __cvta_generic_to_shared(&s_gsum[stage][threadIdx.x]);
+            const float* src = gm < M ? x_gsum + (size_t)gm * n_groups + g : x_gsum;
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;"
+                         :: "r"(dst), "l"(src), "r"(gm < M ? 4 : 0) : "memory");
+        }
     };
     auto issue_a = [&](int g) {
         #pragma unroll
-        for (int wave = 0; wave < 4; wave++) {
-            int rm = wave * 16 + a_lane_r;
+        for (int wave = 0; wave < 8; wave++) {
+            int rm = wave * 8 + a_lane_r;
             int gm = m_cta + rm;
             const void* src = (gm < M) ? (const void*)(xq + (size_t)gm * K + (g << 8) + (a_lane_c << 4)) : (const void*)xq;
-            cp_async_16_ca(&s_A[rm][a_lane_c * 4], src, gm < M);
-        }
-        if (threadIdx.x < 64) {
-            int gm = m_cta + threadIdx.x;
-            s_gsum[threadIdx.x] = (gm < M) ? x_gsum[(size_t)gm * n_groups + g] : 0.0f;
+            cp_async_16_ca(&s_A[rm][(a_lane_c ^ ((rm & 3) * 2)) * 4], src, gm < M);
         }
     };
 
@@ -1204,65 +1203,71 @@ extern "C" __global__ void __launch_bounds__(256, 2) gemm_fq4_i8_mma_prefill64(
             cp_async_commit();
         }
 
-        int c[4][4];
-        #pragma unroll
-        for (int ni = 0; ni < 4; ni++)
-            #pragma unroll
-            for (int r = 0; r < 4; r++) c[ni][r] = 0;
-
-        int mr = wm * 16 + gid;
+        int c[2][4][4] = {};
+        int mr = wm * 32 + gid;
         #pragma unroll
         for (int ks = 0; ks < 8; ks++) {
-            int k_i32 = ks * 8 + tid * 2;
-            int2 lo = *reinterpret_cast<const int2*>(&s_A[mr][k_i32]);
-            int2 hi = *reinterpret_cast<const int2*>(&s_A[mr + 8][k_i32]);
-            int ma0 = lo.x, ma1 = hi.x, ma2 = lo.y, ma3 = hi.y;
-            int kw = (ks ^ gid) * 4;
+            int k_i32 = (ks ^ (gid & 3)) * 8 + tid * 2;
+            unsigned w_addr = __cvta_generic_to_shared(&s_W[cur][wn + lane][(ks ^ (lane & 7)) * 4]);
+            uint32_t packed[4];
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                         : "=r"(packed[0]), "=r"(packed[1]), "=r"(packed[2]), "=r"(packed[3]) : "r"(w_addr) : "memory");
             #pragma unroll
-            for (int ni = 0; ni < 4; ni++) {
-                int nr = wn + ni * 8 + gid;
-                uint32_t w = s_W[cur][nr][kw + tid];
-                int b0 = w & 0x0F0F0F0Fu;
-                int b1 = (w >> 4) & 0x0F0F0F0Fu;
-                asm volatile(
-                    "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
-                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
-                    : "+r"(c[ni][0]), "+r"(c[ni][1]), "+r"(c[ni][2]), "+r"(c[ni][3])
-                    : "r"(ma0), "r"(ma1), "r"(ma2), "r"(ma3), "r"(b0), "r"(b1)
-                );
+            for (int mi = 0; mi < 2; ++mi) {
+                int2 lo = *reinterpret_cast<const int2*>(&s_A[mr + mi * 16][k_i32]);
+                int2 hi = *reinterpret_cast<const int2*>(&s_A[mr + mi * 16 + 8][k_i32]);
+                int ma0 = lo.x, ma1 = hi.x, ma2 = lo.y, ma3 = hi.y;
+                #pragma unroll
+                for (int ni = 0; ni < 4; ni++) {
+                    uint32_t w = packed[ni];
+                    int b0 = w & 0x0F0F0F0Fu;
+                    int b1 = (w >> 4) & 0x0F0F0F0Fu;
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                        : "+r"(c[mi][ni][0]), "+r"(c[mi][ni][1]), "+r"(c[mi][ni][2]), "+r"(c[mi][ni][3])
+                        : "r"(ma0), "r"(ma1), "r"(ma2), "r"(ma3), "r"(b0), "r"(b1)
+                    );
+                }
             }
         }
 
-        float gs0 = s_gsum[mr];
-        float gs8 = s_gsum[mr + 8];
         #pragma unroll
-        for (int ni = 0; ni < 4; ni++) {
-            int nc = wn + ni * 8 + 2 * tid;
-            float2 f0 = __half22float2(s_so[cur][nc]);
-            float2 f1 = __half22float2(s_so[cur][nc + 1]);
-            acc[ni][0] = __fmaf_rn(f0.x, __fmaf_rn(f0.y, gs0, (float)c[ni][0]), acc[ni][0]);
-            acc[ni][1] = __fmaf_rn(f1.x, __fmaf_rn(f1.y, gs0, (float)c[ni][1]), acc[ni][1]);
-            acc[ni][2] = __fmaf_rn(f0.x, __fmaf_rn(f0.y, gs8, (float)c[ni][2]), acc[ni][2]);
-            acc[ni][3] = __fmaf_rn(f1.x, __fmaf_rn(f1.y, gs8, (float)c[ni][3]), acc[ni][3]);
+        for (int mi = 0; mi < 2; ++mi) {
+            float gs0 = s_gsum[cur][mr + mi * 16];
+            float gs8 = s_gsum[cur][mr + mi * 16 + 8];
+            #pragma unroll
+            for (int ni = 0; ni < 4; ni++) {
+                int nc = wn + ni * 8 + 2 * tid;
+                float2 f0 = __half22float2(s_so[cur][nc]);
+                float2 f1 = __half22float2(s_so[cur][nc + 1]);
+                acc[mi][ni][0] = __fmaf_rn(f0.x, __fmaf_rn(f0.y, gs0, (float)c[mi][ni][0]), acc[mi][ni][0]);
+                acc[mi][ni][1] = __fmaf_rn(f1.x, __fmaf_rn(f1.y, gs0, (float)c[mi][ni][1]), acc[mi][ni][1]);
+                acc[mi][ni][2] = __fmaf_rn(f0.x, __fmaf_rn(f0.y, gs8, (float)c[mi][ni][2]), acc[mi][ni][2]);
+                acc[mi][ni][3] = __fmaf_rn(f1.x, __fmaf_rn(f1.y, gs8, (float)c[mi][ni][3]), acc[mi][ni][3]);
+            }
         }
         __syncthreads();
     }
 
-    int gm0 = m_cta + wm * 16 + gid;
-    int gm8 = gm0 + 8;
-    float xs0 = (gm0 < M) ? x_scale[gm0] : 0.0f;
-    float xs8 = (gm8 < M) ? x_scale[gm8] : 0.0f;
     #pragma unroll
-    for (int ni = 0; ni < 4; ni++) {
-        int gn0 = n_cta + wn + ni * 8 + 2 * tid;
-        int gn1 = gn0 + 1;
-        if (gm0 < M) {
-            if (gn0 < N) y[(size_t)gm0 * N + gn0] = f32_to_bf16(acc[ni][0] * xs0);
-            if (gn1 < N) y[(size_t)gm0 * N + gn1] = f32_to_bf16(acc[ni][1] * xs0);
-        }
-        if (gm8 < M) {
-            if (gn0 < N) y[(size_t)gm8 * N + gn0] = f32_to_bf16(acc[ni][2] * xs8);
-            if (gn1 < N) y[(size_t)gm8 * N + gn1] = f32_to_bf16(acc[ni][3] * xs8);
+    for (int mi = 0; mi < 2; ++mi) {
+        int gm0 = m_cta + wm * 32 + mi * 16 + gid;
+        int gm8 = gm0 + 8;
+        float xs0 = (gm0 < M) ? x_scale[gm0] : 0.0f;
+        float xs8 = (gm8 < M) ? x_scale[gm8] : 0.0f;
+        #pragma unroll
+        for (int ni = 0; ni < 4; ni++) {
+            int gn0 = n_cta + wn + ni * 8 + 2 * tid;
+            int gn1 = gn0 + 1;
+            if (gm0 < M) {
+                if (gn0 < N) y[(size_t)gm0 * N + gn0] = f32_to_bf16(acc[mi][ni][0] * xs0);
+                if (gn1 < N) y[(size_t)gm0 * N + gn1] = f32_to_bf16(acc[mi][ni][1] * xs0);
+            }
+            if (gm8 < M) {
+                if (gn0 < N) y[(size_t)gm8 * N + gn0] = f32_to_bf16(acc[mi][ni][2] * xs8);
+                if (gn1 < N) y[(size_t)gm8 * N + gn1] = f32_to_bf16(acc[mi][ni][3] * xs8);
+            }
         }
     }
 }

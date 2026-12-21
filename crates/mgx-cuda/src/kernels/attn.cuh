@@ -531,7 +531,6 @@ extern "C" __global__ void attn_merge_gate_quant_i8_g256(
 
 // Wave-3B: 2-Token-Per-CTA Prefill SM86 FP16 Tensor Core GQA-16 FlashAttention!
 // Processes 2 consecutive tokens (2 x 16 = 32 Q heads) per CTA sharing K/V tiles -> 2x fewer KV reads!
-// Reuses the exact same 32-key tile (s_K[32][130], s_VT[128][34]) for BOTH tokens t0 and t1!
 // Grid: (n_kv, ceil(M / 2), 1), Block: 128 (4 warps)
 extern "C" __global__ void attn_gqa16_tc_prefill2(
     const uint16_t* __restrict__ q,      // [M, n_q, 128] BF16
@@ -569,10 +568,10 @@ extern "C" __global__ void attn_gqa16_tc_prefill2(
     int gid = lane >> 2;
     int tid = lane & 3;
 
-    // 2x Q (8.3 KB) + K (8.3 KB) + VT (8.7 KB) + S (4.4 KB) + P (2.2 KB) = 32 KB -> 3 CTAs/SM!
-    __shared__ __align__(16) half s_Q[2][16][130];
-    __shared__ __align__(16) half s_K[32][130];
-    __shared__ __align__(16) half s_VT[128][34];
+    // Keep K and V in row order. Transpose V in the tensor-core load.
+    __shared__ __align__(16) half s_Q[2][16][136];
+    __shared__ __align__(16) half s_K[32][136];
+    __shared__ __align__(16) half s_V[32][136];
     __shared__ float s_S[2][16][34];
     __shared__ __align__(16) half s_P[2][16][34];
     __shared__ float s_m[2][16];
@@ -602,69 +601,61 @@ extern "C" __global__ void attn_gqa16_tc_prefill2(
 
     int d_base = wid * 32;
 
+    // Load V while computing QK and fetch the next K during softmax and PV.
+    auto issue = [&](int p0, bool key) {
+        const half* src = static_cast<const half*>(key ? k_cache : v_cache);
+        #pragma unroll
+        for (int wave = 0; wave < 4; ++wave) {
+            int tl = wave * 8 + (threadIdx.x >> 4);
+            int d0 = (threadIdx.x & 15) * 8;
+            int slot = (p0 + tl) % ring_cap;
+            int off = (slot * n_kv + kvh) * 128 + d0;
+            half* dst = key ? s_K[tl] : s_V[tl];
+            cp_async_16_ca(dst + d0, src + off, p0 + tl < k_end);
+        }
+        cp_async_commit();
+    };
+    if (is_sliding) issue(k_start, true);
+
     for (int p0 = k_start; p0 < k_end; p0 += 32) {
         int tile_len = min(32, k_end - p0);
         if (is_sliding) {
-            const uint16_t* kc = reinterpret_cast<const uint16_t*>(k_cache);
-            const uint16_t* vc = reinterpret_cast<const uint16_t*>(v_cache);
-            int r_in_wave = threadIdx.x >> 4;
-            int c8 = threadIdx.x & 15;
-            int d0 = c8 * 8;
-            #pragma unroll
-            for (int wave = 0; wave < 4; wave++) {
-                int tl = wave * 8 + r_in_wave;
-                if (tl < tile_len) {
-                    int slot = (p0 + tl) % ring_cap;
-                    size_t base = ((size_t)slot * n_kv + kvh) * 128 + d0;
-                    uint4 ku = *reinterpret_cast<const uint4*>(kc + base);
-                    uint4 vu = *reinterpret_cast<const uint4*>(vc + base);
-                    const uint16_t* kp = reinterpret_cast<const uint16_t*>(&ku);
-                    const uint16_t* vp = reinterpret_cast<const uint16_t*>(&vu);
-                    #pragma unroll
-                    for (int k = 0; k < 8; k++) {
-                        s_K[tl][d0 + k] = __ushort_as_half(kp[k]);
-                        s_VT[d0 + k][tl] = __ushort_as_half(vp[k]);
-                    }
-                } else {
-                    #pragma unroll
-                    for (int k = 0; k < 8; k++) {
-                        s_K[tl][d0 + k] = __float2half(0.0f);
-                        s_VT[d0 + k][tl] = __float2half(0.0f);
-                    }
-                }
-            }
+            issue(p0, false);
+            cp_async_wait<1>();
         } else {
-            const int8_t* kc = reinterpret_cast<const int8_t*>(k_cache);
-            const int8_t* vc = reinterpret_cast<const int8_t*>(v_cache);
-            int r_in_wave = threadIdx.x >> 3;
-            int c16 = threadIdx.x & 7;
-            int d0 = c16 * 16;
+            // XOR maps signed bytes to 0..255. Insert each as the low byte of
+            // 1024.0h (spacing 1), then subtract 1152 to recover the exact integer.
+            auto unpack = [](uint32_t x, half2* dst, half2 factor, bool scale_v) {
+                uint32_t u = x ^ 0x80808080u;
+                uint32_t a = __byte_perm(u, 0x64646464u, 0x4140);
+                uint32_t b = __byte_perm(u, 0x64646464u, 0x4342);
+                half2 bias = __float2half2_rn(1152.f);
+                half2 lo = __hsub2(*reinterpret_cast<half2*>(&a), bias);
+                half2 hi = __hsub2(*reinterpret_cast<half2*>(&b), bias);
+                dst[0] = scale_v ? __hmul2(lo, factor) : lo;
+                dst[1] = scale_v ? __hmul2(hi, factor) : hi;
+            };
             #pragma unroll
             for (int wave = 0; wave < 2; wave++) {
-                int tl = wave * 16 + r_in_wave;
+                int tl = wave * 16 + (threadIdx.x >> 3);
+                int col = threadIdx.x & 7;
+                half2* dk = reinterpret_cast<half2*>(&s_K[tl][col * 16]);
+                half2* dv = reinterpret_cast<half2*>(&s_V[tl][col * 16]);
                 if (tl < tile_len) {
-                    int pos = p0 + tl;
-                    size_t sc_idx = (size_t)pos * n_kv + kvh;
-                    float ksc = __half2float(k_scale[sc_idx]);
-                    float vsc = __half2float(v_scale[sc_idx]);
-                    if (c16 == 0) s_ksc[tl] = ksc;
-                    size_t base = sc_idx * 128 + d0;
-                    uint4 ku = *reinterpret_cast<const uint4*>(kc + base);
-                    uint4 vu = *reinterpret_cast<const uint4*>(vc + base);
-                    const int8_t* kp = reinterpret_cast<const int8_t*>(&ku);
-                    const int8_t* vp = reinterpret_cast<const int8_t*>(&vu);
+                    size_t row = (size_t)(p0 + tl) * n_kv + kvh;
+                    if (col == 0) s_ksc[tl] = __half2float(k_scale[row]);
+                    half2 vs = __half2half2(v_scale[row]);
+                    uint4 ku = static_cast<const uint4*>(k_cache)[row * 8 + col];
+                    uint4 vu = static_cast<const uint4*>(v_cache)[row * 8 + col];
                     #pragma unroll
-                    for (int k = 0; k < 16; k++) {
-                        s_K[tl][d0 + k] = __float2half((float)kp[k]);
-                        s_VT[d0 + k][tl] = __float2half((float)vp[k] * vsc);
+                    for (int j = 0; j < 4; ++j) {
+                        unpack(reinterpret_cast<uint32_t*>(&ku)[j], dk + 2 * j, vs, false);
+                        unpack(reinterpret_cast<uint32_t*>(&vu)[j], dv + 2 * j, vs, true);
                     }
                 } else {
-                    if (c16 == 0) s_ksc[tl] = 0.0f;
+                    if (col == 0) s_ksc[tl] = 0.f;
                     #pragma unroll
-                    for (int k = 0; k < 16; k++) {
-                        s_K[tl][d0 + k] = __float2half(0.0f);
-                        s_VT[d0 + k][tl] = __float2half(0.0f);
-                    }
+                    for (int j = 0; j < 8; ++j) dk[j] = dv[j] = __float2half2_rn(0.f);
                 }
             }
         }
@@ -675,15 +666,18 @@ extern "C" __global__ void attn_gqa16_tc_prefill2(
         #pragma unroll
         for (int ks = 0; ks < 8; ks++) {
             int k0 = ks * 16;
-            uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_K[kn_base + gid][k0 + 2 * tid]);
-            uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_K[kn_base + gid][k0 + 8 + 2 * tid]);
+
+            uint32_t b0, b1;
+            uint32_t sm = __cvta_generic_to_shared(&s_K[kn_base + (lane & 7)][k0 + (lane & 8)]);
+            asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
+                         : "=r"(b0), "=r"(b1) : "r"(sm) : "memory");
             #pragma unroll
             for (int ti = 0; ti < 2; ti++) {
                 if (ti == 1 && !has1) continue;
-                uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_Q[ti][gid][k0 + 2 * tid]);
-                uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_Q[ti][gid + 8][k0 + 2 * tid]);
-                uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_Q[ti][gid][k0 + 8 + 2 * tid]);
-                uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_Q[ti][gid + 8][k0 + 8 + 2 * tid]);
+                uint32_t a0, a1, a2, a3;
+                uint32_t sq = __cvta_generic_to_shared(&s_Q[ti][lane & 15][k0 + (lane >> 4) * 8]);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                             : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(sq) : "memory");
                 asm volatile(
                     "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                     "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
@@ -710,6 +704,10 @@ extern "C" __global__ void attn_gqa16_tc_prefill2(
             s_S[ti][gid + 8][c1] = ok1 ? (s3[ti] * sc1) : -1e30f;
         }
         __syncthreads();
+        if (is_sliding) {
+            if (p0 + 32 < k_end) issue(p0 + 32, true);
+            else cp_async_commit();
+        }
 
         #pragma unroll
         for (int ti = 0; ti < 2; ti++) {
@@ -732,6 +730,7 @@ extern "C" __global__ void attn_gqa16_tc_prefill2(
                 }
             }
         }
+        if (is_sliding) cp_async_wait<1>();
         __syncthreads();
 
         #pragma unroll
@@ -760,9 +759,10 @@ extern "C" __global__ void attn_gqa16_tc_prefill2(
             }
             #pragma unroll
             for (int ni = 0; ni < 4; ni++) {
-                int dr = d_base + ni * 8 + gid;
-                uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_VT[dr][k0 + 2 * tid]);
-                uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_VT[dr][k0 + 8 + 2 * tid]);
+                uint32_t b0, b1;
+                uint32_t sm = __cvta_generic_to_shared(&s_V[k0 + (lane & 15)][d_base + ni * 8]);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
+                             : "=r"(b0), "=r"(b1) : "r"(sm) : "memory");
                 #pragma unroll
                 for (int ti = 0; ti < 2; ti++) {
                     if (ti == 1 && !has1) continue;
@@ -777,6 +777,7 @@ extern "C" __global__ void attn_gqa16_tc_prefill2(
         }
         __syncthreads();
     }
+    if (is_sliding) cp_async_wait<0>();
 
     #pragma unroll
     for (int ti = 0; ti < 2; ti++) {

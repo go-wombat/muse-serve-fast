@@ -19,7 +19,8 @@ services:
     environment:
       HOME: /tmp
       RAYON_NUM_THREADS: "10"
-      MGX_PP2_PREFILL: "0"
+      MGX_PP2_PREFILL: "1"
+      MGX_PP2_MB: "128"
     entrypoint: ["/mgx"]
     command:
       - serve

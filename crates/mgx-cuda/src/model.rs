@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use crate::dflash2::{DFlash2Engine, DraftBlockResult, DFLASH_NUM_SLOTS, DFLASH_TAPS};
 use crate::gpu::{Arg, Buf, Gpu, GraphExec, HostBuf, Kernel};
 use crate::handoff::{
-    Topology, Tp2Exchange, SLOT_SC_OFFSET, SYNC_SLOT_LM_HEAD, SYNC_SLOT_PP_FINAL_XQ,
+    Topology, Tp2Exchange, MAX_EXCHANGE_TOKENS, SLOT_SC_OFFSET, SYNC_SLOT_LM_HEAD, SYNC_SLOT_PP_FINAL_XQ,
     SYNC_SLOT_PP_MB0, TOPK_EXCHANGE,
 };
 use crate::weights::{Fq4Matrix, RankWeights, Q2_SCREEN_CTAS};
@@ -196,8 +196,8 @@ struct RankScratch {
     tree_pos_off: Buf, // [16] i32
     tree_mask: Buf,    // [16] u16
     tree_path: Buf,    // [16] i32
-    tap_buf: Buf,      // [MAX_CHUNK_M, 5 * H] bf16 (rank 0 only)
-    tap_buf2: Buf,     // [MAX_CHUNK_M, 2 * H] bf16 (PP=2 compact taps 37 & 49 exchange)
+    tap_buf: Buf,      // [tap_rows, 5 * H] bf16 (rank 0 only)
+    tap_buf2: Buf,     // [tap_rows, 2 * H] bf16 (PP=2 compact taps 37 & 49 exchange)
 }
 
 impl RankScratch {
@@ -210,6 +210,9 @@ impl RankScratch {
         let v_loc = cfg.vocab_size / tp_size;
         let max_k = h.max(i_loc);
         let pp_mb_max = 256usize;
+        let tap_rows = if has_pp { MAX_EXCHANGE_TOKENS } else { MAX_CHUNK_M };
+        // choose_splits() uses one split above 32 rows.
+        let attn_rows = MAX_CHUNK_M.max(32 * MAX_ATTN_SPLITS);
 
         Ok(Self {
             pos_dev: gpu.alloc_zeroed(4)?,
@@ -223,8 +226,8 @@ impl RankScratch {
             x_gsum_sub: if has_pp { gpu.alloc_zeroed(pp_mb_max * (max_k / 256) * 4)? } else { Buf::empty(gpu.ctx) },
             qkvg: gpu.alloc_zeroed(MAX_CHUNK_M * (2 * q_loc + 2 * kv_loc) * 2)?,
             q_rot: gpu.alloc_zeroed(MAX_CHUNK_M * q_loc * 2)?,
-            part_o: gpu.alloc_zeroed(MAX_CHUNK_M * n_q * MAX_ATTN_SPLITS * 128 * 4)?,
-            part_ml: gpu.alloc_zeroed(MAX_CHUNK_M * n_q * MAX_ATTN_SPLITS * 2 * 4)?,
+            part_o: gpu.alloc_zeroed(attn_rows * n_q * 128 * 4)?,
+            part_ml: gpu.alloc_zeroed(attn_rows * n_q * 2 * 4)?,
             mlp_gu: gpu.alloc_zeroed(MAX_CHUNK_M * 2 * i_loc * 2)?,
             partial_h: gpu.alloc_zeroed(MAX_CHUNK_M * h * 2)?,
             partial_peer: if has_pp { gpu.alloc_zeroed(pp_mb_max * h * 2)? } else { Buf::empty(gpu.ctx) },
@@ -240,12 +243,12 @@ impl RankScratch {
             tree_mask: gpu.alloc_zeroed(16 * 2)?,
             tree_path: gpu.alloc_zeroed(16 * 4)?,
             tap_buf: if rank == 0 {
-                gpu.alloc_zeroed(MAX_CHUNK_M * 5 * h * 2)?
+                gpu.alloc_zeroed(tap_rows * 5 * h * 2)?
             } else {
                 Buf::empty(gpu.ctx)
             },
             tap_buf2: if has_pp {
-                gpu.alloc_zeroed(MAX_CHUNK_M * 2 * h * 2)?
+                gpu.alloc_zeroed(tap_rows * 2 * h * 2)?
             } else {
                 Buf::empty(gpu.ctx)
             },
@@ -326,8 +329,9 @@ impl MgxEngine {
         ranks[0].gpu.bind();
         let host_emb_stage = HostBuf::new(crate::handoff::MAX_EXCHANGE_TOKENS * cfg.hidden_size * 2, false)?;
         let host_pp_kv = if any_pp {
-            // 32 MB coherent pinned host staging for DMA KV sync + compact taps 37/49 transfer
-            Some(HostBuf::new(32 * 1024 * 1024, false)?)
+            // KV staging and the two BF16 tap rows reuse the same pinned space.
+            let tap_bytes = MAX_EXCHANGE_TOKENS * 2 * cfg.hidden_size * 2;
+            Some(HostBuf::new(tap_bytes.max(32 * 1024 * 1024), false)?)
         } else {
             None
         };
@@ -474,7 +478,7 @@ impl MgxEngine {
             rs.gpu.launch(
                 rs.k.gemm_fq4_i8_mma_prefill64,
                 grid,
-                256,
+                128,
                 0,
                 &[
                     Arg::P(mat.qw.ptr),
@@ -1094,73 +1098,58 @@ impl MgxEngine {
     /// Forward a slice of tokens starting at `self.pos`, advancing `self.pos += tokens.len()`.
     /// Returns top-64 `(token_id, logit)` pairs for the last token (or all tokens if `tokens.len() <= 32`).
     pub fn forward(&mut self, tokens: &[u32]) -> Result<Vec<Vec<(u32, f32)>>> {
-        assert!(!tokens.is_empty());
-        let max_chunk = if self.dflash.is_none()
-            && self.ranks.len() == 2
-            && !self.ranks[0].w.pp_peer.is_empty()
-            && tokens.len() >= 128
-        {
-            crate::handoff::MAX_EXCHANGE_TOKENS
-        } else {
-            MAX_CHUNK_M
-        };
-        let mut out = Vec::new();
-        let mut off = 0usize;
-        while off < tokens.len() {
-            let chunk = &tokens[off..(off + max_chunk).min(tokens.len())];
-            let is_last_chunk = off + chunk.len() == tokens.len();
-            let chunk_start = self.pos;
-            let res = self.forward_chunk(chunk, is_last_chunk)?;
-            // If DFlash-2 is attached and this is a prefill (not a 16/32-token verify block
-            // where caller commits only accepted tokens), commit all tokens' taps immediately!
-            if self.dflash.is_some() && !is_last_chunk {
-                self.commit_dflash_context(chunk.len(), chunk_start)?;
-            }
-            if is_last_chunk {
-                out = res;
-            }
-            off += chunk.len();
-        }
-        Ok(out)
+        self.forward_tokens(tokens, false)
     }
 
-    /// Prefill prompt tokens AND commit relevant prompt taps (last 2048 tokens for SWA-2048)
-    /// into DFlash-2's KV cache! Skips early chunks outside DFlash-2's 2048-token sliding window.
+    /// Commit the sliding window of prompt taps to DFlash-2 before generation.
     pub fn prefill_with_dflash(&mut self, tokens: &[u32]) -> Result<Vec<Vec<(u32, f32)>>> {
+        self.forward_tokens(tokens, true)
+    }
+
+    fn forward_tokens(&mut self, tokens: &[u32], prefill: bool) -> Result<Vec<Vec<(u32, f32)>>> {
         assert!(!tokens.is_empty());
-        let total_end = self.pos + tokens.len();
-        let df_keep_from = total_end.saturating_sub(2048);
+        let end = self.pos + tokens.len();
+        if end > self.max_ctx {
+            bail!("context overflow: {} + {} > {}", self.pos, tokens.len(), self.max_ctx);
+        }
+        let pp = self.ranks.len() == 2 && !self.ranks[0].w.pp_peer.is_empty();
+        let limit = if pp { MAX_EXCHANGE_TOKENS } else { MAX_CHUNK_M };
+        let keep_from = if prefill { end.saturating_sub(2048) } else { self.pos };
         let mut out = Vec::new();
-        let mut off = 0usize;
-        while off < tokens.len() {
-            let chunk = &tokens[off..(off + MAX_CHUNK_M).min(tokens.len())];
-            let is_last_chunk = off + chunk.len() == tokens.len();
-            let chunk_start = self.pos;
-            let chunk_end = chunk_start + chunk.len();
-            let res = self.forward_chunk(chunk, is_last_chunk)?;
-            if self.dflash.is_some() && chunk_end > df_keep_from {
-                self.commit_dflash_context(chunk.len(), chunk_start)?;
+        for (i, chunk) in tokens.chunks(limit).enumerate() {
+            let start = self.pos;
+            let last = start + chunk.len() == end;
+            let taps = self.dflash.is_some() && start + chunk.len() > keep_from;
+            out = if pp && chunk.len() >= 128 && (start == 0 || chunk.len() >= 256) {
+                self.forward_pp2_prefill(chunk, last, i == 0, taps)?
+            } else {
+                self.forward_chunk_impl(chunk, last, false)?
+            };
+            if taps && (prefill || !last) {
+                self.commit_dflash_context(chunk.len(), start)?;
             }
-            if is_last_chunk {
-                out = res;
-            }
-            off += chunk.len();
         }
         Ok(out)
     }
 
-    /// Commit the first `n_tokens` captured taps from the most recent `forward_chunk`
+    /// Commit the first `n_tokens` captured taps from the most recent chunk
     /// into GPU0 DFlash-2's SWA-2048 KV cache starting at `start_pos`.
     pub fn commit_dflash_context(&mut self, n_tokens: usize, start_pos: usize) -> Result<()> {
         if let Some(df) = &mut self.dflash {
-            df.commit_context(&self.ranks[0].gpu, self.ranks[0].s.tap_buf.ptr, n_tokens, start_pos)?;
+            // PP transfers up to 2048 rows. Reuse the smaller drafter scratch in order.
+            let rs = &self.ranks[0];
+            let stride = DFLASH_TAPS.len() * self.cfg.hidden_size * 2;
+            for off in (0..n_tokens).step_by(MAX_CHUNK_M) {
+                let ptr = rs.s.tap_buf.ptr + (off * stride) as u64;
+                df.commit_context(&rs.gpu, ptr, (n_tokens - off).min(MAX_CHUNK_M), start_pos + off)?;
+            }
             self.ranks[0].gpu.sync()?;
         }
         Ok(())
     }
 
     /// Roll back target `self.pos` after speculative verify and commit only the `n_commit` accepted tokens to DFlash-2.
-    /// When `forward_chunk(m=16)` already ran speculative overlapped `commit_context` on GPU0 `side` stream
+    /// When `forward_chunk_impl(m=16)` already ran speculative overlapped `commit_context` on GPU0 `side` stream
     /// inside the M=16 verify CUDA Graph, this does ZERO GPU work!
     pub fn commit_verified_dflash(&mut self, block_start: usize, n_commit: usize) -> Result<()> {
         self.pos = block_start + n_commit;
@@ -1662,23 +1651,24 @@ impl MgxEngine {
     }
 
     /// Wave-5B Hybrid Dual-Resident Micro-Batched PP=2 Prefill!
-    /// Pipelines `PP_MB = 64` (or `MGX_PP2_MB`) micro-batches across GPU0 (full layers 0..25)
+    /// Pipelines `MGX_PP2_MB` micro-batches across GPU0 (full layers 0..25)
     /// and GPU1 (full layers 26..51) with ZERO TP=2 all-reduces, then syncs the 1-KV-head
     /// shadow slices via DMA (~3-4 ms for 512 tokens) so subsequent TP=2 decode/verify is 100% seamless!
     fn forward_pp2_prefill(
         &mut self,
         tokens: &[u32],
         compute_logits: bool,
+        first_chunk: bool,
+        capture_taps: bool,
     ) -> Result<Vec<Vec<(u32, f32)>>> {
         let m = tokens.len();
         let h = self.cfg.hidden_size;
         let start_pos = self.pos;
         let split = self.ranks[0].w.pp_split;
         let n_layers = self.cfg.num_hidden_layers;
-        let capture_taps = self.dflash.is_some();
-
-        // If continuing from an existing prefix (`pos > 0`), bring shadow peer KVs up to date!
-        if start_pos > 0 {
+        // TP decode can change either half of the prefix. Consecutive PP chunks
+        // already have both halves, including the previous chunk's new rows.
+        if first_chunk && start_pos > 0 {
             self.sync_pp_kv_bidir(0, start_pos, false)?;
         }
 
@@ -2091,10 +2081,6 @@ impl MgxEngine {
         Ok(vec![merged])
     }
 
-    fn forward_chunk(&mut self, tokens: &[u32], compute_logits: bool) -> Result<Vec<Vec<(u32, f32)>>> {
-        self.forward_chunk_impl(tokens, compute_logits, false)
-    }
-
     fn forward_chunk_impl(
         &mut self,
         tokens: &[u32],
@@ -2106,17 +2092,6 @@ impl MgxEngine {
         let start_pos = self.pos;
         if start_pos + m > self.max_ctx {
             bail!("context overflow: {} + {} > {}", start_pos, m, self.max_ctx);
-        }
-
-        // Wave-5B Hybrid Dual-Resident Micro-Batched PP=2 Prefill!
-        // Eliminates 104 Q8 TP=2 PCIe all-reduces (753 MB -> ~19 MB total over 1 pipeline hop + DMA KV sync!)
-        if self.ranks.len() == 2
-            && !self.ranks[0].w.pp_peer.is_empty()
-            && !tree_mode
-            && m >= 128
-            && (start_pos == 0 || m >= 256)
-        {
-            return self.forward_pp2_prefill(tokens, compute_logits);
         }
 
         {
