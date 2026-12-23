@@ -15,7 +15,7 @@
 //!   - Vocab-sharded `lm_head`: `[V/tp, H]`
 
 use anyhow::{bail, Result};
-use mgx_core::{DType, MgxFile, MuseGlimmerConfig};
+use mgx_core::{DType, GgufFile, MgxFile, MuseGlimmerConfig};
 use rayon::prelude::*;
 
 use crate::gpu::{Arg, Buf, Gpu};
@@ -28,6 +28,79 @@ pub struct Fq4Matrix {
     pub sc_off_gm: Buf, // [k/256, n] half2 (u32) — group-major 16B-coalesced for MMA GEMM cp.async!
     pub n: usize,
     pub k: usize,
+}
+
+impl Fq4Matrix {
+    pub fn vram_bytes(&self) -> usize {
+        self.qw.bytes + self.sc_off.bytes + self.sc_off_gm.bytes
+    }
+}
+
+pub struct Nvfp4Matrix {
+    pub w_u8: Buf,        // [n, k/2] u8 interleaved E2M1
+    pub w_sf: Buf,        // [n, k/16] u8 UE4M3 micro-scales (row-major for M<=4 GEMV; empty if MMA-only)
+    pub w_sf_tm: Buf,     // [k/256, n, 16] u8 K-tile-major 16B-coalesced for Blackwell BK=256 MMA!
+    pub tile_gscale: Buf, // [ceil(n/16)] f32 global tensor scales (1 per 16-row warp tile)
+    pub n: usize,
+    pub k: usize,
+}
+
+impl Nvfp4Matrix {
+    pub fn vram_bytes(&self) -> usize {
+        self.w_u8.bytes + self.w_sf.bytes + self.w_sf_tm.bytes + self.tile_gscale.bytes
+    }
+}
+
+pub enum QuantMatrix {
+    Fq4(Fq4Matrix),
+    Nvfp4(Nvfp4Matrix),
+}
+
+impl QuantMatrix {
+    #[inline]
+    pub fn n(&self) -> usize {
+        match self {
+            Self::Fq4(m) => m.n,
+            Self::Nvfp4(m) => m.n,
+        }
+    }
+
+    #[inline]
+    pub fn k(&self) -> usize {
+        match self {
+            Self::Fq4(m) => m.k,
+            Self::Nvfp4(m) => m.k,
+        }
+    }
+
+    #[inline]
+    pub fn vram_bytes(&self) -> usize {
+        match self {
+            Self::Fq4(m) => m.vram_bytes(),
+            Self::Nvfp4(m) => m.vram_bytes(),
+        }
+    }
+
+    #[inline]
+    pub fn is_nvfp4(&self) -> bool {
+        matches!(self, Self::Nvfp4(_))
+    }
+
+    #[inline]
+    pub fn as_fq4(&self) -> &Fq4Matrix {
+        match self {
+            Self::Fq4(m) => m,
+            Self::Nvfp4(_) => panic!("expected Fq4Matrix, got Nvfp4Matrix"),
+        }
+    }
+
+    #[inline]
+    pub fn as_nvfp4(&self) -> &Nvfp4Matrix {
+        match self {
+            Self::Nvfp4(m) => m,
+            Self::Fq4(_) => panic!("expected Nvfp4Matrix, got Fq4Matrix"),
+        }
+    }
 }
 
 pub struct Q2LmHead {
@@ -75,30 +148,31 @@ pub struct LayerWeights {
     pub post_attn_norm: Buf, // [H] f32 (pre-offset 1+w)
     pub pre_ffn_norm: Buf,   // [H] f32 (pre-offset 1+w)
     pub post_ffn_norm: Buf,  // [H] f32 (pre-offset 1+w)
-    pub qkvg: Fq4Matrix,     // fused [Q_local + 2*KV_local + Q_local, H]
-    pub o_proj: Fq4Matrix,   // [H, Q_local]
-    pub mlp_gu: Fq4Matrix,   // fused [2 * I_local, H]
-    pub mlp_dn: Fq4Matrix,   // [H, I_local]
+    pub qkvg: QuantMatrix,   // fused [Q_local + 2*KV_local + Q_local, H]
+    pub o_proj: QuantMatrix, // [H, Q_local]
+    pub mlp_gu: QuantMatrix, // fused [2 * I_local, H]
+    pub mlp_dn: QuantMatrix, // [H, I_local]
 }
 
 pub struct PeerLayerWeights {
-    pub qkvg: Fq4Matrix,
-    pub o_proj: Fq4Matrix,
-    pub mlp_gu: Fq4Matrix,
-    pub mlp_dn: Fq4Matrix,
+    pub qkvg: QuantMatrix,
+    pub o_proj: QuantMatrix,
+    pub mlp_gu: QuantMatrix,
+    pub mlp_dn: QuantMatrix,
 }
 
 pub struct RankWeights {
     pub rank: usize,
     pub tp_size: usize,
+    pub is_nvfp4: bool,
     pub layers: Vec<LayerWeights>,
     /// Wave-5B Hybrid PP=2 Prefill complement-half weights:
     /// rank 0 holds rank-1 slices for layers `0..pp_split`;
-    /// rank 1 holds rank-0 slices for layers `pp_split..n_layers` (+3.28 GB/GPU!).
+    /// rank 1 holds rank-0 slices for layers `pp_split..n_layers`.
     pub pp_split: usize,
     pub pp_peer: Vec<PeerLayerWeights>,
     pub final_norm: Buf, // [H] f32 (plain scale)
-    pub lm_head: Fq4Matrix,
+    pub lm_head: QuantMatrix,
     pub q2_head: Option<Q2LmHead>,
     pub vocab_offset: usize,
     pub vram_bytes: usize,
@@ -260,6 +334,245 @@ pub(crate) fn quantize_bf16_to_fq4(gpu: &Gpu, raw_bf16: &[u8], n: usize, k: usiz
     upload_fq4(gpu, &qw_out, &so_out, n, k)
 }
 
+/// Repack a contiguous slice `[row_start..row_start+row_count, col_start..col_start+col_count]`
+/// from a GGML `NVFP4 (type=40)` tensor (`64 elems = 36B: 4B UE4M3 scales + 32B split-8 E2M1`)
+/// into native NVIDIA Blackwell `sm_120a` interleaved E2M1 `w_u8[N, K/2]` + `w_sf[N, K/16]`.
+/// When `unpermute_head_dim > 0` (e.g. `128` for Target `attn_q`/`attn_k`), un-permutes GGUF
+/// interleaved RoPE rows `[2d, 2d+1]` back to NeoX half-split `[d, d + head_dim/2]` at load time!
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn repack_nvfp4_slice(
+    gf: &GgufFile,
+    name: &str,
+    scale_name: &str,
+    row_start: usize,
+    row_count: usize,
+    col_start: usize,
+    col_count: usize,
+    unpermute_head_dim: usize,
+) -> Result<(Vec<u8>, Vec<u8>, f32)> {
+    let (meta, raw) = gf.tensor(name)?;
+    if meta.ggml_type != 40 || meta.dims.len() != 2 {
+        bail!("{name}: expected NVFP4(40) 2D, got type={} dims={:?}", meta.ggml_type, meta.dims);
+    }
+    let full_k = meta.dims[0];
+    let full_n = meta.dims[1];
+    assert!(row_start + row_count <= full_n, "{name}: rows {}+{} > {full_n}", row_start, row_count);
+    assert!(col_start + col_count <= full_k, "{name}: cols {}+{} > {full_k}", col_start, col_count);
+    assert!(col_start % 64 == 0 && col_count % 64 == 0);
+
+    let gsc = gf.tensor_f32_scalar(scale_name)?;
+    let full_blks = full_k / 64;
+    let blk_start = col_start / 64;
+    let blk_count = col_count / 64;
+    let row_bytes_out = col_count / 2;
+    let row_sf_out = col_count / 16;
+
+    let mut w_u8 = vec![0u8; row_count * row_bytes_out];
+    let mut w_sf = vec![0u8; row_count * row_sf_out];
+
+    w_u8.par_chunks_mut(row_bytes_out)
+        .zip(w_sf.par_chunks_mut(row_sf_out))
+        .enumerate()
+        .for_each(|(r_rel, (w_dst, sf_dst))| {
+            let r_neox = row_start + r_rel;
+            let r = if unpermute_head_dim > 0 {
+                let half_d = unpermute_head_dim / 2;
+                let h = r_neox / unpermute_head_dim;
+                let d = r_neox % unpermute_head_dim;
+                h * unpermute_head_dim + if d < half_d { 2 * d } else { 2 * (d - half_d) + 1 }
+            } else {
+                r_neox
+            };
+            let src_blk0 = r * full_blks + blk_start;
+            for bi in 0..blk_count {
+                let blk = &raw[(src_blk0 + bi) * 36..(src_blk0 + bi + 1) * 36];
+                sf_dst[bi * 4..bi * 4 + 4].copy_from_slice(&blk[0..4]);
+                let qs = &blk[4..36];
+                for sb in 0..4 {
+                    let b = &qs[sb * 8..sb * 8 + 8];
+                    let o = &mut w_dst[bi * 32 + sb * 8..bi * 32 + sb * 8 + 8];
+                    // GGML split-8 (lo=0..7, hi=8..15) -> Blackwell interleaved E2M1 (2k, 2k+1)
+                    o[0] = (b[0] & 0x0F) | ((b[1] & 0x0F) << 4);
+                    o[1] = (b[2] & 0x0F) | ((b[3] & 0x0F) << 4);
+                    o[2] = (b[4] & 0x0F) | ((b[5] & 0x0F) << 4);
+                    o[3] = (b[6] & 0x0F) | ((b[7] & 0x0F) << 4);
+                    o[4] = (b[0] >> 4) | ((b[1] >> 4) << 4);
+                    o[5] = (b[2] >> 4) | ((b[3] >> 4) << 4);
+                    o[6] = (b[4] >> 4) | ((b[5] >> 4) << 4);
+                    o[7] = (b[6] >> 4) | ((b[7] >> 4) << 4);
+                }
+            }
+        });
+
+    Ok((w_u8, w_sf, gsc))
+}
+
+pub(crate) fn upload_nvfp4(
+    gpu: &Gpu,
+    w_u8: &[u8],
+    w_sf: &[u8],
+    tile_gscales: &[f32],
+    n: usize,
+    k: usize,
+    keep_rm_sf: bool,
+) -> Result<Nvfp4Matrix> {
+    assert_eq!(tile_gscales.len(), n.div_ceil(16));
+    assert!(k % 256 == 0, "upload_nvfp4 requires k % 256 == 0, got k={k}");
+    let n_kt = k / 256;
+    let row_sf = k / 16;
+    let mut w_sf_tm = vec![0u8; n_kt * n * 16];
+    w_sf_tm
+        .par_chunks_mut(n * 16)
+        .enumerate()
+        .for_each(|(kt, dst)| {
+            let src_off = kt * 16;
+            for r in 0..n {
+                dst[r * 16..r * 16 + 16]
+                    .copy_from_slice(&w_sf[r * row_sf + src_off..r * row_sf + src_off + 16]);
+            }
+        });
+    let b_w = gpu.upload(w_u8)?;
+    let b_sf = if keep_rm_sf { gpu.upload(w_sf)? } else { Buf::empty(gpu.ctx) };
+    let b_sf_tm = gpu.upload(&w_sf_tm)?;
+    let b_gs = gpu.upload(tile_gscales)?;
+    Ok(Nvfp4Matrix {
+        w_u8: b_w,
+        w_sf: b_sf,
+        w_sf_tm: b_sf_tm,
+        tile_gscale: b_gs,
+        n,
+        k,
+    })
+}
+
+#[inline]
+fn f32_to_ue4m3(v: f32) -> (u8, f32) {
+    let x = v.clamp(1.0 / 512.0, 448.0);
+    if x < 1.0 / 64.0 {
+        let m = (x * 512.0).round().clamp(1.0, 7.0) as u8;
+        return (m, (m as f32) / 512.0);
+    }
+    let bits = x.to_bits();
+    let mut exp = (((bits >> 23) & 0xFF) as i32) - 127;
+    let mant_f = (bits & 0x007F_FFFF) as f32 / (1u32 << 23) as f32;
+    let mut m = (mant_f * 8.0).round() as i32;
+    if m == 8 {
+        m = 0;
+        exp += 1;
+    }
+    let e4 = (exp + 7).clamp(1, 15);
+    if e4 == 15 && m > 6 {
+        m = 6; // avoid 0x7F NaN in e4m3fn
+    }
+    let byte = ((e4 as u8) << 3) | (m as u8);
+    let val = (1.0 + (m as f32) / 8.0) * 2.0f32.powi(e4 - 7);
+    (byte, val)
+}
+
+#[inline]
+fn f32_to_e2m1(v: f32) -> u8 {
+    let sign = if v < 0.0 { 8u8 } else { 0u8 };
+    let a = v.abs();
+    let mag = if a < 0.25 {
+        0
+    } else if a <= 0.75 {
+        1
+    } else if a < 1.25 {
+        2
+    } else if a <= 1.75 {
+        3
+    } else if a < 2.5 {
+        4
+    } else if a <= 3.5 {
+        5
+    } else if a < 5.0 {
+        6
+    } else {
+        7
+    };
+    sign | mag
+}
+
+/// Quantize a BF16 `[n, k]` weight matrix (`k % 256 == 0`) on CPU directly into native Blackwell NVFP4.
+pub(crate) fn quantize_bf16_to_nvfp4(
+    gpu: &Gpu,
+    raw_bf16: &[u8],
+    n: usize,
+    k: usize,
+    keep_rm_sf: bool,
+) -> Result<Nvfp4Matrix> {
+    assert!(k % 256 == 0);
+    let src = bytemuck::cast_slice::<u8, u16>(raw_bf16);
+    assert_eq!(src.len(), n * k);
+    let n_blks = k / 16;
+    let row_u8 = k / 2;
+    let mut w_u8 = vec![0u8; n * row_u8];
+    let mut w_sf = vec![0u8; n * n_blks];
+
+    w_u8.par_chunks_mut(row_u8)
+        .zip(w_sf.par_chunks_mut(n_blks))
+        .enumerate()
+        .for_each(|(r, (u_dst, sf_dst))| {
+            let row = &src[r * k..(r + 1) * k];
+            for b in 0..n_blks {
+                let mut vals = [0.0f32; 16];
+                let mut peak = 0.0f32;
+                for i in 0..16 {
+                    let v = half::bf16::from_bits(row[b * 16 + i]).to_f32();
+                    vals[i] = v;
+                    peak = peak.max(v.abs());
+                }
+                if peak <= 1e-12 {
+                    sf_dst[b] = 0;
+                    for j in 0..8 {
+                        u_dst[b * 8 + j] = 0;
+                    }
+                } else {
+                    let (sb, sc_val) = f32_to_ue4m3(peak / 6.0);
+                    sf_dst[b] = sb;
+                    let inv = 1.0 / sc_val;
+                    for j in 0..8 {
+                        let q0 = f32_to_e2m1(vals[2 * j] * inv);
+                        let q1 = f32_to_e2m1(vals[2 * j + 1] * inv);
+                        u_dst[b * 8 + j] = q0 | (q1 << 4);
+                    }
+                }
+            }
+        });
+
+    let tile_gscales = vec![1.0f32; n.div_ceil(16)];
+    upload_nvfp4(gpu, &w_u8, &w_sf, &tile_gscales, n, k, keep_rm_sf)
+}
+
+pub(crate) fn load_f32_buf_gguf(gpu: &Gpu, gf: &GgufFile, name: &str) -> Result<Buf> {
+    let (meta, raw) = gf.tensor(name)?;
+    if meta.ggml_type != 0 {
+        bail!("{name}: expected F32(0), got type {}", meta.ggml_type);
+    }
+    gpu.upload(raw)
+}
+
+pub(crate) fn load_bf16_buf_gguf(gpu: &Gpu, gf: &GgufFile, name: &str) -> Result<Buf> {
+    let (meta, raw) = gf.tensor(name)?;
+    if meta.ggml_type != 30 {
+        bail!("{name}: expected BF16(30), got type {}", meta.ggml_type);
+    }
+    gpu.upload(raw)
+}
+
+pub(crate) fn load_f32_as_bf16_buf_gguf(gpu: &Gpu, gf: &GgufFile, name: &str) -> Result<Buf> {
+    let (meta, raw) = gf.tensor(name)?;
+    match meta.ggml_type {
+        30 => gpu.upload(raw),
+        0 => {
+            let fs = bytemuck::cast_slice::<u8, f32>(raw);
+            let bf: Vec<u16> = fs.iter().map(|&v| half::bf16::from_f32(v).to_bits()).collect();
+            gpu.upload(&bf)
+        }
+        other => bail!("{name}: expected F32(0) or BF16(30), got type {other}"),
+    }
+}
+
 impl RankWeights {
     pub fn load(gpu: &Gpu, mgx: &MgxFile, cfg: &MuseGlimmerConfig, rank: usize, tp_size: usize) -> Result<Self> {
         let h = cfg.hidden_size;
@@ -331,10 +644,10 @@ impl RankWeights {
                 post_attn_norm,
                 pre_ffn_norm,
                 post_ffn_norm,
-                qkvg,
-                o_proj,
-                mlp_gu,
-                mlp_dn,
+                qkvg: QuantMatrix::Fq4(qkvg),
+                o_proj: QuantMatrix::Fq4(o_proj),
+                mlp_gu: QuantMatrix::Fq4(mlp_gu),
+                mlp_dn: QuantMatrix::Fq4(mlp_dn),
             });
         }
 
@@ -384,11 +697,13 @@ impl RankWeights {
                 let (qw_dn, so_dn) = repack_fq4_slice(mgx, &format!("{lp}.mlp.down_proj.weight"), 0, h, peer_rank * i_loc, i_loc)?;
                 let mlp_dn = upload_fq4(gpu, &qw_dn, &so_dn, h, i_loc)?;
 
-                vram_bytes += qkvg.qw.bytes + qkvg.sc_off.bytes + qkvg.sc_off_gm.bytes
-                    + o_proj.qw.bytes + o_proj.sc_off.bytes + o_proj.sc_off_gm.bytes
-                    + mlp_gu.qw.bytes + mlp_gu.sc_off.bytes + mlp_gu.sc_off_gm.bytes
-                    + mlp_dn.qw.bytes + mlp_dn.sc_off.bytes + mlp_dn.sc_off_gm.bytes;
-                pp_peer.push(PeerLayerWeights { qkvg, o_proj, mlp_gu, mlp_dn });
+                vram_bytes += qkvg.vram_bytes() + o_proj.vram_bytes() + mlp_gu.vram_bytes() + mlp_dn.vram_bytes();
+                pp_peer.push(PeerLayerWeights {
+                    qkvg: QuantMatrix::Fq4(qkvg),
+                    o_proj: QuantMatrix::Fq4(o_proj),
+                    mlp_gu: QuantMatrix::Fq4(mlp_gu),
+                    mlp_dn: QuantMatrix::Fq4(mlp_dn),
+                });
             }
         }
 
@@ -404,20 +719,155 @@ impl RankWeights {
             None
         };
         vram_bytes += final_norm.bytes
-            + lm_head.qw.bytes
-            + lm_head.sc_off.bytes
-            + lm_head.sc_off_gm.bytes
+            + lm_head.vram_bytes()
             + q2_head.as_ref().map(|q| q.data.bytes + q.scale.bytes).unwrap_or(0);
 
         Ok(Self {
             rank,
             tp_size,
+            is_nvfp4: false,
             layers,
             pp_split,
             pp_peer,
             final_norm,
-            lm_head,
+            lm_head: QuantMatrix::Fq4(lm_head),
             q2_head,
+            vocab_offset: rank * v_loc,
+            vram_bytes,
+        })
+    }
+
+    /// Load native Blackwell `sm_120a` NVFP4 weights directly from `Muse-Glimmer-1.5-30B-NVFP4.gguf`
+    /// with full TP=2 sharding AND Hybrid PP=2 prefill complement weights!
+    pub fn load_gguf(gpu: &Gpu, gf: &GgufFile, cfg: &MuseGlimmerConfig, rank: usize, tp_size: usize) -> Result<Self> {
+        let h = cfg.hidden_size;
+        let q_full = cfg.num_attention_heads * cfg.head_dim;
+        let kv_full = cfg.num_key_value_heads * cfg.head_dim;
+        let i_full = cfg.intermediate_size;
+        let v_full = cfg.vocab_size;
+
+        assert!(q_full % tp_size == 0 && kv_full % tp_size == 0 && i_full % tp_size == 0 && v_full % tp_size == 0);
+        let q_loc = q_full / tp_size;
+        let kv_loc = kv_full / tp_size;
+        let i_loc = i_full / tp_size;
+        let v_loc = v_full / tp_size;
+
+        let load_qkvg = |l: usize, r: usize, keep_rm_sf: bool| -> Result<Nvfp4Matrix> {
+            let lp = format!("blk.{l}");
+            let (wq, sq, gq) = repack_nvfp4_slice(gf, &format!("{lp}.attn_q.weight"), &format!("{lp}.attn_q.scale"), r * q_loc, q_loc, 0, h, cfg.head_dim)?;
+            let (wk, sk, gk) = repack_nvfp4_slice(gf, &format!("{lp}.attn_k.weight"), &format!("{lp}.attn_k.scale"), r * kv_loc, kv_loc, 0, h, cfg.head_dim)?;
+            let (wv, sv, gv) = repack_nvfp4_slice(gf, &format!("{lp}.attn_v.weight"), &format!("{lp}.attn_v.scale"), r * kv_loc, kv_loc, 0, h, 0)?;
+            let (wg, sg, gg) = repack_nvfp4_slice(gf, &format!("{lp}.attn_gate.weight"), &format!("{lp}.attn_gate.scale"), r * q_loc, q_loc, 0, h, 0)?;
+            let mut wu = Vec::with_capacity(wq.len() + wk.len() + wv.len() + wg.len());
+            wu.extend_from_slice(&wq); wu.extend_from_slice(&wk); wu.extend_from_slice(&wv); wu.extend_from_slice(&wg);
+            let mut sf = Vec::with_capacity(sq.len() + sk.len() + sv.len() + sg.len());
+            sf.extend_from_slice(&sq); sf.extend_from_slice(&sk); sf.extend_from_slice(&sv); sf.extend_from_slice(&sg);
+            let mut tgs = Vec::with_capacity((2 * q_loc + 2 * kv_loc) / 16);
+            tgs.extend(std::iter::repeat_n(gq, q_loc / 16));
+            tgs.extend(std::iter::repeat_n(gk, kv_loc / 16));
+            tgs.extend(std::iter::repeat_n(gv, kv_loc / 16));
+            tgs.extend(std::iter::repeat_n(gg, q_loc / 16));
+            upload_nvfp4(gpu, &wu, &sf, &tgs, 2 * q_loc + 2 * kv_loc, h, keep_rm_sf)
+        };
+        let load_o = |l: usize, r: usize, keep_rm_sf: bool| -> Result<Nvfp4Matrix> {
+            let lp = format!("blk.{l}");
+            let (wo, so, go) = repack_nvfp4_slice(gf, &format!("{lp}.attn_output.weight"), &format!("{lp}.attn_output.scale"), 0, h, r * q_loc, q_loc, 0)?;
+            let tgs = vec![go; h.div_ceil(16)];
+            upload_nvfp4(gpu, &wo, &so, &tgs, h, q_loc, keep_rm_sf)
+        };
+        let load_gu = |l: usize, r: usize, keep_rm_sf: bool| -> Result<Nvfp4Matrix> {
+            let lp = format!("blk.{l}");
+            let (wg, sg, gg) = repack_nvfp4_slice(gf, &format!("{lp}.ffn_gate.weight"), &format!("{lp}.ffn_gate.scale"), r * i_loc, i_loc, 0, h, 0)?;
+            let (wu, su, gu) = repack_nvfp4_slice(gf, &format!("{lp}.ffn_up.weight"), &format!("{lp}.ffn_up.scale"), r * i_loc, i_loc, 0, h, 0)?;
+            let mut w_all = Vec::with_capacity(wg.len() + wu.len());
+            w_all.extend_from_slice(&wg); w_all.extend_from_slice(&wu);
+            let mut sf_all = Vec::with_capacity(sg.len() + su.len());
+            sf_all.extend_from_slice(&sg); sf_all.extend_from_slice(&su);
+            let mut tgs = Vec::with_capacity((2 * i_loc) / 16);
+            tgs.extend(std::iter::repeat_n(gg, i_loc / 16));
+            tgs.extend(std::iter::repeat_n(gu, i_loc / 16));
+            upload_nvfp4(gpu, &w_all, &sf_all, &tgs, 2 * i_loc, h, keep_rm_sf)
+        };
+        let load_dn = |l: usize, r: usize, keep_rm_sf: bool| -> Result<Nvfp4Matrix> {
+            let lp = format!("blk.{l}");
+            let (wd, sd, gd) = repack_nvfp4_slice(gf, &format!("{lp}.ffn_down.weight"), &format!("{lp}.ffn_down.scale"), 0, h, r * i_loc, i_loc, 0)?;
+            let tgs = vec![gd; h.div_ceil(16)];
+            upload_nvfp4(gpu, &wd, &sd, &tgs, h, i_loc, keep_rm_sf)
+        };
+
+        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+        let mut vram_bytes = 0usize;
+
+        for l in 0..cfg.num_hidden_layers {
+            let lp = format!("blk.{l}");
+            let input_norm = load_f32_buf_gguf(gpu, gf, &format!("{lp}.attn_norm.weight"))?;
+            let post_attn_norm = load_f32_buf_gguf(gpu, gf, &format!("{lp}.post_attention_norm.weight"))?;
+            let pre_ffn_norm = load_f32_buf_gguf(gpu, gf, &format!("{lp}.ffn_norm.weight"))?;
+            let post_ffn_norm = load_f32_buf_gguf(gpu, gf, &format!("{lp}.post_ffw_norm.weight"))?;
+
+            let qkvg = load_qkvg(l, rank, true)?;
+            let o_proj = load_o(l, rank, true)?;
+            let mlp_gu = load_gu(l, rank, true)?;
+            let mlp_dn = load_dn(l, rank, true)?;
+
+            vram_bytes += input_norm.bytes + post_attn_norm.bytes + pre_ffn_norm.bytes + post_ffn_norm.bytes
+                + qkvg.vram_bytes() + o_proj.vram_bytes() + mlp_gu.vram_bytes() + mlp_dn.vram_bytes();
+            layers.push(LayerWeights {
+                input_norm,
+                post_attn_norm,
+                pre_ffn_norm,
+                post_ffn_norm,
+                qkvg: QuantMatrix::Nvfp4(qkvg),
+                o_proj: QuantMatrix::Nvfp4(o_proj),
+                mlp_gu: QuantMatrix::Nvfp4(mlp_gu),
+                mlp_dn: QuantMatrix::Nvfp4(mlp_dn),
+            });
+        }
+
+        let pp_split = cfg.num_hidden_layers / 2;
+        let enable_pp2 = tp_size == 2
+            && std::env::var("MGX_PP2_PREFILL").ok().as_deref() != Some("0");
+        let mut pp_peer = Vec::new();
+        if enable_pp2 {
+            let peer_rank = 1 - rank;
+            let (l_start, l_end) = if rank == 0 {
+                (0, pp_split)
+            } else {
+                (pp_split, cfg.num_hidden_layers)
+            };
+            pp_peer.reserve(l_end - l_start);
+            for l in l_start..l_end {
+                // PP=2 prefill always runs MMA (never M<=4 GEMV), so omit row-major w_sf!
+                let qkvg = load_qkvg(l, peer_rank, false)?;
+                let o_proj = load_o(l, peer_rank, false)?;
+                let mlp_gu = load_gu(l, peer_rank, false)?;
+                let mlp_dn = load_dn(l, peer_rank, false)?;
+                vram_bytes += qkvg.vram_bytes() + o_proj.vram_bytes() + mlp_gu.vram_bytes() + mlp_dn.vram_bytes();
+                pp_peer.push(PeerLayerWeights {
+                    qkvg: QuantMatrix::Nvfp4(qkvg),
+                    o_proj: QuantMatrix::Nvfp4(o_proj),
+                    mlp_gu: QuantMatrix::Nvfp4(mlp_gu),
+                    mlp_dn: QuantMatrix::Nvfp4(mlp_dn),
+                });
+            }
+        }
+
+        let final_norm = load_f32_buf_gguf(gpu, gf, "output_norm.weight")?;
+        let (w_lm, s_lm, g_lm) = repack_nvfp4_slice(gf, "output.weight", "output.scale", rank * v_loc, v_loc, 0, h, 0)?;
+        let tgs_lm = vec![g_lm; v_loc.div_ceil(16)];
+        let lm_head = upload_nvfp4(gpu, &w_lm, &s_lm, &tgs_lm, v_loc, h, true)?;
+        vram_bytes += final_norm.bytes + lm_head.vram_bytes();
+
+        Ok(Self {
+            rank,
+            tp_size,
+            is_nvfp4: true,
+            layers,
+            pp_split,
+            pp_peer,
+            final_norm,
+            lm_head: QuantMatrix::Nvfp4(lm_head),
+            q2_head: None,
             vocab_offset: rank * v_loc,
             vram_bytes,
         })

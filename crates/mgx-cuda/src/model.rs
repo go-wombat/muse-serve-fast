@@ -11,7 +11,7 @@
 //! - Dual-GPU CUDA Graph capture for `M = 1` and `M = 16`
 
 use anyhow::{bail, Result};
-use mgx_core::{HostEmbedTable, MgxFile, MuseGlimmerConfig};
+use mgx_core::{GgufFile, HostEmbedTable, MgxFile, MuseGlimmerConfig};
 use std::collections::HashMap;
 
 use crate::dflash2::{DFlash2Engine, DraftBlockResult, DFLASH_NUM_SLOTS, DFLASH_TAPS};
@@ -20,7 +20,7 @@ use crate::handoff::{
     Topology, Tp2Exchange, MAX_EXCHANGE_TOKENS, SLOT_SC_OFFSET, SYNC_SLOT_LM_HEAD, SYNC_SLOT_PP_FINAL_XQ,
     SYNC_SLOT_PP_MB0, TOPK_EXCHANGE,
 };
-use crate::weights::{Fq4Matrix, RankWeights, Q2_SCREEN_CTAS};
+use crate::weights::{QuantMatrix, RankWeights, Q2_SCREEN_CTAS};
 
 pub const SWA_RING_CAP: usize = 2592;
 pub const MAX_CHUNK_M: usize = 512;
@@ -62,6 +62,22 @@ struct RankKernels {
     capture_tap_bf16: Kernel,
     capture_tap_compact2_bf16: Kernel,
     scatter_taps_34_bf16: Kernel,
+    // Native Blackwell sm_120a NVFP4 kernels
+    rmsnorm_quant_nvfp4: Kernel,
+    swiglu_quant_nvfp4: Kernel,
+    attn_merge_gate_quant_nvfp4: Kernel,
+    tp2_reduce_postnorm_res_fused_nvfp4: Kernel,
+    tp2_pull_bf16_rmsnorm_quant_nvfp4: Kernel,
+    tp2_pull_bf16_to_vram: Kernel,
+    gemv_nvfp4_bf16: Kernel,
+    gemm_nvfp4_mma_m16_bn64: Kernel,
+    gemm_nvfp4_mma_m16_bn64_q8: Kernel,
+    gemm_nvfp4_mma_m32_bn64: Kernel,
+    gemm_nvfp4_mma_m32_bn64_q8: Kernel,
+    gemm_nvfp4_mma_m64_bn64: Kernel,
+    lm_head_nvfp4_f32: Kernel,
+    lm_head_nvfp4_mma_bn64_topk: Kernel,
+    lm_head_nvfp4_mma_bm32_bn64_topk: Kernel,
 }
 
 impl RankKernels {
@@ -102,6 +118,21 @@ impl RankKernels {
             capture_tap_bf16: gpu.kernel("capture_tap_bf16")?,
             capture_tap_compact2_bf16: gpu.kernel("capture_tap_compact2_bf16")?,
             scatter_taps_34_bf16: gpu.kernel("scatter_taps_34_bf16")?,
+            rmsnorm_quant_nvfp4: gpu.kernel("rmsnorm_quant_nvfp4")?,
+            swiglu_quant_nvfp4: gpu.kernel("swiglu_quant_nvfp4")?,
+            attn_merge_gate_quant_nvfp4: gpu.kernel("attn_merge_gate_quant_nvfp4")?,
+            tp2_reduce_postnorm_res_fused_nvfp4: gpu.kernel("tp2_reduce_postnorm_res_fused_nvfp4")?,
+            tp2_pull_bf16_rmsnorm_quant_nvfp4: gpu.kernel("tp2_pull_bf16_rmsnorm_quant_nvfp4")?,
+            tp2_pull_bf16_to_vram: gpu.kernel("tp2_pull_bf16_to_vram")?,
+            gemv_nvfp4_bf16: gpu.kernel("gemv_nvfp4_bf16")?,
+            gemm_nvfp4_mma_m16_bn64: gpu.kernel("gemm_nvfp4_mma_m16_bn64")?,
+            gemm_nvfp4_mma_m16_bn64_q8: gpu.kernel("gemm_nvfp4_mma_m16_bn64_q8")?,
+            gemm_nvfp4_mma_m32_bn64: gpu.kernel("gemm_nvfp4_mma_m32_bn64")?,
+            gemm_nvfp4_mma_m32_bn64_q8: gpu.kernel("gemm_nvfp4_mma_m32_bn64_q8")?,
+            gemm_nvfp4_mma_m64_bn64: gpu.kernel("gemm_nvfp4_mma_m64_bn64")?,
+            lm_head_nvfp4_f32: gpu.kernel("lm_head_nvfp4_f32")?,
+            lm_head_nvfp4_mma_bn64_topk: gpu.kernel("lm_head_nvfp4_mma_bn64_topk")?,
+            lm_head_nvfp4_mma_bm32_bn64_topk: gpu.kernel("lm_head_nvfp4_mma_bm32_bn64_topk")?,
         })
     }
 }
@@ -181,16 +212,22 @@ struct RankScratch {
     xq: Buf,
     x_scale: Buf,
     x_gsum: Buf,
-    xq_sub: Buf,      // [128, max_k] i8 for PP=2 sub-layer quant without clobbering xq
-    x_scale_sub: Buf, // [128] f32
-    x_gsum_sub: Buf,  // [128, max_k/256] f32
+    xq_sub: Buf,      // [256, max_k] i8 for PP=2 sub-layer quant without clobbering xq
+    x_scale_sub: Buf, // [256] f32
+    x_gsum_sub: Buf,  // [256, max_k/256] f32
+    // NVFP4 activation scratch
+    x_u8: Buf,        // [MAX_CHUNK_M, max_k/2] u8
+    x_sf: Buf,        // [MAX_CHUNK_M, max_k/16] u8
+    x_bf16: Buf,      // [4, max_k] bf16 (W4A16 GEMV for M<=4 & PP=2 final token)
+    x_u8_sub: Buf,    // [256, max_k/2] u8 for PP=2 sub-layer
+    x_sf_sub: Buf,    // [256, max_k/16] u8
     qkvg: Buf,
     q_rot: Buf,
     part_o: Buf,
     part_ml: Buf,
     mlp_gu: Buf,
     partial_h: Buf,
-    partial_peer: Buf, // [128, H] bf16 for PP=2 local complement-half output
+    partial_peer: Buf, // [256, H] bf16 for PP=2 local complement-half output
     logits: Buf,
     tk_part_val: Buf,
     tk_part_id: Buf,
@@ -207,7 +244,14 @@ struct RankScratch {
 }
 
 impl RankScratch {
-    fn alloc(gpu: &Gpu, cfg: &MuseGlimmerConfig, rank: usize, tp_size: usize, has_pp: bool) -> Result<Self> {
+    fn alloc(
+        gpu: &Gpu,
+        cfg: &MuseGlimmerConfig,
+        rank: usize,
+        tp_size: usize,
+        has_pp: bool,
+        is_nvfp4: bool,
+    ) -> Result<Self> {
         let h = cfg.hidden_size;
         let n_q = cfg.num_attention_heads / tp_size;
         let q_loc = n_q * cfg.head_dim;
@@ -224,12 +268,17 @@ impl RankScratch {
             pos_dev: gpu.alloc_zeroed(4)?,
             pos_dev_arr: gpu.alloc_zeroed(32 * 4)?,
             h: gpu.alloc_zeroed(MAX_CHUNK_M * h * 2)?,
-            xq: gpu.alloc_zeroed(MAX_CHUNK_M * max_k)?,
-            x_scale: gpu.alloc_zeroed(MAX_CHUNK_M * 4)?,
-            x_gsum: gpu.alloc_zeroed(MAX_CHUNK_M * (max_k / 256) * 4)?,
-            xq_sub: if has_pp { gpu.alloc_zeroed(pp_mb_max * max_k)? } else { Buf::empty(gpu.ctx) },
-            x_scale_sub: if has_pp { gpu.alloc_zeroed(pp_mb_max * 4)? } else { Buf::empty(gpu.ctx) },
-            x_gsum_sub: if has_pp { gpu.alloc_zeroed(pp_mb_max * (max_k / 256) * 4)? } else { Buf::empty(gpu.ctx) },
+            xq: if !is_nvfp4 { gpu.alloc_zeroed(MAX_CHUNK_M * max_k)? } else { Buf::empty(gpu.ctx) },
+            x_scale: if !is_nvfp4 { gpu.alloc_zeroed(MAX_CHUNK_M * 4)? } else { Buf::empty(gpu.ctx) },
+            x_gsum: if !is_nvfp4 { gpu.alloc_zeroed(MAX_CHUNK_M * (max_k / 256) * 4)? } else { Buf::empty(gpu.ctx) },
+            xq_sub: if !is_nvfp4 && has_pp { gpu.alloc_zeroed(pp_mb_max * max_k)? } else { Buf::empty(gpu.ctx) },
+            x_scale_sub: if !is_nvfp4 && has_pp { gpu.alloc_zeroed(pp_mb_max * 4)? } else { Buf::empty(gpu.ctx) },
+            x_gsum_sub: if !is_nvfp4 && has_pp { gpu.alloc_zeroed(pp_mb_max * (max_k / 256) * 4)? } else { Buf::empty(gpu.ctx) },
+            x_u8: if is_nvfp4 { gpu.alloc_zeroed(MAX_CHUNK_M * (max_k / 2))? } else { Buf::empty(gpu.ctx) },
+            x_sf: if is_nvfp4 { gpu.alloc_zeroed(MAX_CHUNK_M * (max_k / 16))? } else { Buf::empty(gpu.ctx) },
+            x_bf16: if is_nvfp4 { gpu.alloc_zeroed(4 * max_k * 2)? } else { Buf::empty(gpu.ctx) },
+            x_u8_sub: if is_nvfp4 && has_pp { gpu.alloc_zeroed(pp_mb_max * (max_k / 2))? } else { Buf::empty(gpu.ctx) },
+            x_sf_sub: if is_nvfp4 && has_pp { gpu.alloc_zeroed(pp_mb_max * (max_k / 16))? } else { Buf::empty(gpu.ctx) },
             qkvg: gpu.alloc_zeroed(MAX_CHUNK_M * (2 * q_loc + 2 * kv_loc) * 2)?,
             q_rot: gpu.alloc_zeroed(MAX_CHUNK_M * q_loc * 2)?,
             part_o: gpu.alloc_zeroed(attn_rows * n_q * 128 * 4)?,
@@ -242,9 +291,9 @@ impl RankScratch {
             tk_part_id: gpu.alloc_zeroed(32 * Q2_SCREEN_CTAS * 4 * 4)?,
             tk_val: gpu.alloc_zeroed(32 * TOPK_EXCHANGE * 4)?,
             tk_id: gpu.alloc_zeroed(32 * TOPK_EXCHANGE * 4)?,
-            q2_gsum32: gpu.alloc_zeroed(32 * (h / 32) * 4)?,
-            q2_cand_val: gpu.alloc_zeroed(32 * Q2_SCREEN_CTAS * 2 * 4)?,
-            q2_cand_id: gpu.alloc_zeroed(32 * Q2_SCREEN_CTAS * 2 * 4)?,
+            q2_gsum32: if !is_nvfp4 { gpu.alloc_zeroed(32 * (h / 32) * 4)? } else { Buf::empty(gpu.ctx) },
+            q2_cand_val: if !is_nvfp4 { gpu.alloc_zeroed(32 * Q2_SCREEN_CTAS * 2 * 4)? } else { Buf::empty(gpu.ctx) },
+            q2_cand_id: if !is_nvfp4 { gpu.alloc_zeroed(32 * Q2_SCREEN_CTAS * 2 * 4)? } else { Buf::empty(gpu.ctx) },
             tree_pos_off: gpu.alloc_zeroed(16 * 4)?,
             tree_mask: gpu.alloc_zeroed(16 * 2)?,
             tree_path: gpu.alloc_zeroed(16 * 4)?,
@@ -335,7 +384,7 @@ impl MgxEngine {
             } else {
                 None
             };
-            let s = RankScratch::alloc(&gpu, &cfg, r, tp_size, has_pp)?;
+            let s = RankScratch::alloc(&gpu, &cfg, r, tp_size, has_pp, false)?;
             let kv_tot = kv.vram_bytes + pp_peer_kv.as_ref().map(|x| x.vram_bytes).unwrap_or(0);
             eprintln!(
                 "[mgx] GPU{} ({}): weights {:.2} GB{} + KV(ctx={}) {:.2} GB = {:.2} GB",
@@ -380,13 +429,97 @@ impl MgxEngine {
         })
     }
 
-    /// Load and attach the 5-layer GPU0 DFlash-2 block-16 speculative drafter (2-GPU split Q2 lm_head!).
+    /// Load native Blackwell `sm_120a` W4A4 NVFP4 `Muse-Glimmer-1.5-30B-NVFP4.gguf` (TP=2 + PP=2)!
+    pub fn load_gguf(gf: &GgufFile, topology: Topology, max_ctx: usize) -> Result<Self> {
+        let cfg = gf.muse_config()?;
+        let embed = HostEmbedTable::from_gguf(gf)?;
+        let tp_size = match topology {
+            Topology::Tp2 => 2,
+            Topology::SingleGpu => 1,
+        };
+        let n_gpus = Gpu::count()? as usize;
+        if n_gpus < tp_size {
+            bail!("topology {:?} requires {} GPUs, found {}", topology, tp_size, n_gpus);
+        }
+
+        let mut ranks = Vec::with_capacity(tp_size);
+        let mut any_pp = false;
+        for r in 0..tp_size {
+            let gpu = Gpu::new(r as i32)?;
+            let k = RankKernels::load(&gpu)?;
+            let w = RankWeights::load_gguf(&gpu, gf, &cfg, r, tp_size)?;
+            let kv = RankKv::alloc(&gpu, &cfg, max_ctx, tp_size)?;
+            let has_pp = !w.pp_peer.is_empty();
+            any_pp |= has_pp;
+            let pp_peer_kv = if has_pp {
+                let (l0, l1) = if r == 0 { (0, w.pp_split) } else { (w.pp_split, cfg.num_hidden_layers) };
+                let n_swa_own = (l0..l1).filter(|&l| cfg.is_sliding(l)).count();
+                let n_glob_own = (l1 - l0) - n_swa_own;
+                Some(RankKv::alloc_counts(&gpu, &cfg, max_ctx, tp_size, n_swa_own, n_glob_own)?)
+            } else {
+                None
+            };
+            let s = RankScratch::alloc(&gpu, &cfg, r, tp_size, has_pp, true)?;
+            let kv_tot = kv.vram_bytes + pp_peer_kv.as_ref().map(|x| x.vram_bytes).unwrap_or(0);
+            eprintln!(
+                "[mgx] GPU{} ({}): NVFP4 weights {:.2} GB{} + KV(ctx={}) {:.2} GB = {:.2} GB",
+                r,
+                gpu.name,
+                w.vram_bytes as f64 / 1e9,
+                if has_pp { " (TP=2+PP=2)" } else { "" },
+                max_ctx,
+                kv_tot as f64 / 1e9,
+                (w.vram_bytes + kv_tot) as f64 / 1e9
+            );
+            let attn_rx = if tp_size == 2 { Some((gpu.event()?, gpu.event()?)) } else { None };
+            ranks.push(RankState { gpu, k, w, kv, pp_peer_kv, s, attn_rx });
+        }
+
+        ranks[0].gpu.bind();
+        let emb_bytes = MAX_EXCHANGE_TOKENS * cfg.hidden_size * 2;
+        let stage_bytes = if any_pp { (2 * emb_bytes).max(32 * 1024 * 1024) } else { emb_bytes };
+        let host_stage = HostBuf::new(stage_bytes, false)?;
+        let exchange = if tp_size == 2 {
+            Some(Tp2Exchange::new()?)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            cfg,
+            topology,
+            max_ctx,
+            pos: 0,
+            pp_synced: 0,
+            use_graphs: true,
+            embed,
+            host_stage,
+            ranks,
+            exchange,
+            graphs: HashMap::new(),
+            dflash: None,
+            spec_committed_block_start: None,
+        })
+    }
+
+    /// Load and attach the 5-layer GPU0 DFlash-2 block-16 speculative drafter (.mgx).
     pub fn attach_dflash2(&mut self, _target_mgx: &MgxFile, draft_mgx: &MgxFile) -> Result<()> {
         let tp_size = self.ranks.len();
         let gpu1 = self.ranks.get(1).map(|r| &r.gpu);
         let df = DFlash2Engine::load(&self.ranks[0].gpu, gpu1, &self.embed, draft_mgx, tp_size)?;
         self.dflash = Some(df);
         // Clear any previously captured graphs so tap capture & speculative commit are included
+        self.graphs.clear();
+        self.spec_committed_block_start = None;
+        Ok(())
+    }
+
+    /// Load and attach the 5-layer Blackwell W4A4 NVFP4 DFlash-2 drafter (.gguf).
+    pub fn attach_dflash2_gguf(&mut self, draft_gf: &GgufFile) -> Result<()> {
+        let tp_size = self.ranks.len();
+        let gpu1 = self.ranks.get(1).map(|r| &r.gpu);
+        let df = DFlash2Engine::load_gguf(&self.ranks[0].gpu, gpu1, &self.embed, draft_gf, tp_size)?;
+        self.dflash = Some(df);
         self.graphs.clear();
         self.spec_committed_block_start = None;
         Ok(())
@@ -404,7 +537,7 @@ impl MgxEngine {
     #[allow(clippy::too_many_arguments)]
     fn launch_tp_projection(
         rs: &RankState,
-        mat: &Fq4Matrix,
+        mat: &QuantMatrix,
         m: usize,
         ex: Option<&Tp2Exchange>,
         mode: u8,
@@ -413,6 +546,7 @@ impl MgxEngine {
         allow_rx_dma: bool,
     ) -> Result<Projection> {
         let ping = sync_slot & 1;
+        let mat_n = mat.n();
         // Q6_0 mode (mode == 6): Rank 1 overlaps H2D DMA of Rank 0's Q6 buffer during o_proj,
         // then both publish contiguous Q6_0 (23.5% smaller than Q8_0, 16x finer than Q4_0!).
         if let Some(ex) = ex.filter(|_| (m == 16 || m == 32) && mode == 6 && ping == 0) {
@@ -422,27 +556,22 @@ impl MgxEngine {
                         .payload_buf
                         .host_ptr()
                         .wrapping_add(crate::handoff::OFF_BUF_G0_TO_G1);
-                    let len = (m * mat.n * 13) / 16; // lo(1/2) + hi(1/4) + sc(1/16) = 13/16
+                    let len = (m * mat_n * 13) / 16; // lo(1/2) + hi(1/4) + sc(1/16) = 13/16
                     debug_assert!(len <= rs.s.part_o.bytes);
                     rs.gpu.record(start, false)?;
                     rs.gpu.wait_event(start, true)?;
                     rs.gpu.wait_value_side(ex.flag_g0_to_g1(sync_slot * 4), flag_val)?;
                     rs.gpu.htod_ptr_side(rs.s.part_o.ptr, src, len)?;
                     rs.gpu.record(done, true)?;
-                    Self::launch_fq4_linear(rs, mat, rs.s.partial_h.ptr, m)?;
+                    Self::launch_linear(rs, mat, rs.s.partial_h.ptr, m)?;
                     return Ok(Projection::Receiving(done));
                 }
             }
         }
-        if let Some(ex) = ex.filter(|_| (m == 16 || m == 32) && mode == 2 && mat.n % 64 == 0) {
-            let bytes = m * mat.n;
+        if let Some(ex) = ex.filter(|_| (m == 16 || m == 32) && mode == 2 && mat_n % 64 == 0) {
+            let bytes = m * mat_n;
             // Contiguous qs + sc layout enables single-DMA H2D side-stream receive on both attn & MLP!
             let sc_offset = bytes;
-            // Asymmetric PCIe schedule tuned for box2 (GPU0 x8, GPU1 x4):
-            // - On o_proj (ping==0): Rank 1 runs plain launch_fq4_linear (3 CTAs/SM, zero PCIe x4
-            //   WC contention during side-DMA!) followed by coalesced tp2_publish_q8_wc.
-            // - On mlp_dn (ping==1): BOTH ranks fuse Q8 publish into mlp_dn (long 88us window hides
-            //   WC traffic!), AND GPU0 overlaps side-stream H2D DMA of Rank 1's Q8 payload (-0.35ms M=16, -3.3ms M=32!).
             if ping == 0 && rs.w.rank == 1 {
                 if let Some((start, done)) = rs.attn_rx {
                     let src = ex
@@ -456,7 +585,7 @@ impl MgxEngine {
                     rs.gpu.wait_value_side(ex.flag_g0_to_g1(sync_slot * 4), flag_val)?;
                     rs.gpu.htod_ptr_side(rs.s.part_o.ptr, src, len)?;
                     rs.gpu.record(done, true)?;
-                    Self::launch_fq4_linear(rs, mat, rs.s.partial_h.ptr, m)?;
+                    Self::launch_linear(rs, mat, rs.s.partial_h.ptr, m)?;
                     return Ok(Projection::Receiving(done));
                 }
             }
@@ -489,47 +618,222 @@ impl MgxEngine {
                 }
             }
             let buf = if rs.w.rank == 0 { ex.buf_g0_to_g1(ping) } else { ex.buf_g1_to_g0(ping) };
-            let kern = if m == 16 {
-                rs.k.gemm_fq4_i8_mma_bn64_q8
-            } else {
-                rs.k.gemm_fq4_i8_mma_prefill_q8
-            };
-            rs.gpu.launch(
-                kern,
-                ((mat.n / 64) as u32, 1, 1),
-                128,
-                0,
-                &[
-                    Arg::P(mat.qw.ptr),
-                    Arg::P(mat.sc_off_gm.ptr),
-                    Arg::P(rs.s.xq.ptr),
-                    Arg::P(rs.s.x_scale.ptr),
-                    Arg::P(rs.s.x_gsum.ptr),
-                    Arg::P(rs.s.partial_h.ptr),
-                    Arg::I(m as i32),
-                    Arg::I(mat.n as i32),
-                    Arg::I(mat.k as i32),
-                    Arg::P(buf),
-                    Arg::P(buf + sc_offset as u64),
-                ],
-            )?;
+            match mat {
+                QuantMatrix::Nvfp4(nv) => {
+                    let kern = if m == 16 {
+                        rs.k.gemm_nvfp4_mma_m16_bn64_q8
+                    } else {
+                        rs.k.gemm_nvfp4_mma_m32_bn64_q8
+                    };
+                    rs.gpu.launch(
+                        kern,
+                        ((nv.n / 64) as u32, 1, 1),
+                        128,
+                        0,
+                        &[
+                            Arg::P(nv.w_u8.ptr),
+                            Arg::P(nv.w_sf_tm.ptr),
+                            Arg::P(nv.tile_gscale.ptr),
+                            Arg::P(rs.s.x_u8.ptr),
+                            Arg::P(rs.s.x_sf.ptr),
+                            Arg::P(rs.s.partial_h.ptr),
+                            Arg::I(m as i32),
+                            Arg::I(nv.n as i32),
+                            Arg::I(nv.k as i32),
+                            Arg::P(buf),
+                            Arg::P(buf + sc_offset as u64),
+                        ],
+                    )?;
+                }
+                QuantMatrix::Fq4(fq) => {
+                    let kern = if m == 16 {
+                        rs.k.gemm_fq4_i8_mma_bn64_q8
+                    } else {
+                        rs.k.gemm_fq4_i8_mma_prefill_q8
+                    };
+                    rs.gpu.launch(
+                        kern,
+                        ((fq.n / 64) as u32, 1, 1),
+                        128,
+                        0,
+                        &[
+                            Arg::P(fq.qw.ptr),
+                            Arg::P(fq.sc_off_gm.ptr),
+                            Arg::P(rs.s.xq.ptr),
+                            Arg::P(rs.s.x_scale.ptr),
+                            Arg::P(rs.s.x_gsum.ptr),
+                            Arg::P(rs.s.partial_h.ptr),
+                            Arg::I(m as i32),
+                            Arg::I(fq.n as i32),
+                            Arg::I(fq.k as i32),
+                            Arg::P(buf),
+                            Arg::P(buf + sc_offset as u64),
+                        ],
+                    )?;
+                }
+            }
             return Ok(match rx_done {
                 Some(done) => Projection::PublishedAndReceiving(done),
                 None => Projection::Published(sc_offset),
             });
         }
-        Self::launch_fq4_linear(rs, mat, rs.s.partial_h.ptr, m)?;
+        Self::launch_linear(rs, mat, rs.s.partial_h.ptr, m)?;
         Ok(Projection::Local)
     }
 
-    fn launch_fq4_linear(rs: &RankState, mat: &Fq4Matrix, out_ptr: u64, m: usize) -> Result<()> {
-        Self::launch_fq4_linear_from(rs, mat, rs.s.xq.ptr, rs.s.x_scale.ptr, rs.s.x_gsum.ptr, out_ptr, m)
+    fn launch_linear(rs: &RankState, mat: &QuantMatrix, out_ptr: u64, m: usize) -> Result<()> {
+        match mat {
+            QuantMatrix::Fq4(fq) => Self::launch_fq4_linear_from(
+                rs,
+                fq,
+                rs.s.xq.ptr,
+                rs.s.x_scale.ptr,
+                rs.s.x_gsum.ptr,
+                out_ptr,
+                m,
+            ),
+            QuantMatrix::Nvfp4(nv) => Self::launch_nvfp4_linear_from(
+                rs,
+                nv,
+                rs.s.x_u8.ptr,
+                rs.s.x_sf.ptr,
+                rs.s.x_bf16.ptr,
+                out_ptr,
+                m,
+                true,
+            ),
+        }
+    }
+
+    fn launch_linear_pp(rs: &RankState, mat: &QuantMatrix, use_sub: bool, out_ptr: u64, m: usize) -> Result<()> {
+        match mat {
+            QuantMatrix::Fq4(fq) => {
+                if use_sub {
+                    Self::launch_fq4_linear_from(
+                        rs,
+                        fq,
+                        rs.s.xq_sub.ptr,
+                        rs.s.x_scale_sub.ptr,
+                        rs.s.x_gsum_sub.ptr,
+                        out_ptr,
+                        m,
+                    )
+                } else {
+                    Self::launch_fq4_linear_from(
+                        rs,
+                        fq,
+                        rs.s.xq.ptr,
+                        rs.s.x_scale.ptr,
+                        rs.s.x_gsum.ptr,
+                        out_ptr,
+                        m,
+                    )
+                }
+            }
+            QuantMatrix::Nvfp4(nv) => {
+                let (u_ptr, s_ptr) = if use_sub {
+                    (rs.s.x_u8_sub.ptr, rs.s.x_sf_sub.ptr)
+                } else {
+                    (rs.s.x_u8.ptr, rs.s.x_sf.ptr)
+                };
+                // In PP=2 layers always use W4A4 MMA (even if tail micro-batch m <= 4) so x_bf16 is not needed!
+                Self::launch_nvfp4_linear_from(rs, nv, u_ptr, s_ptr, 0, out_ptr, m, false)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_nvfp4_linear_from(
+        rs: &RankState,
+        mat: &crate::weights::Nvfp4Matrix,
+        x_u8_ptr: u64,
+        x_sf_ptr: u64,
+        x_bf16_ptr: u64,
+        out_ptr: u64,
+        m: usize,
+        allow_gemv: bool,
+    ) -> Result<()> {
+        if allow_gemv && m <= 4 {
+            let grid = ((mat.n as u32).div_ceil(8), m as u32, 1);
+            rs.gpu.launch(
+                rs.k.gemv_nvfp4_bf16,
+                grid,
+                128,
+                0,
+                &[
+                    Arg::P(mat.w_u8.ptr),
+                    Arg::P(mat.w_sf.ptr),
+                    Arg::P(mat.tile_gscale.ptr),
+                    Arg::P(x_bf16_ptr),
+                    Arg::P(out_ptr),
+                    Arg::I(mat.n as i32),
+                    Arg::I(mat.k as i32),
+                ],
+            )
+        } else if m <= 16 {
+            let grid = ((mat.n as u32).div_ceil(64), (m as u32).div_ceil(16), 1);
+            rs.gpu.launch(
+                rs.k.gemm_nvfp4_mma_m16_bn64,
+                grid,
+                128,
+                0,
+                &[
+                    Arg::P(mat.w_u8.ptr),
+                    Arg::P(mat.w_sf_tm.ptr),
+                    Arg::P(mat.tile_gscale.ptr),
+                    Arg::P(x_u8_ptr),
+                    Arg::P(x_sf_ptr),
+                    Arg::P(out_ptr),
+                    Arg::I(m as i32),
+                    Arg::I(mat.n as i32),
+                    Arg::I(mat.k as i32),
+                ],
+            )
+        } else if m <= 32 {
+            let grid = ((mat.n as u32).div_ceil(64), (m as u32).div_ceil(32), 1);
+            rs.gpu.launch(
+                rs.k.gemm_nvfp4_mma_m32_bn64,
+                grid,
+                128,
+                0,
+                &[
+                    Arg::P(mat.w_u8.ptr),
+                    Arg::P(mat.w_sf_tm.ptr),
+                    Arg::P(mat.tile_gscale.ptr),
+                    Arg::P(x_u8_ptr),
+                    Arg::P(x_sf_ptr),
+                    Arg::P(out_ptr),
+                    Arg::I(m as i32),
+                    Arg::I(mat.n as i32),
+                    Arg::I(mat.k as i32),
+                ],
+            )
+        } else {
+            let grid = ((m as u32).div_ceil(64), (mat.n as u32).div_ceil(64), 1);
+            rs.gpu.launch(
+                rs.k.gemm_nvfp4_mma_m64_bn64,
+                grid,
+                128,
+                0,
+                &[
+                    Arg::P(mat.w_u8.ptr),
+                    Arg::P(mat.w_sf_tm.ptr),
+                    Arg::P(mat.tile_gscale.ptr),
+                    Arg::P(x_u8_ptr),
+                    Arg::P(x_sf_ptr),
+                    Arg::P(out_ptr),
+                    Arg::I(m as i32),
+                    Arg::I(mat.n as i32),
+                    Arg::I(mat.k as i32),
+                ],
+            )
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn launch_fq4_linear_from(
         rs: &RankState,
-        mat: &Fq4Matrix,
+        mat: &crate::weights::Fq4Matrix,
         xq_ptr: u64,
         xsc_ptr: u64,
         xgs_ptr: u64,
@@ -643,11 +947,13 @@ impl MgxEngine {
         let scale = cfg.attn_scale();
         let swa = cfg.sliding_window;
         // Wave-5C + Q6: MGX_TP2_Q6=1 (Q6_0 attn + Q8_0 overlapped MLP), 2 (Q6_0 both);
-        // MGX_TP2_Q4=0 (Q8_0 default for m>=4), 1 (Q4_0 attn+MLP), 2 (Q8_0 attn + Q4_0 MLP)
+        // Default: Q6_0 (2) on NVFP4 (saves 1.3ms M=16 / 2.6ms M=32 with zero quality loss!),
+        // Q8_0 (0) on INT4 (where 3-stage fused _q8 overlaps cleanly).
+        let default_q6: u8 = if rs.w.is_nvfp4 { 2 } else { 0 };
         let tp2_q6_mode: u8 = std::env::var("MGX_TP2_Q6")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
+            .unwrap_or(default_q6);
         let tp2_q4_mode: u8 = std::env::var("MGX_TP2_Q4")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -672,7 +978,9 @@ impl MgxEngine {
         };
         let n_layers = cfg.num_hidden_layers;
 
-        // 1. Parameter-free embedding RMSNorm + Layer 0 input_norm + INT8 quant
+        // 1. Parameter-free embedding RMSNorm + Layer 0 input_norm + quant
+        let is_nv = rs.w.is_nvfp4;
+        let bf16_ptr = if is_nv && m <= 4 { rs.s.x_bf16.ptr } else { 0u64 };
         rs.gpu.launch(
             rs.k.embed_norm_bf16,
             (m as u32, 1, 1),
@@ -680,21 +988,39 @@ impl MgxEngine {
             0,
             &[Arg::P(rs.s.h.ptr), Arg::I(h as i32), Arg::F(cfg.rms_norm_eps)],
         )?;
-        rs.gpu.launch(
-            rs.k.rmsnorm_quant_i8_g256,
-            (m as u32, 1, 1),
-            256,
-            0,
-            &[
-                Arg::P(rs.s.h.ptr),
-                Arg::P(rs.w.layers[0].input_norm.ptr),
-                Arg::P(rs.s.xq.ptr),
-                Arg::P(rs.s.x_scale.ptr),
-                Arg::P(rs.s.x_gsum.ptr),
-                Arg::I(h as i32),
-                Arg::F(cfg.rms_norm_eps),
-            ],
-        )?;
+        if is_nv {
+            rs.gpu.launch(
+                rs.k.rmsnorm_quant_nvfp4,
+                (m as u32, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(rs.s.h.ptr),
+                    Arg::P(rs.w.layers[0].input_norm.ptr),
+                    Arg::P(rs.s.x_u8.ptr),
+                    Arg::P(rs.s.x_sf.ptr),
+                    Arg::P(bf16_ptr),
+                    Arg::I(h as i32),
+                    Arg::F(cfg.rms_norm_eps),
+                ],
+            )?;
+        } else {
+            rs.gpu.launch(
+                rs.k.rmsnorm_quant_i8_g256,
+                (m as u32, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(rs.s.h.ptr),
+                    Arg::P(rs.w.layers[0].input_norm.ptr),
+                    Arg::P(rs.s.xq.ptr),
+                    Arg::P(rs.s.x_scale.ptr),
+                    Arg::P(rs.s.x_gsum.ptr),
+                    Arg::I(h as i32),
+                    Arg::F(cfg.rms_norm_eps),
+                ],
+            )?;
+        }
 
         let mut swa_idx = 0usize;
         let mut glob_idx = 0usize;
@@ -732,8 +1058,8 @@ impl MgxEngine {
             let is_sliding = cfg.is_sliding(l);
             let theta = cfg.rope_theta(l);
 
-            // Fused QKV + Gate linear (reads xq prepared by layer l-1's fused TP2 epilogue!)
-            Self::launch_fq4_linear(rs, &lw.qkvg, rs.s.qkvg.ptr, m)?;
+            // Fused QKV + Gate linear (reads quantized input prepared by layer l-1's fused TP2 epilogue!)
+            Self::launch_linear(rs, &lw.qkvg, rs.s.qkvg.ptr, m)?;
 
             // QK-norm + RoPE (if sliding) + KV write
             let (kc_ptr, vc_ptr, ks_ptr, vs_ptr) = if is_sliding {
@@ -831,25 +1157,45 @@ impl MgxEngine {
                 )?;
             }
 
-            rs.gpu.launch(
-                rs.k.attn_merge_gate_quant_i8_g256,
-                (m as u32, 1, 1),
-                512,
-                0,
-                &[
-                    Arg::P(rs.s.part_o.ptr),
-                    Arg::P(rs.s.part_ml.ptr),
-                    Arg::P(rs.s.qkvg.ptr),
-                    Arg::P(rs.s.xq.ptr),
-                    Arg::P(rs.s.x_scale.ptr),
-                    Arg::P(rs.s.x_gsum.ptr),
-                    Arg::I(n_q as i32),
-                    Arg::I(n_kv as i32),
-                    Arg::I(layer_splits as i32),
-                ],
-            )?;
+            if is_nv {
+                rs.gpu.launch(
+                    rs.k.attn_merge_gate_quant_nvfp4,
+                    (m as u32, 1, 1),
+                    512,
+                    0,
+                    &[
+                        Arg::P(rs.s.part_o.ptr),
+                        Arg::P(rs.s.part_ml.ptr),
+                        Arg::P(rs.s.qkvg.ptr),
+                        Arg::P(rs.s.x_u8.ptr),
+                        Arg::P(rs.s.x_sf.ptr),
+                        Arg::P(bf16_ptr),
+                        Arg::I(n_q as i32),
+                        Arg::I(n_kv as i32),
+                        Arg::I(layer_splits as i32),
+                    ],
+                )?;
+            } else {
+                rs.gpu.launch(
+                    rs.k.attn_merge_gate_quant_i8_g256,
+                    (m as u32, 1, 1),
+                    512,
+                    0,
+                    &[
+                        Arg::P(rs.s.part_o.ptr),
+                        Arg::P(rs.s.part_ml.ptr),
+                        Arg::P(rs.s.qkvg.ptr),
+                        Arg::P(rs.s.xq.ptr),
+                        Arg::P(rs.s.x_scale.ptr),
+                        Arg::P(rs.s.x_gsum.ptr),
+                        Arg::I(n_q as i32),
+                        Arg::I(n_kv as i32),
+                        Arg::I(layer_splits as i32),
+                    ],
+                )?;
+            }
 
-            // Row-parallel o_proj -> Fused AllReduce + PostAttnNorm + Residual + PreFFNNorm + INT8 Quant!
+            // Row-parallel o_proj -> Fused AllReduce + PostAttnNorm + Residual + PreFFNNorm + Quant!
             let allow_rx_dma = !(spec_commit && l >= DFLASH_TAPS[DFLASH_TAPS.len() - 1]);
             let output = Self::launch_tp_projection(rs, &lw.o_proj, m, ex, attn_wc_mode, l * 2, flag_val, allow_rx_dma)?;
             Self::tp2_allreduce_postnorm_fused(
@@ -868,21 +1214,37 @@ impl MgxEngine {
                 false,
             )?;
 
-            // Fused MLP gate+up -> single-pass smem SwiGLU + INT8 quant -> row-parallel down_proj
-            Self::launch_fq4_linear(rs, &lw.mlp_gu, rs.s.mlp_gu.ptr, m)?;
-            rs.gpu.launch(
-                rs.k.swiglu_quant_i8_g256,
-                (m as u32, 1, 1),
-                512,
-                0,
-                &[
-                    Arg::P(rs.s.mlp_gu.ptr),
-                    Arg::P(rs.s.xq.ptr),
-                    Arg::P(rs.s.x_scale.ptr),
-                    Arg::P(rs.s.x_gsum.ptr),
-                    Arg::I(i_loc as i32),
-                ],
-            )?;
+            // Fused MLP gate+up -> SwiGLU + quant -> row-parallel down_proj
+            Self::launch_linear(rs, &lw.mlp_gu, rs.s.mlp_gu.ptr, m)?;
+            if is_nv {
+                rs.gpu.launch(
+                    rs.k.swiglu_quant_nvfp4,
+                    (m as u32, 1, 1),
+                    512,
+                    0,
+                    &[
+                        Arg::P(rs.s.mlp_gu.ptr),
+                        Arg::P(rs.s.x_u8.ptr),
+                        Arg::P(rs.s.x_sf.ptr),
+                        Arg::P(bf16_ptr),
+                        Arg::I(i_loc as i32),
+                    ],
+                )?;
+            } else {
+                rs.gpu.launch(
+                    rs.k.swiglu_quant_i8_g256,
+                    (m as u32, 1, 1),
+                    512,
+                    0,
+                    &[
+                        Arg::P(rs.s.mlp_gu.ptr),
+                        Arg::P(rs.s.xq.ptr),
+                        Arg::P(rs.s.x_scale.ptr),
+                        Arg::P(rs.s.x_gsum.ptr),
+                        Arg::I(i_loc as i32),
+                    ],
+                )?;
+            }
             let output = Self::launch_tp_projection(rs, &lw.mlp_dn, m, ex, mlp_wc_mode, l * 2 + 1, flag_val, allow_rx_dma)?;
 
             // Fused AllReduce + PostFFNNorm + Residual + NEXT Layer input_norm (or final_norm!) + INT8 Quant!
@@ -924,7 +1286,97 @@ impl MgxEngine {
                 rs.s.tk_id.ptr
             };
 
-            if let Some(q2) = &rs.w.q2_head {
+            if let QuantMatrix::Nvfp4(nv) = &rs.w.lm_head {
+                if lm_m <= 4 {
+                    rs.gpu.launch(
+                        rs.k.lm_head_nvfp4_f32,
+                        ((nv.n as u32).div_ceil(8), lm_m as u32, 1),
+                        128,
+                        0,
+                        &[
+                            Arg::P(nv.w_u8.ptr),
+                            Arg::P(nv.w_sf.ptr),
+                            Arg::P(nv.tile_gscale.ptr),
+                            Arg::P(rs.s.x_bf16.ptr),
+                            Arg::P(rs.s.logits.ptr),
+                            Arg::I(nv.n as i32),
+                            Arg::I(nv.k as i32),
+                            Arg::F(cfg.output_multiplier),
+                            Arg::F(cfg.final_logit_softcapping),
+                        ],
+                    )?;
+                    rs.gpu.launch(
+                        rs.k.topk64_stage1,
+                        (64, lm_m as u32, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(rs.s.logits.ptr),
+                            Arg::P(rs.s.tk_part_val.ptr),
+                            Arg::P(rs.s.tk_part_id.ptr),
+                            Arg::I(nv.n as i32),
+                            Arg::I(rs.w.vocab_offset as i32),
+                        ],
+                    )?;
+                    rs.gpu.launch(
+                        rs.k.topk64_stage2,
+                        (lm_m as u32, 1, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(rs.s.tk_part_val.ptr),
+                            Arg::P(rs.s.tk_part_id.ptr),
+                            Arg::P(out_val_ptr),
+                            Arg::P(out_id_ptr),
+                            Arg::I(64 * 16),
+                            Arg::I(TOPK_EXCHANGE as i32),
+                        ],
+                    )?;
+                } else {
+                    let lm_ctas = rs.gpu.lm_head_ctas();
+                    let kern = if lm_m > 16 {
+                        rs.k.lm_head_nvfp4_mma_bm32_bn64_topk
+                    } else {
+                        rs.k.lm_head_nvfp4_mma_bn64_topk
+                    };
+                    rs.gpu.launch(
+                        kern,
+                        (lm_ctas as u32, 1, 1),
+                        128,
+                        0,
+                        &[
+                            Arg::P(nv.w_u8.ptr),
+                            Arg::P(nv.w_sf_tm.ptr),
+                            Arg::P(nv.tile_gscale.ptr),
+                            Arg::P(rs.s.x_u8.ptr),
+                            Arg::P(rs.s.x_sf.ptr),
+                            Arg::P(rs.s.tk_part_val.ptr),
+                            Arg::P(rs.s.tk_part_id.ptr),
+                            Arg::I(lm_m as i32),
+                            Arg::I(nv.n as i32),
+                            Arg::I(nv.k as i32),
+                            Arg::I(rs.w.vocab_offset as i32),
+                            Arg::F(cfg.output_multiplier),
+                            Arg::F(cfg.final_logit_softcapping),
+                        ],
+                    )?;
+                    rs.gpu.launch(
+                        rs.k.topk64_stage2,
+                        (lm_m as u32, 1, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(rs.s.tk_part_val.ptr),
+                            Arg::P(rs.s.tk_part_id.ptr),
+                            Arg::P(out_val_ptr),
+                            Arg::P(out_id_ptr),
+                            Arg::I((lm_ctas * 4) as i32),
+                            Arg::I(TOPK_EXCHANGE as i32),
+                        ],
+                    )?;
+                }
+            } else if let Some(q2) = &rs.w.q2_head {
+                let lm_fq = rs.w.lm_head.as_fq4();
                 // Basalt 2-Bit Q2 Proxy Screen (m16n8k32.u8.s8) + 100% Exact FRAC_Q4_G256 Top-128 Rescore!
                 rs.gpu.launch(
                     rs.k.q2_prep_x_gsum32,
@@ -963,8 +1415,8 @@ impl MgxEngine {
                     256,
                     0,
                     &[
-                        Arg::P(rs.w.lm_head.qw.ptr),
-                        Arg::P(rs.w.lm_head.sc_off.ptr),
+                        Arg::P(lm_fq.qw.ptr),
+                        Arg::P(lm_fq.sc_off.ptr),
                         Arg::P(rs.s.xq.ptr),
                         Arg::P(rs.s.x_scale.ptr),
                         Arg::P(rs.s.x_gsum.ptr),
@@ -973,7 +1425,7 @@ impl MgxEngine {
                         Arg::P(out_val_ptr),
                         Arg::P(out_id_ptr),
                         Arg::I((Q2_SCREEN_CTAS * 2) as i32),
-                        Arg::I(rs.w.lm_head.k as i32),
+                        Arg::I(lm_fq.k as i32),
                         Arg::I(rs.w.vocab_offset as i32),
                         Arg::I(TOPK_EXCHANGE as i32),
                         Arg::F(cfg.output_multiplier),
@@ -981,20 +1433,21 @@ impl MgxEngine {
                     ],
                 )?;
             } else if lm_m <= 4 {
+                let lm_fq = rs.w.lm_head.as_fq4();
                 rs.gpu.launch(
                     rs.k.lm_head_fq4_i8_f32,
-                    ((rs.w.lm_head.n as u32).div_ceil(8), lm_m as u32, 1),
+                    ((lm_fq.n as u32).div_ceil(8), lm_m as u32, 1),
                     128,
                     0,
                     &[
-                        Arg::P(rs.w.lm_head.qw.ptr),
-                        Arg::P(rs.w.lm_head.sc_off.ptr),
+                        Arg::P(lm_fq.qw.ptr),
+                        Arg::P(lm_fq.sc_off.ptr),
                         Arg::P(rs.s.xq.ptr),
                         Arg::P(rs.s.x_scale.ptr),
                         Arg::P(rs.s.x_gsum.ptr),
                         Arg::P(rs.s.logits.ptr),
-                        Arg::I(rs.w.lm_head.n as i32),
-                        Arg::I(rs.w.lm_head.k as i32),
+                        Arg::I(lm_fq.n as i32),
+                        Arg::I(lm_fq.k as i32),
                         Arg::F(cfg.output_multiplier),
                         Arg::F(cfg.final_logit_softcapping),
                     ],
@@ -1008,7 +1461,7 @@ impl MgxEngine {
                         Arg::P(rs.s.logits.ptr),
                         Arg::P(rs.s.tk_part_val.ptr),
                         Arg::P(rs.s.tk_part_id.ptr),
-                        Arg::I(rs.w.lm_head.n as i32),
+                        Arg::I(lm_fq.n as i32),
                         Arg::I(rs.w.vocab_offset as i32),
                     ],
                 )?;
@@ -1027,54 +1480,36 @@ impl MgxEngine {
                     ],
                 )?;
             } else {
+                let lm_fq = rs.w.lm_head.as_fq4();
                 // Exact FRAC_Q4_G256 2-stage cp.async BN=64 fused Top-4/CTA (ZERO 6.5MB logit HBM write!)
                 // Single weight pass for BOTH M<=16 (BM=16) AND M=17..32 (BM=32)!
                 let lm_ctas = rs.gpu.lm_head_ctas();
-                if lm_m > 16 {
-                    rs.gpu.launch(
-                        rs.k.lm_head_fq4_i8_mma_bm32_bn64_topk,
-                        (lm_ctas as u32, 1, 1),
-                        128,
-                        0,
-                        &[
-                            Arg::P(rs.w.lm_head.qw.ptr),
-                            Arg::P(rs.w.lm_head.sc_off_gm.ptr),
-                            Arg::P(rs.s.xq.ptr),
-                            Arg::P(rs.s.x_scale.ptr),
-                            Arg::P(rs.s.x_gsum.ptr),
-                            Arg::P(rs.s.tk_part_val.ptr),
-                            Arg::P(rs.s.tk_part_id.ptr),
-                            Arg::I(lm_m as i32),
-                            Arg::I(rs.w.lm_head.n as i32),
-                            Arg::I(rs.w.lm_head.k as i32),
-                            Arg::I(rs.w.vocab_offset as i32),
-                            Arg::F(cfg.output_multiplier),
-                            Arg::F(cfg.final_logit_softcapping),
-                        ],
-                    )?;
+                let kern = if lm_m > 16 {
+                    rs.k.lm_head_fq4_i8_mma_bm32_bn64_topk
                 } else {
-                    rs.gpu.launch(
-                        rs.k.lm_head_fq4_i8_mma_bn64_topk,
-                        (lm_ctas as u32, 1, 1),
-                        128,
-                        0,
-                        &[
-                            Arg::P(rs.w.lm_head.qw.ptr),
-                            Arg::P(rs.w.lm_head.sc_off_gm.ptr),
-                            Arg::P(rs.s.xq.ptr),
-                            Arg::P(rs.s.x_scale.ptr),
-                            Arg::P(rs.s.x_gsum.ptr),
-                            Arg::P(rs.s.tk_part_val.ptr),
-                            Arg::P(rs.s.tk_part_id.ptr),
-                            Arg::I(lm_m as i32),
-                            Arg::I(rs.w.lm_head.n as i32),
-                            Arg::I(rs.w.lm_head.k as i32),
-                            Arg::I(rs.w.vocab_offset as i32),
-                            Arg::F(cfg.output_multiplier),
-                            Arg::F(cfg.final_logit_softcapping),
-                        ],
-                    )?;
-                }
+                    rs.k.lm_head_fq4_i8_mma_bn64_topk
+                };
+                rs.gpu.launch(
+                    kern,
+                    (lm_ctas as u32, 1, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(lm_fq.qw.ptr),
+                        Arg::P(lm_fq.sc_off_gm.ptr),
+                        Arg::P(rs.s.xq.ptr),
+                        Arg::P(rs.s.x_scale.ptr),
+                        Arg::P(rs.s.x_gsum.ptr),
+                        Arg::P(rs.s.tk_part_val.ptr),
+                        Arg::P(rs.s.tk_part_id.ptr),
+                        Arg::I(lm_m as i32),
+                        Arg::I(lm_fq.n as i32),
+                        Arg::I(lm_fq.k as i32),
+                        Arg::I(rs.w.vocab_offset as i32),
+                        Arg::F(cfg.output_multiplier),
+                        Arg::F(cfg.final_logit_softcapping),
+                    ],
+                )?;
                 rs.gpu.launch(
                     rs.k.topk64_stage2,
                     (lm_m as u32, 1, 1),
@@ -1239,29 +1674,56 @@ impl MgxEngine {
             (0u64, 0u64, 0u64, 0i32)
         };
 
-        rs.gpu.launch(
-            rs.k.tp2_reduce_postnorm_res_fused,
-            (m as u32, 1, 1),
-            256,
-            0,
-            &[
-                Arg::P(rs.s.h.ptr),
-                Arg::P(rs.s.partial_h.ptr),
-                Arg::P(peer_bf16),
-                Arg::P(peer_qs),
-                Arg::P(peer_sc),
-                Arg::P(post_norm_ptr),
-                Arg::P(next_pre_norm_ptr),
-                Arg::P(rs.s.xq.ptr),
-                Arg::P(rs.s.x_scale.ptr),
-                Arg::P(rs.s.x_gsum.ptr),
-                Arg::I(h as i32),
-                Arg::F(post_eps),
-                Arg::F(next_eps),
-                Arg::I(peer_mode),
-                Arg::I(quant_last_only as i32),
-            ],
-        )
+        if rs.w.is_nvfp4 {
+            let bf16_ptr = if m <= 4 || quant_last_only { rs.s.x_bf16.ptr } else { 0u64 };
+            rs.gpu.launch(
+                rs.k.tp2_reduce_postnorm_res_fused_nvfp4,
+                (m as u32, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(rs.s.h.ptr),
+                    Arg::P(rs.s.partial_h.ptr),
+                    Arg::P(peer_bf16),
+                    Arg::P(peer_qs),
+                    Arg::P(peer_sc),
+                    Arg::P(post_norm_ptr),
+                    Arg::P(next_pre_norm_ptr),
+                    Arg::P(rs.s.x_u8.ptr),
+                    Arg::P(rs.s.x_sf.ptr),
+                    Arg::P(bf16_ptr),
+                    Arg::I(h as i32),
+                    Arg::F(post_eps),
+                    Arg::F(next_eps),
+                    Arg::I(peer_mode),
+                    Arg::I(quant_last_only as i32),
+                ],
+            )
+        } else {
+            rs.gpu.launch(
+                rs.k.tp2_reduce_postnorm_res_fused,
+                (m as u32, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(rs.s.h.ptr),
+                    Arg::P(rs.s.partial_h.ptr),
+                    Arg::P(peer_bf16),
+                    Arg::P(peer_qs),
+                    Arg::P(peer_sc),
+                    Arg::P(post_norm_ptr),
+                    Arg::P(next_pre_norm_ptr),
+                    Arg::P(rs.s.xq.ptr),
+                    Arg::P(rs.s.x_scale.ptr),
+                    Arg::P(rs.s.x_gsum.ptr),
+                    Arg::I(h as i32),
+                    Arg::F(post_eps),
+                    Arg::F(next_eps),
+                    Arg::I(peer_mode),
+                    Arg::I(quant_last_only as i32),
+                ],
+            )
+        }
     }
 
     fn choose_splits(seq_len: usize, m: usize) -> usize {
@@ -1547,14 +2009,15 @@ impl MgxEngine {
         let is_sliding = cfg.is_sliding(l);
         let theta = cfg.rope_theta(l);
 
-        let run_attn_half = |qkvg_w: &Fq4Matrix,
-                             o_w: &Fq4Matrix,
+        let is_nv = rs.w.is_nvfp4;
+        let run_attn_half = |qkvg_w: &QuantMatrix,
+                             o_w: &QuantMatrix,
                              kv_ref: &RankKv,
                              swa_i: usize,
                              glob_i: usize,
                              out_h_ptr: u64|
          -> Result<()> {
-            Self::launch_fq4_linear_from(rs, qkvg_w, rs.s.xq.ptr, rs.s.x_scale.ptr, rs.s.x_gsum.ptr, rs.s.qkvg.ptr, mb_len)?;
+            Self::launch_linear_pp(rs, qkvg_w, false, rs.s.qkvg.ptr, mb_len)?;
             let (kc, vc, ks, vs) = if is_sliding {
                 (kv_ref.swa_k[swa_i].ptr, kv_ref.swa_v[swa_i].ptr, 0u64, 0u64)
             } else {
@@ -1632,109 +2095,150 @@ impl MgxEngine {
                     ],
                 )?;
             }
-            rs.gpu.launch(
-                rs.k.attn_merge_gate_quant_i8_g256,
-                (mb_len as u32, 1, 1),
-                512,
-                0,
-                &[
-                    Arg::P(rs.s.part_o.ptr),
-                    Arg::P(rs.s.part_ml.ptr),
-                    Arg::P(rs.s.qkvg.ptr),
-                    Arg::P(rs.s.xq_sub.ptr),
-                    Arg::P(rs.s.x_scale_sub.ptr),
-                    Arg::P(rs.s.x_gsum_sub.ptr),
-                    Arg::I(n_q as i32),
-                    Arg::I(n_kv as i32),
-                    Arg::I(1),
-                ],
-            )?;
-            Self::launch_fq4_linear_from(rs, o_w, rs.s.xq_sub.ptr, rs.s.x_scale_sub.ptr, rs.s.x_gsum_sub.ptr, out_h_ptr, mb_len)
+            if is_nv {
+                rs.gpu.launch(
+                    rs.k.attn_merge_gate_quant_nvfp4,
+                    (mb_len as u32, 1, 1),
+                    512,
+                    0,
+                    &[
+                        Arg::P(rs.s.part_o.ptr),
+                        Arg::P(rs.s.part_ml.ptr),
+                        Arg::P(rs.s.qkvg.ptr),
+                        Arg::P(rs.s.x_u8_sub.ptr),
+                        Arg::P(rs.s.x_sf_sub.ptr),
+                        Arg::P(0),
+                        Arg::I(n_q as i32),
+                        Arg::I(n_kv as i32),
+                        Arg::I(1),
+                    ],
+                )?;
+            } else {
+                rs.gpu.launch(
+                    rs.k.attn_merge_gate_quant_i8_g256,
+                    (mb_len as u32, 1, 1),
+                    512,
+                    0,
+                    &[
+                        Arg::P(rs.s.part_o.ptr),
+                        Arg::P(rs.s.part_ml.ptr),
+                        Arg::P(rs.s.qkvg.ptr),
+                        Arg::P(rs.s.xq_sub.ptr),
+                        Arg::P(rs.s.x_scale_sub.ptr),
+                        Arg::P(rs.s.x_gsum_sub.ptr),
+                        Arg::I(n_q as i32),
+                        Arg::I(n_kv as i32),
+                        Arg::I(1),
+                    ],
+                )?;
+            }
+            Self::launch_linear_pp(rs, o_w, true, out_h_ptr, mb_len)
         };
 
         // Attention half A (own KV) + half B (peer KV) -> local VRAM BF16 fused PostAttnNorm + Res + PreFFNNorm!
         run_attn_half(&lw.qkvg, &lw.o_proj, &rs.kv, own_swa_idx, own_glob_idx, rs.s.partial_h.ptr)?;
         run_attn_half(&pw.qkvg, &pw.o_proj, peer_kv, peer_swa_idx, peer_glob_idx, rs.s.partial_peer.ptr)?;
-        rs.gpu.launch(
-            rs.k.tp2_reduce_postnorm_res_fused,
-            (mb_len as u32, 1, 1),
-            256,
-            0,
-            &[
-                Arg::P(h_ptr),
-                Arg::P(rs.s.partial_h.ptr),
-                Arg::P(rs.s.partial_peer.ptr),
-                Arg::P(0),
-                Arg::P(0),
-                Arg::P(lw.post_attn_norm.ptr),
-                Arg::P(lw.pre_ffn_norm.ptr),
-                Arg::P(rs.s.xq.ptr),
-                Arg::P(rs.s.x_scale.ptr),
-                Arg::P(rs.s.x_gsum.ptr),
-                Arg::I(h as i32),
-                Arg::F(cfg.post_norm_eps),
-                Arg::F(cfg.rms_norm_eps),
-                Arg::I(3),
-                Arg::I(0),
-            ],
-        )?;
+        if is_nv {
+            rs.gpu.launch(
+                rs.k.tp2_reduce_postnorm_res_fused_nvfp4,
+                (mb_len as u32, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(h_ptr), Arg::P(rs.s.partial_h.ptr), Arg::P(rs.s.partial_peer.ptr),
+                    Arg::P(0), Arg::P(0), Arg::P(lw.post_attn_norm.ptr), Arg::P(lw.pre_ffn_norm.ptr),
+                    Arg::P(rs.s.x_u8.ptr), Arg::P(rs.s.x_sf.ptr), Arg::P(0),
+                    Arg::I(h as i32), Arg::F(cfg.post_norm_eps), Arg::F(cfg.rms_norm_eps),
+                    Arg::I(3), Arg::I(0),
+                ],
+            )?;
+        } else {
+            rs.gpu.launch(
+                rs.k.tp2_reduce_postnorm_res_fused,
+                (mb_len as u32, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(h_ptr), Arg::P(rs.s.partial_h.ptr), Arg::P(rs.s.partial_peer.ptr),
+                    Arg::P(0), Arg::P(0), Arg::P(lw.post_attn_norm.ptr), Arg::P(lw.pre_ffn_norm.ptr),
+                    Arg::P(rs.s.xq.ptr), Arg::P(rs.s.x_scale.ptr), Arg::P(rs.s.x_gsum.ptr),
+                    Arg::I(h as i32), Arg::F(cfg.post_norm_eps), Arg::F(cfg.rms_norm_eps),
+                    Arg::I(3), Arg::I(0),
+                ],
+            )?;
+        }
 
         // MLP half A + half B -> local VRAM BF16 fused PostFFNNorm + Res + Next InputNorm!
-        Self::launch_fq4_linear_from(rs, &lw.mlp_gu, rs.s.xq.ptr, rs.s.x_scale.ptr, rs.s.x_gsum.ptr, rs.s.mlp_gu.ptr, mb_len)?;
-        rs.gpu.launch(
-            rs.k.swiglu_quant_i8_g256,
-            (mb_len as u32, 1, 1),
-            512,
-            0,
-            &[
-                Arg::P(rs.s.mlp_gu.ptr),
-                Arg::P(rs.s.xq_sub.ptr),
-                Arg::P(rs.s.x_scale_sub.ptr),
-                Arg::P(rs.s.x_gsum_sub.ptr),
-                Arg::I(i_loc as i32),
-            ],
-        )?;
-        Self::launch_fq4_linear_from(rs, &lw.mlp_dn, rs.s.xq_sub.ptr, rs.s.x_scale_sub.ptr, rs.s.x_gsum_sub.ptr, rs.s.partial_h.ptr, mb_len)?;
+        Self::launch_linear_pp(rs, &lw.mlp_gu, false, rs.s.mlp_gu.ptr, mb_len)?;
+        if is_nv {
+            rs.gpu.launch(
+                rs.k.swiglu_quant_nvfp4,
+                (mb_len as u32, 1, 1),
+                512,
+                0,
+                &[Arg::P(rs.s.mlp_gu.ptr), Arg::P(rs.s.x_u8_sub.ptr), Arg::P(rs.s.x_sf_sub.ptr), Arg::P(0), Arg::I(i_loc as i32)],
+            )?;
+        } else {
+            rs.gpu.launch(
+                rs.k.swiglu_quant_i8_g256,
+                (mb_len as u32, 1, 1),
+                512,
+                0,
+                &[Arg::P(rs.s.mlp_gu.ptr), Arg::P(rs.s.xq_sub.ptr), Arg::P(rs.s.x_scale_sub.ptr), Arg::P(rs.s.x_gsum_sub.ptr), Arg::I(i_loc as i32)],
+            )?;
+        }
+        Self::launch_linear_pp(rs, &lw.mlp_dn, true, rs.s.partial_h.ptr, mb_len)?;
 
-        Self::launch_fq4_linear_from(rs, &pw.mlp_gu, rs.s.xq.ptr, rs.s.x_scale.ptr, rs.s.x_gsum.ptr, rs.s.mlp_gu.ptr, mb_len)?;
-        rs.gpu.launch(
-            rs.k.swiglu_quant_i8_g256,
-            (mb_len as u32, 1, 1),
-            512,
-            0,
-            &[
-                Arg::P(rs.s.mlp_gu.ptr),
-                Arg::P(rs.s.xq_sub.ptr),
-                Arg::P(rs.s.x_scale_sub.ptr),
-                Arg::P(rs.s.x_gsum_sub.ptr),
-                Arg::I(i_loc as i32),
-            ],
-        )?;
-        Self::launch_fq4_linear_from(rs, &pw.mlp_dn, rs.s.xq_sub.ptr, rs.s.x_scale_sub.ptr, rs.s.x_gsum_sub.ptr, rs.s.partial_peer.ptr, mb_len)?;
+        Self::launch_linear_pp(rs, &pw.mlp_gu, false, rs.s.mlp_gu.ptr, mb_len)?;
+        if is_nv {
+            rs.gpu.launch(
+                rs.k.swiglu_quant_nvfp4,
+                (mb_len as u32, 1, 1),
+                512,
+                0,
+                &[Arg::P(rs.s.mlp_gu.ptr), Arg::P(rs.s.x_u8_sub.ptr), Arg::P(rs.s.x_sf_sub.ptr), Arg::P(0), Arg::I(i_loc as i32)],
+            )?;
+        } else {
+            rs.gpu.launch(
+                rs.k.swiglu_quant_i8_g256,
+                (mb_len as u32, 1, 1),
+                512,
+                0,
+                &[Arg::P(rs.s.mlp_gu.ptr), Arg::P(rs.s.xq_sub.ptr), Arg::P(rs.s.x_scale_sub.ptr), Arg::P(rs.s.x_gsum_sub.ptr), Arg::I(i_loc as i32)],
+            )?;
+        }
+        Self::launch_linear_pp(rs, &pw.mlp_dn, true, rs.s.partial_peer.ptr, mb_len)?;
 
-        rs.gpu.launch(
-            rs.k.tp2_reduce_postnorm_res_fused,
-            (mb_len as u32, 1, 1),
-            256,
-            0,
-            &[
-                Arg::P(h_ptr),
-                Arg::P(rs.s.partial_h.ptr),
-                Arg::P(rs.s.partial_peer.ptr),
-                Arg::P(0),
-                Arg::P(0),
-                Arg::P(lw.post_ffn_norm.ptr),
-                Arg::P(next_norm_ptr),
-                Arg::P(rs.s.xq.ptr),
-                Arg::P(rs.s.x_scale.ptr),
-                Arg::P(rs.s.x_gsum.ptr),
-                Arg::I(h as i32),
-                Arg::F(cfg.post_norm_eps),
-                Arg::F(cfg.rms_norm_eps),
-                Arg::I(3),
-                Arg::I(if quant_last_only { 1 } else { 0 }),
-            ],
-        )
+        if is_nv {
+            let bf16_ptr = if quant_last_only { rs.s.x_bf16.ptr } else { 0u64 };
+            rs.gpu.launch(
+                rs.k.tp2_reduce_postnorm_res_fused_nvfp4,
+                (mb_len as u32, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(h_ptr), Arg::P(rs.s.partial_h.ptr), Arg::P(rs.s.partial_peer.ptr),
+                    Arg::P(0), Arg::P(0), Arg::P(lw.post_ffn_norm.ptr), Arg::P(next_norm_ptr),
+                    Arg::P(rs.s.x_u8.ptr), Arg::P(rs.s.x_sf.ptr), Arg::P(bf16_ptr),
+                    Arg::I(h as i32), Arg::F(cfg.post_norm_eps), Arg::F(cfg.rms_norm_eps),
+                    Arg::I(3), Arg::I(if quant_last_only { 1 } else { 0 }),
+                ],
+            )
+        } else {
+            rs.gpu.launch(
+                rs.k.tp2_reduce_postnorm_res_fused,
+                (mb_len as u32, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(h_ptr), Arg::P(rs.s.partial_h.ptr), Arg::P(rs.s.partial_peer.ptr),
+                    Arg::P(0), Arg::P(0), Arg::P(lw.post_ffn_norm.ptr), Arg::P(next_norm_ptr),
+                    Arg::P(rs.s.xq.ptr), Arg::P(rs.s.x_scale.ptr), Arg::P(rs.s.x_gsum.ptr),
+                    Arg::I(h as i32), Arg::F(cfg.post_norm_eps), Arg::F(cfg.rms_norm_eps),
+                    Arg::I(3), Arg::I(if quant_last_only { 1 } else { 0 }),
+                ],
+            )
+        }
     }
 
     /// Bidirectional DMA KV sync between GPU0 and GPU1 for PP=2 prefill!
@@ -1924,22 +2428,40 @@ impl MgxEngine {
 
                     // Wait for GPU0 to publish micro-batch `mb` after Layer 25, then pull + Layer 26 input_norm + quant!
                     rs1.gpu.wait_value(ex.flag_g0_to_g1(SYNC_SLOT_PP_MB0 + mb), flag_val)?;
-                    rs1.gpu.launch(
-                        rs1.k.tp2_pull_bf16_rmsnorm_quant,
-                        (mb_len as u32, 1, 1),
-                        256,
-                        0,
-                        &[
-                            Arg::P(host_mb_ptr),
-                            Arg::P(rs1.s.h.ptr),
-                            Arg::P(rs1.w.layers[split].input_norm.ptr),
-                            Arg::P(rs1.s.xq.ptr),
-                            Arg::P(rs1.s.x_scale.ptr),
-                            Arg::P(rs1.s.x_gsum.ptr),
-                            Arg::I(h as i32),
-                            Arg::F(cfg.rms_norm_eps),
-                        ],
-                    )?;
+                    if rs1.w.is_nvfp4 {
+                        rs1.gpu.launch(
+                            rs1.k.tp2_pull_bf16_rmsnorm_quant_nvfp4,
+                            (mb_len as u32, 1, 1),
+                            256,
+                            0,
+                            &[
+                                Arg::P(host_mb_ptr),
+                                Arg::P(rs1.s.h.ptr),
+                                Arg::P(rs1.w.layers[split].input_norm.ptr),
+                                Arg::P(rs1.s.x_u8.ptr),
+                                Arg::P(rs1.s.x_sf.ptr),
+                                Arg::I(h as i32),
+                                Arg::F(cfg.rms_norm_eps),
+                            ],
+                        )?;
+                    } else {
+                        rs1.gpu.launch(
+                            rs1.k.tp2_pull_bf16_rmsnorm_quant,
+                            (mb_len as u32, 1, 1),
+                            256,
+                            0,
+                            &[
+                                Arg::P(host_mb_ptr),
+                                Arg::P(rs1.s.h.ptr),
+                                Arg::P(rs1.w.layers[split].input_norm.ptr),
+                                Arg::P(rs1.s.xq.ptr),
+                                Arg::P(rs1.s.x_scale.ptr),
+                                Arg::P(rs1.s.x_gsum.ptr),
+                                Arg::I(h as i32),
+                                Arg::F(cfg.rms_norm_eps),
+                            ],
+                        )?;
+                    }
 
                     let mut own_swa = n_swa_lo;
                     let mut own_glob = n_glob_lo;
@@ -1997,45 +2519,60 @@ impl MgxEngine {
                     }
                 }
 
-                // Final 1-token lm_head shard 1 on GPU1 + publish xq[0] to GPU0!
+                // Final 1-token lm_head shard 1 on GPU1 + publish final norm output to GPU0!
                 if compute_logits {
-                    let n_vec = (h / 16) as u32;
-                    rs1.gpu.launch(
-                        rs1.k.tp2_publish_df_xq_wc,
-                        (n_vec.div_ceil(256), 1, 1),
-                        256,
-                        0,
-                        &[
-                            Arg::P(rs1.s.xq.ptr),
-                            Arg::P(rs1.s.x_scale.ptr),
-                            Arg::P(rs1.s.x_gsum.ptr),
-                            Arg::P(ex.df_xq_g0_to_g1()),
-                            Arg::P(ex.df_xsc_g0_to_g1()),
-                            Arg::P(ex.df_xgs_g0_to_g1()),
-                            Arg::I(1),
-                            Arg::I(h as i32),
-                        ],
-                    )?;
-                    rs1.gpu.write_value(ex.flag_g1_to_g0(SYNC_SLOT_PP_FINAL_XQ), flag_val)?;
-
-                    rs1.gpu.launch(
-                        rs1.k.lm_head_fq4_i8_f32,
-                        ((rs1.w.lm_head.n as u32).div_ceil(8), 1, 1),
-                        128,
-                        0,
-                        &[
-                            Arg::P(rs1.w.lm_head.qw.ptr),
-                            Arg::P(rs1.w.lm_head.sc_off.ptr),
-                            Arg::P(rs1.s.xq.ptr),
-                            Arg::P(rs1.s.x_scale.ptr),
-                            Arg::P(rs1.s.x_gsum.ptr),
-                            Arg::P(rs1.s.logits.ptr),
-                            Arg::I(rs1.w.lm_head.n as i32),
-                            Arg::I(rs1.w.lm_head.k as i32),
-                            Arg::F(cfg.output_multiplier),
-                            Arg::F(cfg.final_logit_softcapping),
-                        ],
-                    )?;
+                    match &rs1.w.lm_head {
+                        QuantMatrix::Nvfp4(nv) => {
+                            let n8 = (h / 8) as u32;
+                            rs1.gpu.launch(
+                                rs1.k.tp2_publish_bf16_wc,
+                                (n8.div_ceil(256), 1, 1),
+                                256,
+                                0,
+                                &[Arg::P(rs1.s.x_bf16.ptr), Arg::P(ex.df_xq_g0_to_g1()), Arg::I(h as i32)],
+                            )?;
+                            rs1.gpu.write_value(ex.flag_g1_to_g0(SYNC_SLOT_PP_FINAL_XQ), flag_val)?;
+                            rs1.gpu.launch(
+                                rs1.k.lm_head_nvfp4_f32,
+                                ((nv.n as u32).div_ceil(8), 1, 1),
+                                128,
+                                0,
+                                &[
+                                    Arg::P(nv.w_u8.ptr), Arg::P(nv.w_sf.ptr), Arg::P(nv.tile_gscale.ptr),
+                                    Arg::P(rs1.s.x_bf16.ptr), Arg::P(rs1.s.logits.ptr),
+                                    Arg::I(nv.n as i32), Arg::I(nv.k as i32),
+                                    Arg::F(cfg.output_multiplier), Arg::F(cfg.final_logit_softcapping),
+                                ],
+                            )?;
+                        }
+                        QuantMatrix::Fq4(fq) => {
+                            let n_vec = (h / 16) as u32;
+                            rs1.gpu.launch(
+                                rs1.k.tp2_publish_df_xq_wc,
+                                (n_vec.div_ceil(256), 1, 1),
+                                256,
+                                0,
+                                &[
+                                    Arg::P(rs1.s.xq.ptr), Arg::P(rs1.s.x_scale.ptr), Arg::P(rs1.s.x_gsum.ptr),
+                                    Arg::P(ex.df_xq_g0_to_g1()), Arg::P(ex.df_xsc_g0_to_g1()), Arg::P(ex.df_xgs_g0_to_g1()),
+                                    Arg::I(1), Arg::I(h as i32),
+                                ],
+                            )?;
+                            rs1.gpu.write_value(ex.flag_g1_to_g0(SYNC_SLOT_PP_FINAL_XQ), flag_val)?;
+                            rs1.gpu.launch(
+                                rs1.k.lm_head_fq4_i8_f32,
+                                ((fq.n as u32).div_ceil(8), 1, 1),
+                                128,
+                                0,
+                                &[
+                                    Arg::P(fq.qw.ptr), Arg::P(fq.sc_off.ptr),
+                                    Arg::P(rs1.s.xq.ptr), Arg::P(rs1.s.x_scale.ptr), Arg::P(rs1.s.x_gsum.ptr),
+                                    Arg::P(rs1.s.logits.ptr), Arg::I(fq.n as i32), Arg::I(fq.k as i32),
+                                    Arg::F(cfg.output_multiplier), Arg::F(cfg.final_logit_softcapping),
+                                ],
+                            )?;
+                        }
+                    }
                     rs1.gpu.launch(
                         rs1.k.topk64_stage1,
                         (64, 1, 1),
@@ -2045,7 +2582,7 @@ impl MgxEngine {
                             Arg::P(rs1.s.logits.ptr),
                             Arg::P(rs1.s.tk_part_val.ptr),
                             Arg::P(rs1.s.tk_part_id.ptr),
-                            Arg::I(rs1.w.lm_head.n as i32),
+                            Arg::I(rs1.w.lm_head.n() as i32),
                             Arg::I(rs1.w.vocab_offset as i32),
                         ],
                     )?;
@@ -2086,21 +2623,31 @@ impl MgxEngine {
                     0,
                     &[Arg::P(h_ptr), Arg::I(h as i32), Arg::F(cfg.rms_norm_eps)],
                 )?;
-                rs0.gpu.launch(
-                    rs0.k.rmsnorm_quant_i8_g256,
-                    (mb_len as u32, 1, 1),
-                    256,
-                    0,
-                    &[
-                        Arg::P(h_ptr),
-                        Arg::P(rs0.w.layers[0].input_norm.ptr),
-                        Arg::P(rs0.s.xq.ptr),
-                        Arg::P(rs0.s.x_scale.ptr),
-                        Arg::P(rs0.s.x_gsum.ptr),
-                        Arg::I(h as i32),
-                        Arg::F(cfg.rms_norm_eps),
-                    ],
-                )?;
+                if rs0.w.is_nvfp4 {
+                    rs0.gpu.launch(
+                        rs0.k.rmsnorm_quant_nvfp4,
+                        (mb_len as u32, 1, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(h_ptr), Arg::P(rs0.w.layers[0].input_norm.ptr),
+                            Arg::P(rs0.s.x_u8.ptr), Arg::P(rs0.s.x_sf.ptr), Arg::P(0),
+                            Arg::I(h as i32), Arg::F(cfg.rms_norm_eps),
+                        ],
+                    )?;
+                } else {
+                    rs0.gpu.launch(
+                        rs0.k.rmsnorm_quant_i8_g256,
+                        (mb_len as u32, 1, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(h_ptr), Arg::P(rs0.w.layers[0].input_norm.ptr),
+                            Arg::P(rs0.s.xq.ptr), Arg::P(rs0.s.x_scale.ptr), Arg::P(rs0.s.x_gsum.ptr),
+                            Arg::I(h as i32), Arg::F(cfg.rms_norm_eps),
+                        ],
+                    )?;
+                }
 
                 let mut swa_i = 0usize;
                 let mut glob_i = 0usize;
@@ -2159,41 +2706,56 @@ impl MgxEngine {
 
             if compute_logits {
                 rs0.gpu.wait_value(ex.flag_g1_to_g0(SYNC_SLOT_PP_FINAL_XQ), flag_val)?;
-                let n_vec = (h / 16) as u32;
-                rs0.gpu.launch(
-                    rs0.k.tp2_pull_df_xq_to_vram,
-                    (n_vec.div_ceil(256), 1, 1),
-                    256,
-                    0,
-                    &[
-                        Arg::P(ex.df_xq_g0_to_g1()),
-                        Arg::P(ex.df_xsc_g0_to_g1()),
-                        Arg::P(ex.df_xgs_g0_to_g1()),
-                        Arg::P(rs0.s.xq.ptr),
-                        Arg::P(rs0.s.x_scale.ptr),
-                        Arg::P(rs0.s.x_gsum.ptr),
-                        Arg::I(1),
-                        Arg::I(h as i32),
-                    ],
-                )?;
-                rs0.gpu.launch(
-                    rs0.k.lm_head_fq4_i8_f32,
-                    ((rs0.w.lm_head.n as u32).div_ceil(8), 1, 1),
-                    128,
-                    0,
-                    &[
-                        Arg::P(rs0.w.lm_head.qw.ptr),
-                        Arg::P(rs0.w.lm_head.sc_off.ptr),
-                        Arg::P(rs0.s.xq.ptr),
-                        Arg::P(rs0.s.x_scale.ptr),
-                        Arg::P(rs0.s.x_gsum.ptr),
-                        Arg::P(rs0.s.logits.ptr),
-                        Arg::I(rs0.w.lm_head.n as i32),
-                        Arg::I(rs0.w.lm_head.k as i32),
-                        Arg::F(cfg.output_multiplier),
-                        Arg::F(cfg.final_logit_softcapping),
-                    ],
-                )?;
+                match &rs0.w.lm_head {
+                    QuantMatrix::Nvfp4(nv) => {
+                        let n8 = (h / 8) as u32;
+                        rs0.gpu.launch(
+                            rs0.k.tp2_pull_bf16_to_vram,
+                            (n8.div_ceil(256), 1, 1),
+                            256,
+                            0,
+                            &[Arg::P(ex.df_xq_g0_to_g1()), Arg::P(rs0.s.x_bf16.ptr), Arg::I(h as i32)],
+                        )?;
+                        rs0.gpu.launch(
+                            rs0.k.lm_head_nvfp4_f32,
+                            ((nv.n as u32).div_ceil(8), 1, 1),
+                            128,
+                            0,
+                            &[
+                                Arg::P(nv.w_u8.ptr), Arg::P(nv.w_sf.ptr), Arg::P(nv.tile_gscale.ptr),
+                                Arg::P(rs0.s.x_bf16.ptr), Arg::P(rs0.s.logits.ptr),
+                                Arg::I(nv.n as i32), Arg::I(nv.k as i32),
+                                Arg::F(cfg.output_multiplier), Arg::F(cfg.final_logit_softcapping),
+                            ],
+                        )?;
+                    }
+                    QuantMatrix::Fq4(fq) => {
+                        let n_vec = (h / 16) as u32;
+                        rs0.gpu.launch(
+                            rs0.k.tp2_pull_df_xq_to_vram,
+                            (n_vec.div_ceil(256), 1, 1),
+                            256,
+                            0,
+                            &[
+                                Arg::P(ex.df_xq_g0_to_g1()), Arg::P(ex.df_xsc_g0_to_g1()), Arg::P(ex.df_xgs_g0_to_g1()),
+                                Arg::P(rs0.s.xq.ptr), Arg::P(rs0.s.x_scale.ptr), Arg::P(rs0.s.x_gsum.ptr),
+                                Arg::I(1), Arg::I(h as i32),
+                            ],
+                        )?;
+                        rs0.gpu.launch(
+                            rs0.k.lm_head_fq4_i8_f32,
+                            ((fq.n as u32).div_ceil(8), 1, 1),
+                            128,
+                            0,
+                            &[
+                                Arg::P(fq.qw.ptr), Arg::P(fq.sc_off.ptr),
+                                Arg::P(rs0.s.xq.ptr), Arg::P(rs0.s.x_scale.ptr), Arg::P(rs0.s.x_gsum.ptr),
+                                Arg::P(rs0.s.logits.ptr), Arg::I(fq.n as i32), Arg::I(fq.k as i32),
+                                Arg::F(cfg.output_multiplier), Arg::F(cfg.final_logit_softcapping),
+                            ],
+                        )?;
+                    }
+                }
                 rs0.gpu.launch(
                     rs0.k.topk64_stage1,
                     (64, 1, 1),
@@ -2203,7 +2765,7 @@ impl MgxEngine {
                         Arg::P(rs0.s.logits.ptr),
                         Arg::P(rs0.s.tk_part_val.ptr),
                         Arg::P(rs0.s.tk_part_id.ptr),
-                        Arg::I(rs0.w.lm_head.n as i32),
+                        Arg::I(rs0.w.lm_head.n() as i32),
                         Arg::I(rs0.w.vocab_offset as i32),
                     ],
                 )?;
@@ -2456,10 +3018,11 @@ impl MgxEngine {
         let i_loc = cfg.intermediate_size / tp;
         let scale = cfg.attn_scale();
         let swa = cfg.sliding_window;
+        let default_q6: u8 = if self.ranks[0].w.is_nvfp4 { 2 } else { 0 };
         let tp2_q6_mode: u8 = std::env::var("MGX_TP2_Q6")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
+            .unwrap_or(default_q6);
         let tp2_q4_mode: u8 = std::env::var("MGX_TP2_Q4")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -2474,14 +3037,24 @@ impl MgxEngine {
                 *idx += 1;
                 Ok(())
             };
+            let is_nv = rs.w.is_nvfp4;
+            let bf16_ptr = if is_nv && m <= 4 { rs.s.x_bf16.ptr } else { 0u64 };
             rec(&mut ei)?;
             rs.gpu.launch(rs.k.embed_norm_bf16, (m as u32, 1, 1), 256, 0, &[
                 Arg::P(rs.s.h.ptr), Arg::I(h as i32), Arg::F(cfg.rms_norm_eps),
             ])?;
-            rs.gpu.launch(rs.k.rmsnorm_quant_i8_g256, (m as u32, 1, 1), 256, 0, &[
-                Arg::P(rs.s.h.ptr), Arg::P(rs.w.layers[0].input_norm.ptr), Arg::P(rs.s.xq.ptr),
-                Arg::P(rs.s.x_scale.ptr), Arg::P(rs.s.x_gsum.ptr), Arg::I(h as i32), Arg::F(cfg.rms_norm_eps),
-            ])?;
+            if is_nv {
+                rs.gpu.launch(rs.k.rmsnorm_quant_nvfp4, (m as u32, 1, 1), 256, 0, &[
+                    Arg::P(rs.s.h.ptr), Arg::P(rs.w.layers[0].input_norm.ptr),
+                    Arg::P(rs.s.x_u8.ptr), Arg::P(rs.s.x_sf.ptr), Arg::P(bf16_ptr),
+                    Arg::I(h as i32), Arg::F(cfg.rms_norm_eps),
+                ])?;
+            } else {
+                rs.gpu.launch(rs.k.rmsnorm_quant_i8_g256, (m as u32, 1, 1), 256, 0, &[
+                    Arg::P(rs.s.h.ptr), Arg::P(rs.w.layers[0].input_norm.ptr), Arg::P(rs.s.xq.ptr),
+                    Arg::P(rs.s.x_scale.ptr), Arg::P(rs.s.x_gsum.ptr), Arg::I(h as i32), Arg::F(cfg.rms_norm_eps),
+                ])?;
+            }
             rec(&mut ei)?;
 
             let mut swa_idx = 0usize;
@@ -2490,7 +3063,7 @@ impl MgxEngine {
                 let lw = &rs.w.layers[l];
                 let is_sliding = cfg.is_sliding(l);
                 let theta = cfg.rope_theta(l);
-                Self::launch_fq4_linear(rs, &lw.qkvg, rs.s.qkvg.ptr, m)?;
+                Self::launch_linear(rs, &lw.qkvg, rs.s.qkvg.ptr, m)?;
                 rec(&mut ei)?; // 0: qkvg
                 let (kc, vc, ks, vs) = if is_sliding {
                     let i = swa_idx; swa_idx += 1;
@@ -2524,11 +3097,19 @@ impl MgxEngine {
                     ])?;
                 }
                 rec(&mut ei)?; // 2: attn_s1
-                rs.gpu.launch(rs.k.attn_merge_gate_quant_i8_g256, (m as u32, 1, 1), 512, 0, &[
-                    Arg::P(rs.s.part_o.ptr), Arg::P(rs.s.part_ml.ptr), Arg::P(rs.s.qkvg.ptr),
-                    Arg::P(rs.s.xq.ptr), Arg::P(rs.s.x_scale.ptr), Arg::P(rs.s.x_gsum.ptr),
-                    Arg::I(n_q as i32), Arg::I(n_kv as i32), Arg::I(layer_splits as i32),
-                ])?;
+                if is_nv {
+                    rs.gpu.launch(rs.k.attn_merge_gate_quant_nvfp4, (m as u32, 1, 1), 512, 0, &[
+                        Arg::P(rs.s.part_o.ptr), Arg::P(rs.s.part_ml.ptr), Arg::P(rs.s.qkvg.ptr),
+                        Arg::P(rs.s.x_u8.ptr), Arg::P(rs.s.x_sf.ptr), Arg::P(bf16_ptr),
+                        Arg::I(n_q as i32), Arg::I(n_kv as i32), Arg::I(layer_splits as i32),
+                    ])?;
+                } else {
+                    rs.gpu.launch(rs.k.attn_merge_gate_quant_i8_g256, (m as u32, 1, 1), 512, 0, &[
+                        Arg::P(rs.s.part_o.ptr), Arg::P(rs.s.part_ml.ptr), Arg::P(rs.s.qkvg.ptr),
+                        Arg::P(rs.s.xq.ptr), Arg::P(rs.s.x_scale.ptr), Arg::P(rs.s.x_gsum.ptr),
+                        Arg::I(n_q as i32), Arg::I(n_kv as i32), Arg::I(layer_splits as i32),
+                    ])?;
+                }
                 rec(&mut ei)?; // 3: attn_merge_q
                 let output = Self::launch_tp_projection(rs, &lw.o_proj, m, ex, attn_wc_mode, l * 2, flag_val, true)?;
                 rec(&mut ei)?; // 4: o_proj
@@ -2537,12 +3118,19 @@ impl MgxEngine {
                     cfg.post_norm_eps, cfg.rms_norm_eps, l * 2, flag_val, attn_wc_mode, output, false,
                 )?;
                 rec(&mut ei)?; // 5: tp2_attn_fused
-                Self::launch_fq4_linear(rs, &lw.mlp_gu, rs.s.mlp_gu.ptr, m)?;
+                Self::launch_linear(rs, &lw.mlp_gu, rs.s.mlp_gu.ptr, m)?;
                 rec(&mut ei)?; // 6: mlp_gu
-                rs.gpu.launch(rs.k.swiglu_quant_i8_g256, (m as u32, 1, 1), 512, 0, &[
-                    Arg::P(rs.s.mlp_gu.ptr), Arg::P(rs.s.xq.ptr), Arg::P(rs.s.x_scale.ptr),
-                    Arg::P(rs.s.x_gsum.ptr), Arg::I(i_loc as i32),
-                ])?;
+                if is_nv {
+                    rs.gpu.launch(rs.k.swiglu_quant_nvfp4, (m as u32, 1, 1), 512, 0, &[
+                        Arg::P(rs.s.mlp_gu.ptr), Arg::P(rs.s.x_u8.ptr), Arg::P(rs.s.x_sf.ptr),
+                        Arg::P(bf16_ptr), Arg::I(i_loc as i32),
+                    ])?;
+                } else {
+                    rs.gpu.launch(rs.k.swiglu_quant_i8_g256, (m as u32, 1, 1), 512, 0, &[
+                        Arg::P(rs.s.mlp_gu.ptr), Arg::P(rs.s.xq.ptr), Arg::P(rs.s.x_scale.ptr),
+                        Arg::P(rs.s.x_gsum.ptr), Arg::I(i_loc as i32),
+                    ])?;
+                }
                 rec(&mut ei)?; // 7: swiglu
                 let output = Self::launch_tp_projection(rs, &lw.mlp_dn, m, ex, mlp_wc_mode, l * 2 + 1, flag_val, true)?;
                 rec(&mut ei)?; // 8: mlp_dn
@@ -2558,7 +3146,43 @@ impl MgxEngine {
                 rec(&mut ei)?; // 9: tp2_mlp_fused
             }
             let lm_m = if m <= 32 { m } else { 1 };
-            if let Some(q2) = &rs.w.q2_head {
+            if let QuantMatrix::Nvfp4(nv) = &rs.w.lm_head {
+                if lm_m <= 4 {
+                    rs.gpu.launch(rs.k.lm_head_nvfp4_f32, ((nv.n as u32).div_ceil(8), lm_m as u32, 1), 128, 0, &[
+                        Arg::P(nv.w_u8.ptr), Arg::P(nv.w_sf.ptr), Arg::P(nv.tile_gscale.ptr),
+                        Arg::P(rs.s.x_bf16.ptr), Arg::P(rs.s.logits.ptr),
+                        Arg::I(nv.n as i32), Arg::I(nv.k as i32),
+                        Arg::F(cfg.output_multiplier), Arg::F(cfg.final_logit_softcapping),
+                    ])?;
+                    rec(&mut ei)?;
+                    rs.gpu.launch(rs.k.topk64_stage1, (64, lm_m as u32, 1), 256, 0, &[
+                        Arg::P(rs.s.logits.ptr), Arg::P(rs.s.tk_part_val.ptr), Arg::P(rs.s.tk_part_id.ptr),
+                        Arg::I(nv.n as i32), Arg::I(rs.w.vocab_offset as i32),
+                    ])?;
+                    rs.gpu.launch(rs.k.topk64_stage2, (lm_m as u32, 1, 1), 256, 0, &[
+                        Arg::P(rs.s.tk_part_val.ptr), Arg::P(rs.s.tk_part_id.ptr),
+                        Arg::P(rs.s.tk_val.ptr), Arg::P(rs.s.tk_id.ptr),
+                        Arg::I(64 * 16), Arg::I(TOPK_EXCHANGE as i32),
+                    ])?;
+                } else {
+                    let lm_ctas = rs.gpu.lm_head_ctas();
+                    let kern = if lm_m > 16 { rs.k.lm_head_nvfp4_mma_bm32_bn64_topk } else { rs.k.lm_head_nvfp4_mma_bn64_topk };
+                    rs.gpu.launch(kern, (lm_ctas as u32, 1, 1), 128, 0, &[
+                        Arg::P(nv.w_u8.ptr), Arg::P(nv.w_sf_tm.ptr), Arg::P(nv.tile_gscale.ptr),
+                        Arg::P(rs.s.x_u8.ptr), Arg::P(rs.s.x_sf.ptr),
+                        Arg::P(rs.s.tk_part_val.ptr), Arg::P(rs.s.tk_part_id.ptr),
+                        Arg::I(lm_m as i32), Arg::I(nv.n as i32), Arg::I(nv.k as i32),
+                        Arg::I(rs.w.vocab_offset as i32), Arg::F(cfg.output_multiplier), Arg::F(cfg.final_logit_softcapping),
+                    ])?;
+                    rec(&mut ei)?;
+                    rs.gpu.launch(rs.k.topk64_stage2, (lm_m as u32, 1, 1), 256, 0, &[
+                        Arg::P(rs.s.tk_part_val.ptr), Arg::P(rs.s.tk_part_id.ptr),
+                        Arg::P(rs.s.tk_val.ptr), Arg::P(rs.s.tk_id.ptr),
+                        Arg::I((lm_ctas * 4) as i32), Arg::I(TOPK_EXCHANGE as i32),
+                    ])?;
+                }
+            } else if let Some(q2) = &rs.w.q2_head {
+                let lm_fq = rs.w.lm_head.as_fq4();
                 rs.gpu.launch(rs.k.q2_prep_x_gsum32, (lm_m as u32, 1, 1), 256, 0, &[
                     Arg::P(rs.s.xq.ptr), Arg::P(rs.s.q2_gsum32.ptr), Arg::I(q2.k as i32),
                 ])?;
@@ -2569,25 +3193,26 @@ impl MgxEngine {
                 ])?;
                 rec(&mut ei)?;
                 rs.gpu.launch(rs.k.lm_head_fq4_rescore_top128, (lm_m as u32, 1, 1), 256, 0, &[
-                    Arg::P(rs.w.lm_head.qw.ptr), Arg::P(rs.w.lm_head.sc_off.ptr), Arg::P(rs.s.xq.ptr),
+                    Arg::P(lm_fq.qw.ptr), Arg::P(lm_fq.sc_off.ptr), Arg::P(rs.s.xq.ptr),
                     Arg::P(rs.s.x_scale.ptr), Arg::P(rs.s.x_gsum.ptr),
                     Arg::P(rs.s.q2_cand_val.ptr), Arg::P(rs.s.q2_cand_id.ptr),
                     Arg::P(rs.s.tk_val.ptr), Arg::P(rs.s.tk_id.ptr),
-                    Arg::I((Q2_SCREEN_CTAS * 2) as i32), Arg::I(rs.w.lm_head.k as i32),
+                    Arg::I((Q2_SCREEN_CTAS * 2) as i32), Arg::I(lm_fq.k as i32),
                     Arg::I(rs.w.vocab_offset as i32), Arg::I(TOPK_EXCHANGE as i32),
                     Arg::F(cfg.output_multiplier), Arg::F(cfg.final_logit_softcapping),
                 ])?;
             } else if lm_m <= 4 {
-                rs.gpu.launch(rs.k.lm_head_fq4_i8_f32, ((rs.w.lm_head.n as u32).div_ceil(8), lm_m as u32, 1), 128, 0, &[
-                    Arg::P(rs.w.lm_head.qw.ptr), Arg::P(rs.w.lm_head.sc_off.ptr), Arg::P(rs.s.xq.ptr),
+                let lm_fq = rs.w.lm_head.as_fq4();
+                rs.gpu.launch(rs.k.lm_head_fq4_i8_f32, ((lm_fq.n as u32).div_ceil(8), lm_m as u32, 1), 128, 0, &[
+                    Arg::P(lm_fq.qw.ptr), Arg::P(lm_fq.sc_off.ptr), Arg::P(rs.s.xq.ptr),
                     Arg::P(rs.s.x_scale.ptr), Arg::P(rs.s.x_gsum.ptr), Arg::P(rs.s.logits.ptr),
-                    Arg::I(rs.w.lm_head.n as i32), Arg::I(rs.w.lm_head.k as i32),
+                    Arg::I(lm_fq.n as i32), Arg::I(lm_fq.k as i32),
                     Arg::F(cfg.output_multiplier), Arg::F(cfg.final_logit_softcapping),
                 ])?;
                 rec(&mut ei)?;
                 rs.gpu.launch(rs.k.topk64_stage1, (64, lm_m as u32, 1), 256, 0, &[
                     Arg::P(rs.s.logits.ptr), Arg::P(rs.s.tk_part_val.ptr), Arg::P(rs.s.tk_part_id.ptr),
-                    Arg::I(rs.w.lm_head.n as i32), Arg::I(rs.w.vocab_offset as i32),
+                    Arg::I(lm_fq.n as i32), Arg::I(rs.w.vocab_offset as i32),
                 ])?;
                 rs.gpu.launch(rs.k.topk64_stage2, (lm_m as u32, 1, 1), 256, 0, &[
                     Arg::P(rs.s.tk_part_val.ptr), Arg::P(rs.s.tk_part_id.ptr),
@@ -2595,24 +3220,16 @@ impl MgxEngine {
                     Arg::I(64 * 16), Arg::I(TOPK_EXCHANGE as i32),
                 ])?;
             } else {
+                let lm_fq = rs.w.lm_head.as_fq4();
                 let lm_ctas = rs.gpu.lm_head_ctas();
-                if lm_m > 16 {
-                    rs.gpu.launch(rs.k.lm_head_fq4_i8_mma_bm32_bn64_topk, (lm_ctas as u32, 1, 1), 128, 0, &[
-                        Arg::P(rs.w.lm_head.qw.ptr), Arg::P(rs.w.lm_head.sc_off_gm.ptr),
-                        Arg::P(rs.s.xq.ptr), Arg::P(rs.s.x_scale.ptr), Arg::P(rs.s.x_gsum.ptr),
-                        Arg::P(rs.s.tk_part_val.ptr), Arg::P(rs.s.tk_part_id.ptr),
-                        Arg::I(lm_m as i32), Arg::I(rs.w.lm_head.n as i32), Arg::I(rs.w.lm_head.k as i32),
-                        Arg::I(rs.w.vocab_offset as i32), Arg::F(cfg.output_multiplier), Arg::F(cfg.final_logit_softcapping),
-                    ])?;
-                } else {
-                    rs.gpu.launch(rs.k.lm_head_fq4_i8_mma_bn64_topk, (lm_ctas as u32, 1, 1), 128, 0, &[
-                        Arg::P(rs.w.lm_head.qw.ptr), Arg::P(rs.w.lm_head.sc_off_gm.ptr),
-                        Arg::P(rs.s.xq.ptr), Arg::P(rs.s.x_scale.ptr), Arg::P(rs.s.x_gsum.ptr),
-                        Arg::P(rs.s.tk_part_val.ptr), Arg::P(rs.s.tk_part_id.ptr),
-                        Arg::I(lm_m as i32), Arg::I(rs.w.lm_head.n as i32), Arg::I(rs.w.lm_head.k as i32),
-                        Arg::I(rs.w.vocab_offset as i32), Arg::F(cfg.output_multiplier), Arg::F(cfg.final_logit_softcapping),
-                    ])?;
-                }
+                let kern = if lm_m > 16 { rs.k.lm_head_fq4_i8_mma_bm32_bn64_topk } else { rs.k.lm_head_fq4_i8_mma_bn64_topk };
+                rs.gpu.launch(kern, (lm_ctas as u32, 1, 1), 128, 0, &[
+                    Arg::P(lm_fq.qw.ptr), Arg::P(lm_fq.sc_off_gm.ptr),
+                    Arg::P(rs.s.xq.ptr), Arg::P(rs.s.x_scale.ptr), Arg::P(rs.s.x_gsum.ptr),
+                    Arg::P(rs.s.tk_part_val.ptr), Arg::P(rs.s.tk_part_id.ptr),
+                    Arg::I(lm_m as i32), Arg::I(lm_fq.n as i32), Arg::I(lm_fq.k as i32),
+                    Arg::I(rs.w.vocab_offset as i32), Arg::F(cfg.output_multiplier), Arg::F(cfg.final_logit_softcapping),
+                ])?;
                 rec(&mut ei)?;
                 rs.gpu.launch(rs.k.topk64_stage2, (lm_m as u32, 1, 1), 256, 0, &[
                     Arg::P(rs.s.tk_part_val.ptr), Arg::P(rs.s.tk_part_id.ptr),

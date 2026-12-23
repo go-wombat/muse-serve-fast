@@ -12,13 +12,19 @@
 //!   Markov walk, Verify-16 Tree, and Zero Entropy Speculation (ZE / MZE)!
 
 use anyhow::{bail, Result};
-use mgx_core::{DType, HostEmbedTable, MgxFile};
+use mgx_core::{DType, GgufFile, HostEmbedTable, MgxFile};
 use serde::Deserialize;
 
 use crate::gpu::{Arg, Buf, Event, Gpu, GraphExec, HostBuf, Kernel};
-use crate::handoff::{Tp2Exchange, SLOT_SC_OFFSET, SYNC_SLOT_DF_MLP, SYNC_SLOT_DF_TOPK, SYNC_SLOT_DF_XQ};
+use crate::handoff::{
+    Tp2Exchange, DF_NVFP4_SF_OFFSET, SLOT_SC_OFFSET, SYNC_SLOT_DF_MLP, SYNC_SLOT_DF_TOPK, SYNC_SLOT_DF_XQ,
+};
 use crate::model::{MAX_CHUNK_M, SWA_RING_CAP};
-use crate::weights::{load_f32_buf, quantize_bf16_to_fq4, repack_fq4_slice, upload_fq4, Fq4Matrix, Q2LmHead, Q2_SCREEN_CTAS};
+use crate::weights::{
+    load_bf16_buf_gguf, load_f32_as_bf16_buf_gguf, load_f32_buf, load_f32_buf_gguf,
+    quantize_bf16_to_fq4, quantize_bf16_to_nvfp4, repack_fq4_slice, repack_nvfp4_slice, upload_fq4,
+    upload_nvfp4, Q2LmHead, QuantMatrix, Q2_SCREEN_CTAS,
+};
 
 pub const DFLASH_BLOCK_SIZE: usize = 16;
 pub const DFLASH_NUM_SLOTS: usize = 15;
@@ -138,6 +144,21 @@ struct DFlashKernels {
     dflash_attn_merge_quant_i8_g256: Kernel,
     dflash_merge_two_halves_top16: Kernel,
     dflash_selector_scores: Kernel,
+    // Blackwell sm_120a NVFP4 kernels
+    quant_bf16_to_nvfp4: Kernel,
+    rmsnorm_quant_nvfp4: Kernel,
+    swiglu_quant_nvfp4: Kernel,
+    gemv_nvfp4_bf16: Kernel,
+    gemm_nvfp4_mma_m16_bn64: Kernel,
+    gemm_nvfp4_mma_m16_bn64_f32: Kernel,
+    gemm_nvfp4_mma_m32_bn64: Kernel,
+    gemm_nvfp4_mma_m64_bn64: Kernel,
+    lm_head_nvfp4_mma_bn64_topk: Kernel,
+    tp2_publish_df_nvfp4_wc: Kernel,
+    dflash_rmsnorm_bf16_nvfp4: Kernel,
+    dflash_conv_prepare_quant_nvfp4: Kernel,
+    dflash_conv_finish_add_rmsnorm_nvfp4: Kernel,
+    dflash_attn_merge_quant_nvfp4: Kernel,
 }
 
 impl DFlashKernels {
@@ -169,6 +190,20 @@ impl DFlashKernels {
             dflash_attn_merge_quant_i8_g256: gpu.kernel("dflash_attn_merge_quant_i8_g256")?,
             dflash_merge_two_halves_top16: gpu.kernel("dflash_merge_two_halves_top16")?,
             dflash_selector_scores: gpu.kernel("dflash_selector_scores")?,
+            quant_bf16_to_nvfp4: gpu.kernel("quant_bf16_to_nvfp4")?,
+            rmsnorm_quant_nvfp4: gpu.kernel("rmsnorm_quant_nvfp4")?,
+            swiglu_quant_nvfp4: gpu.kernel("swiglu_quant_nvfp4")?,
+            gemv_nvfp4_bf16: gpu.kernel("gemv_nvfp4_bf16")?,
+            gemm_nvfp4_mma_m16_bn64: gpu.kernel("gemm_nvfp4_mma_m16_bn64")?,
+            gemm_nvfp4_mma_m16_bn64_f32: gpu.kernel("gemm_nvfp4_mma_m16_bn64_f32")?,
+            gemm_nvfp4_mma_m32_bn64: gpu.kernel("gemm_nvfp4_mma_m32_bn64")?,
+            gemm_nvfp4_mma_m64_bn64: gpu.kernel("gemm_nvfp4_mma_m64_bn64")?,
+            lm_head_nvfp4_mma_bn64_topk: gpu.kernel("lm_head_nvfp4_mma_bn64_topk")?,
+            tp2_publish_df_nvfp4_wc: gpu.kernel("tp2_publish_df_nvfp4_wc")?,
+            dflash_rmsnorm_bf16_nvfp4: gpu.kernel("dflash_rmsnorm_bf16_nvfp4")?,
+            dflash_conv_prepare_quant_nvfp4: gpu.kernel("dflash_conv_prepare_quant_nvfp4")?,
+            dflash_conv_finish_add_rmsnorm_nvfp4: gpu.kernel("dflash_conv_finish_add_rmsnorm_nvfp4")?,
+            dflash_attn_merge_quant_nvfp4: gpu.kernel("dflash_attn_merge_quant_nvfp4")?,
         })
     }
 }
@@ -183,6 +218,12 @@ struct DFlashG1Kernels {
     lm_head_fq4_rescore_top128: Kernel,
     lm_head_fq4_i8_mma_bn64_topk: Kernel,
     topk64_stage2: Kernel,
+    // Blackwell sm_120a NVFP4 kernels
+    tp2_pull_df_nvfp4_to_vram: Kernel,
+    gemm_nvfp4_mma_m16_bn64: Kernel,
+    gemm_nvfp4_mma_m16_bn64_q8: Kernel,
+    swiglu_quant_nvfp4: Kernel,
+    lm_head_nvfp4_mma_bn64_topk: Kernel,
 }
 
 impl DFlashG1Kernels {
@@ -197,6 +238,11 @@ impl DFlashG1Kernels {
             lm_head_fq4_rescore_top128: gpu.kernel("lm_head_fq4_rescore_top128")?,
             lm_head_fq4_i8_mma_bn64_topk: gpu.kernel("lm_head_fq4_i8_mma_bn64_topk")?,
             topk64_stage2: gpu.kernel("topk64_stage2")?,
+            tp2_pull_df_nvfp4_to_vram: gpu.kernel("tp2_pull_df_nvfp4_to_vram")?,
+            gemm_nvfp4_mma_m16_bn64: gpu.kernel("gemm_nvfp4_mma_m16_bn64")?,
+            gemm_nvfp4_mma_m16_bn64_q8: gpu.kernel("gemm_nvfp4_mma_m16_bn64_q8")?,
+            swiglu_quant_nvfp4: gpu.kernel("swiglu_quant_nvfp4")?,
+            lm_head_nvfp4_mma_bn64_topk: gpu.kernel("lm_head_nvfp4_mma_bn64_topk")?,
         })
     }
 }
@@ -207,18 +253,19 @@ struct DFlashLayer {
     q_norm: Buf,
     k_norm: Buf,
     attn_base: Buf,  // [2, 2, H] bf16
-    attn_kproj: Option<Buf>,         // [1664, H] bf16 (fallback when MGX_DF_KPROJ_FQ4=0)
-    attn_kproj_fq4: Option<Fq4Matrix>, // [1664, H] FRAC_Q4_G256 (4x smaller & faster!)
+    attn_kproj: Option<Buf>,          // [1664, H] bf16 (fallback when MGX_DF_KPROJ_FQ4=0)
+    attn_kproj_q: Option<QuantMatrix>, // [1664, H] FQ4 or NVFP4 (4x smaller & faster!)
     mlp_base: Buf,   // [2, 2, H] bf16
-    mlp_kproj: Option<Buf>,          // [1664, H] bf16
-    mlp_kproj_fq4: Option<Fq4Matrix>,// [1664, H] FRAC_Q4_G256
-    qkv_proj: Fq4Matrix,
-    kv_sc_off_gm: Buf, // [H/256, 2*KV] half2 group-major slice for context K/V commit!
-    o_proj: Fq4Matrix,
-    mlp_gu: Fq4Matrix,
-    peer_gu: Option<Fq4Matrix>,
-    mlp_dn: Fq4Matrix,
-    peer_dn: Option<Fq4Matrix>,
+    mlp_kproj: Option<Buf>,           // [1664, H] bf16
+    mlp_kproj_q: Option<QuantMatrix>, // [1664, H] FQ4 or NVFP4
+    qkv_proj: QuantMatrix,
+    kv_sc_off_gm: Option<Buf>, // [H/256, 2*KV] half2 group-major slice for FQ4 context K/V commit
+    kv_w_sf_tm: Option<Buf>,   // [H/256, 2*KV, 16] u8 K-tile-major slice for NVFP4 context K/V commit
+    o_proj: QuantMatrix,
+    mlp_gu: QuantMatrix,
+    peer_gu: Option<QuantMatrix>,
+    mlp_dn: QuantMatrix,
+    peer_dn: Option<QuantMatrix>,
     k_ring: Buf, // [SWA_RING_CAP, 8, 128] fp16
     v_ring: Buf, // [SWA_RING_CAP, 8, 128] fp16
 }
@@ -226,9 +273,10 @@ struct DFlashLayer {
 pub struct DFlash2Engine {
     pub cfg: DFlash2Config,
     pub vram_bytes: usize,
+    pub is_nvfp4: bool,
     k: DFlashKernels,
     k_g1: Option<DFlashG1Kernels>,
-    fc: Fq4Matrix,
+    fc: QuantMatrix,
     hidden_norm: Buf,
     norm: Buf,
     sel_hproj: Buf, // [256, H] bf16
@@ -246,6 +294,9 @@ pub struct DFlash2Engine {
     ctx_xq: Buf,
     ctx_x_scale: Buf,
     ctx_x_gsum: Buf,
+    ctx_x_u8: Buf,
+    ctx_x_sf: Buf,
+    ctx_x_bf16: Buf,
     ctx_h: Buf,
     ctx_kv: Buf,
     // Scratch buffers for 16-token draft block on GPU0
@@ -254,6 +305,8 @@ pub struct DFlash2Engine {
     xq: Buf,        // [16, max(H, I)] i8
     x_scale: Buf,   // [16] f32
     x_gsum: Buf,    // [16, max(H, I)/256] f32
+    x_u8: Buf,      // [16, max(H, I)/2] u8 (NVFP4)
+    x_sf: Buf,      // [16, max(H, I)/16] u8 (NVFP4)
     res: Buf,       // [16, H] bf16
     x_norm: Buf,    // [16, H] bf16
     conv_coeff: Buf,// [16, 1664] f32
@@ -269,8 +322,10 @@ pub struct DFlash2Engine {
     g1_dn_xq: Option<Buf>,
     g1_dn_x_scale: Option<Buf>,
     g1_dn_x_gsum: Option<Buf>,
+    g1_dn_x_u8: Option<Buf>,
+    g1_dn_x_sf: Option<Buf>,
     g1_sub_out: Option<Buf>,
-    use_fq4_kproj: bool,
+    use_q_kproj: bool,
     // Q2 proxy scratch + fallback FQ4 logits on GPU0
     q2_gsum32: Buf,
     q2_cand_val: Buf,
@@ -286,10 +341,12 @@ pub struct DFlash2Engine {
     // Pinned host output buffers populated via async D2H inside the draft CUDA graph!
     host_cand_i: HostBuf, // [15, 16] i32
     host_scores: HostBuf, // [15, 16, 16] f32
-    // GPU1 VRAM staging + Q2/FQ4 scratch for 2-GPU split draft lm_head (zero PCIe thrashing!)
+    // GPU1 VRAM staging + Q2/FQ4/NVFP4 scratch for 2-GPU split draft lm_head (zero PCIe thrashing!)
     g1_xq: Option<Buf>,
     g1_x_scale: Option<Buf>,
     g1_x_gsum: Option<Buf>,
+    g1_x_u8: Option<Buf>,
+    g1_x_sf: Option<Buf>,
     g1_q2_gsum32: Option<Buf>,
     g1_q2_cand_val: Option<Buf>,
     g1_q2_cand_id: Option<Buf>,
@@ -298,7 +355,7 @@ pub struct DFlash2Engine {
     // Captured Dual-GPU CUDA Graphs for the full draft step!
     draft_graph_g0: Option<GraphExec>,
     draft_graph_g1: Option<GraphExec>,
-    // Wave-4 Host Ring Log: stores quantized/BF16 `ctx_h` per position for instant multi-turn ring restore!
+    // Wave-4 Host Ring Log: stores BF16 `ctx_h` per position for instant multi-turn ring restore!
     pub ring_log_ctx_h: Vec<u16>, // [pos * H] BF16 (compact ring history for >512 rollback restore)
     pub ring_log_len: usize,
 }
@@ -336,7 +393,7 @@ impl DFlash2Engine {
             .clamp(16, n_grp_i - 16);
         let peer_i = if gpu1.is_some() { peer_groups * 256 } else { 0 };
         let local_i = i_full - peer_i;
-        let use_fq4_kproj = std::env::var("MGX_DF_KPROJ_FQ4")
+        let use_q_kproj = std::env::var("MGX_DF_KPROJ_FQ4")
             .map(|v| v != "0")
             .unwrap_or(true);
         let kproj_out = 4 * (h / 16);
@@ -347,7 +404,7 @@ impl DFlash2Engine {
 
         gpu0.bind();
         let (qw_fc, so_fc) = repack_fq4_slice(draft_mgx, "fc.weight", 0, h, 0, 5 * h)?;
-        let fc = upload_fq4(gpu0, &qw_fc, &so_fc, h, 5 * h)?;
+        let fc = QuantMatrix::Fq4(upload_fq4(gpu0, &qw_fc, &so_fc, h, 5 * h)?);
         let hidden_norm = load_f32_buf(gpu0, draft_mgx, "hidden_norm.weight")?;
         let norm = load_f32_buf(gpu0, draft_mgx, "norm.weight")?;
         let sel_hproj = load_bf16_buf(gpu0, draft_mgx, "candidate_selector.hidden_projection.weight")?;
@@ -361,8 +418,7 @@ impl DFlash2Engine {
         let anchor_emb_dev = gpu0.alloc_zeroed(h * 2)?;
         let host_anchor_emb = HostBuf::new(h * 2, false)?;
 
-        let mut vram_bytes = fc.qw.bytes
-            + fc.sc_off.bytes
+        let mut vram_bytes = fc.vram_bytes()
             + hidden_norm.bytes
             + norm.bytes
             + sel_hproj.bytes
@@ -379,22 +435,22 @@ impl DFlash2Engine {
             let q_norm = load_f32_buf(gpu0, draft_mgx, &format!("{lp}.self_attn.q_norm.weight"))?;
             let k_norm = load_f32_buf(gpu0, draft_mgx, &format!("{lp}.self_attn.k_norm.weight"))?;
             let attn_base = load_bf16_buf(gpu0, draft_mgx, &format!("{lp}.attention_conv.base_kernel"))?;
-            let (attn_kproj, attn_kproj_fq4) = if use_fq4_kproj {
+            let (attn_kproj, attn_kproj_q) = if use_q_kproj {
                 let (meta, raw) = draft_mgx.tensor(&format!("{lp}.attention_conv.kernel_projection.weight"))?;
                 if meta.dtype != DType::BF16 {
                     bail!("{lp}.attention_conv.kernel_projection.weight: expected BF16, got {:?}", meta.dtype);
                 }
-                (None, Some(quantize_bf16_to_fq4(gpu0, raw, kproj_out, h)?))
+                (None, Some(QuantMatrix::Fq4(quantize_bf16_to_fq4(gpu0, raw, kproj_out, h)?)))
             } else {
                 (Some(load_bf16_buf(gpu0, draft_mgx, &format!("{lp}.attention_conv.kernel_projection.weight"))?), None)
             };
             let mlp_base = load_bf16_buf(gpu0, draft_mgx, &format!("{lp}.mlp_conv.base_kernel"))?;
-            let (mlp_kproj, mlp_kproj_fq4) = if use_fq4_kproj {
+            let (mlp_kproj, mlp_kproj_q) = if use_q_kproj {
                 let (meta, raw) = draft_mgx.tensor(&format!("{lp}.mlp_conv.kernel_projection.weight"))?;
                 if meta.dtype != DType::BF16 {
                     bail!("{lp}.mlp_conv.kernel_projection.weight: expected BF16, got {:?}", meta.dtype);
                 }
-                (None, Some(quantize_bf16_to_fq4(gpu0, raw, kproj_out, h)?))
+                (None, Some(QuantMatrix::Fq4(quantize_bf16_to_fq4(gpu0, raw, kproj_out, h)?)))
             } else {
                 (Some(load_bf16_buf(gpu0, draft_mgx, &format!("{lp}.mlp_conv.kernel_projection.weight"))?), None)
             };
@@ -410,7 +466,7 @@ impl DFlash2Engine {
             so_qkv.extend_from_slice(&so_q);
             so_qkv.extend_from_slice(&so_k);
             so_qkv.extend_from_slice(&so_v);
-            let qkv_proj = upload_fq4(gpu0, &qw_qkv, &so_qkv, q_full + 2 * kv_full, h)?;
+            let qkv_proj = QuantMatrix::Fq4(upload_fq4(gpu0, &qw_qkv, &so_qkv, q_full + 2 * kv_full, h)?);
             let n_grp_h = h / 256;
             let kv_n = 2 * kv_full;
             let mut kv_so_gm_host = vec![0u32; n_grp_h * kv_n];
@@ -419,18 +475,18 @@ impl DFlash2Engine {
                     kv_so_gm_host[g * kv_n + r] = so_qkv[(q_full + r) * n_grp_h + g];
                 }
             }
-            let kv_sc_off_gm = gpu0.upload(&kv_so_gm_host)?;
+            let kv_sc_off_gm = Some(gpu0.upload(&kv_so_gm_host)?);
 
             let (qw_o, so_o) = repack_fq4_slice(draft_mgx, &format!("{lp}.self_attn.o_proj.weight"), 0, h, 0, q_full)?;
-            let o_proj = upload_fq4(gpu0, &qw_o, &so_o, h, q_full)?;
+            let o_proj = QuantMatrix::Fq4(upload_fq4(gpu0, &qw_o, &so_o, h, q_full)?);
 
-            let upload_gu = |gpu: &Gpu, start, rows| -> Result<Fq4Matrix> {
+            let upload_gu = |gpu: &Gpu, start, rows| -> Result<QuantMatrix> {
                 gpu.bind();
                 let (mut qw, mut so) = repack_fq4_slice(draft_mgx, &format!("{lp}.mlp.gate_proj.weight"), start, rows, 0, h)?;
                 let (wu, su) = repack_fq4_slice(draft_mgx, &format!("{lp}.mlp.up_proj.weight"), start, rows, 0, h)?;
                 qw.extend_from_slice(&wu);
                 so.extend_from_slice(&su);
-                upload_fq4(gpu, &qw, &so, 2 * rows, h)
+                Ok(QuantMatrix::Fq4(upload_fq4(gpu, &qw, &so, 2 * rows, h)?))
             };
             let peer_gu = gpu1.map(|gpu| upload_gu(gpu, local_i, peer_i)).transpose()?;
             let mlp_gu = upload_gu(gpu0, 0, local_i)?;
@@ -438,25 +494,22 @@ impl DFlash2Engine {
             let peer_dn = gpu1.map(|gpu| {
                 gpu.bind();
                 let (qw_dn, so_dn) = repack_fq4_slice(draft_mgx, &format!("{lp}.mlp.down_proj.weight"), 0, h, local_i, peer_i)?;
-                upload_fq4(gpu, &qw_dn, &so_dn, h, peer_i)
+                Ok::<_, anyhow::Error>(QuantMatrix::Fq4(upload_fq4(gpu, &qw_dn, &so_dn, h, peer_i)?))
             }).transpose()?;
             gpu0.bind();
             let (qw_dn, so_dn) = repack_fq4_slice(draft_mgx, &format!("{lp}.mlp.down_proj.weight"), 0, h, 0, local_i)?;
-            let mlp_dn = upload_fq4(gpu0, &qw_dn, &so_dn, h, local_i)?;
+            let mlp_dn = QuantMatrix::Fq4(upload_fq4(gpu0, &qw_dn, &so_dn, h, local_i)?);
 
             let k_ring = gpu0.alloc_zeroed(ring_bytes)?;
             let v_ring = gpu0.alloc_zeroed(ring_bytes)?;
 
             let kp_bytes = attn_kproj.as_ref().map(|b| b.bytes).unwrap_or(0)
-                + attn_kproj_fq4.as_ref().map(|m| m.qw.bytes + m.sc_off.bytes + m.sc_off_gm.bytes).unwrap_or(0)
+                + attn_kproj_q.as_ref().map(|m| m.vram_bytes()).unwrap_or(0)
                 + mlp_kproj.as_ref().map(|b| b.bytes).unwrap_or(0)
-                + mlp_kproj_fq4.as_ref().map(|m| m.qw.bytes + m.sc_off.bytes + m.sc_off_gm.bytes).unwrap_or(0);
+                + mlp_kproj_q.as_ref().map(|m| m.vram_bytes()).unwrap_or(0);
             vram_bytes += in_norm.bytes + post_norm.bytes + q_norm.bytes + k_norm.bytes
                 + attn_base.bytes + mlp_base.bytes + kp_bytes
-                + qkv_proj.qw.bytes + qkv_proj.sc_off.bytes
-                + o_proj.qw.bytes + o_proj.sc_off.bytes
-                + mlp_gu.qw.bytes + mlp_gu.sc_off.bytes
-                + mlp_dn.qw.bytes + mlp_dn.sc_off.bytes
+                + qkv_proj.vram_bytes() + o_proj.vram_bytes() + mlp_gu.vram_bytes() + mlp_dn.vram_bytes()
                 + k_ring.bytes + v_ring.bytes;
 
             layers.push(DFlashLayer {
@@ -466,12 +519,13 @@ impl DFlash2Engine {
                 k_norm,
                 attn_base,
                 attn_kproj,
-                attn_kproj_fq4,
+                attn_kproj_q,
                 mlp_base,
                 mlp_kproj,
-                mlp_kproj_fq4,
+                mlp_kproj_q,
                 qkv_proj,
                 kv_sc_off_gm,
+                kv_w_sf_tm: None,
                 o_proj,
                 mlp_gu,
                 peer_gu,
@@ -523,6 +577,7 @@ impl DFlash2Engine {
         let s = Self {
             cfg,
             vram_bytes,
+            is_nvfp4: false,
             k,
             k_g1,
             fc,
@@ -540,6 +595,9 @@ impl DFlash2Engine {
             ctx_xq: gpu0.alloc_zeroed(MAX_CHUNK_M * 5 * h)?,
             ctx_x_scale: gpu0.alloc_zeroed(MAX_CHUNK_M * 4)?,
             ctx_x_gsum: gpu0.alloc_zeroed(MAX_CHUNK_M * (5 * h / 256) * 4)?,
+            ctx_x_u8: Buf::empty(gpu0.ctx),
+            ctx_x_sf: Buf::empty(gpu0.ctx),
+            ctx_x_bf16: Buf::empty(gpu0.ctx),
             ctx_h: gpu0.alloc_zeroed(MAX_CHUNK_M * h * 2)?,
             ctx_kv: gpu0.alloc_zeroed(MAX_CHUNK_M * 2 * kv_full * 2)?,
             pos_dev: gpu0.alloc_zeroed(4)?,
@@ -547,6 +605,8 @@ impl DFlash2Engine {
             xq: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * max_blk_k)?,
             x_scale: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * 4)?,
             x_gsum: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * (max_blk_k / 256) * 4)?,
+            x_u8: Buf::empty(gpu0.ctx),
+            x_sf: Buf::empty(gpu0.ctx),
             res: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * h * 2)?,
             x_norm: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * h * 2)?,
             conv_coeff: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * 4 * ng_conv * 4)?,
@@ -562,8 +622,10 @@ impl DFlash2Engine {
             g1_dn_xq,
             g1_dn_x_scale,
             g1_dn_x_gsum,
+            g1_dn_x_u8: None,
+            g1_dn_x_sf: None,
             g1_sub_out,
-            use_fq4_kproj,
+            use_q_kproj,
             q2_gsum32: gpu0.alloc_zeroed(DFLASH_NUM_SLOTS * (h / 32) * 4)?,
             q2_cand_val: gpu0.alloc_zeroed(DFLASH_NUM_SLOTS * Q2_SCREEN_CTAS * 2 * 4)?,
             q2_cand_id: gpu0.alloc_zeroed(DFLASH_NUM_SLOTS * Q2_SCREEN_CTAS * 2 * 4)?,
@@ -580,6 +642,8 @@ impl DFlash2Engine {
             g1_xq,
             g1_x_scale,
             g1_x_gsum,
+            g1_x_u8: None,
+            g1_x_sf: None,
             g1_q2_gsum32,
             g1_q2_cand_val,
             g1_q2_cand_id,
@@ -591,14 +655,411 @@ impl DFlash2Engine {
             ring_log_len: 0,
         };
         let head_mode = if std::env::var("MGX_Q2_HEAD").ok().as_deref() == Some("1") { "Q2" } else { "FQ4" };
-        let kp_mode = if s.use_fq4_kproj { "FQ4 kproj" } else { "BF16 kproj" };
+        let kp_mode = if s.use_q_kproj { "FQ4 kproj" } else { "BF16 kproj" };
         eprintln!(
-            "[mgx] DFlash-2 drafter loaded: {:.2} GB GPU0 VRAM (TC split-KV attn + 50/50 TP2 MLP + {} + 2-GPU {} split lm_head)",
+            "[mgx] DFlash-2 drafter loaded: {:.2} GB GPU0 VRAM (TC split-KV attn + TP2 MLP + {} + 2-GPU {} split lm_head)",
             s.vram_bytes as f64 / 1e9,
             kp_mode,
             head_mode
         );
         Ok(s)
+    }
+
+    /// Load native Blackwell `sm_120a` W4A4 NVFP4 DFlash-2 drafter directly from `dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf`!
+    pub fn load_gguf(
+        gpu0: &Gpu,
+        gpu1: Option<&Gpu>,
+        embed: &HostEmbedTable,
+        draft_gf: &GgufFile,
+        _tp_size: usize,
+    ) -> Result<Self> {
+        let gcfg = draft_gf.dflash2_config()?;
+        let cfg = DFlash2Config {
+            hidden_size: gcfg.hidden_size,
+            intermediate_size: gcfg.intermediate_size,
+            num_hidden_layers: gcfg.num_hidden_layers,
+            num_attention_heads: gcfg.num_attention_heads,
+            num_key_value_heads: gcfg.num_key_value_heads,
+            head_dim: gcfg.head_dim,
+            rms_norm_eps: gcfg.rms_norm_eps,
+            vocab_size: gcfg.vocab_size,
+            sliding_window: gcfg.sliding_window,
+        };
+        let h = cfg.hidden_size;
+        let i_full = cfg.intermediate_size;
+        let q_full = cfg.num_attention_heads * cfg.head_dim;
+        let kv_full = cfg.num_key_value_heads * cfg.head_dim;
+        let k = DFlashKernels::load(gpu0)?;
+        let n_grp_i = i_full / 256;
+        let peer_groups = std::env::var("MGX_DF_PEER_GROUPS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(35)
+            .clamp(16, n_grp_i - 16);
+        let peer_i = if gpu1.is_some() { peer_groups * 256 } else { 0 };
+        let local_i = i_full - peer_i;
+        let use_q_kproj = std::env::var("MGX_DF_KPROJ_FQ4")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        let kproj_out = 4 * (h / 16);
+        let k_g1 = match gpu1 {
+            Some(g1) => Some(DFlashG1Kernels::load(g1)?),
+            None => None,
+        };
+
+        gpu0.bind();
+        let (w_fc, s_fc, g_fc) = repack_nvfp4_slice(draft_gf, "fc.weight", "fc.scale", 0, h, 0, 5 * h, 0)?;
+        let fc = QuantMatrix::Nvfp4(upload_nvfp4(gpu0, &w_fc, &s_fc, &vec![g_fc; h / 16], h, 5 * h, true)?);
+        let hidden_norm = load_f32_buf_gguf(gpu0, draft_gf, "enc.output_norm.weight")?;
+        let norm = load_f32_buf_gguf(gpu0, draft_gf, "output_norm.weight")?;
+        let sel_hproj = load_bf16_buf_gguf(gpu0, draft_gf, "selector_hidden.weight")?;
+        let sel_pred = load_bf16_buf_gguf(gpu0, draft_gf, "selector_predecessor.weight")?;
+        let sel_succ = load_bf16_buf_gguf(gpu0, draft_gf, "selector_successor.weight")?;
+
+        let mut mask_host = vec![0u16; h];
+        embed.gather_into(&[DFLASH_MASK_TOKEN_ID], &mut mask_host);
+        let mask_emb_dev = gpu0.upload(&mask_host)?;
+        let anchor_emb_dev = gpu0.alloc_zeroed(h * 2)?;
+        let host_anchor_emb = HostBuf::new(h * 2, false)?;
+
+        let mut vram_bytes = fc.vram_bytes()
+            + hidden_norm.bytes
+            + norm.bytes
+            + sel_hproj.bytes
+            + sel_pred.bytes
+            + sel_succ.bytes
+            + mask_emb_dev.bytes;
+
+        let ring_bytes = SWA_RING_CAP * cfg.num_key_value_heads * cfg.head_dim * 2;
+        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+        for l in 0..cfg.num_hidden_layers {
+            let lp = format!("blk.{l}");
+            let in_norm = load_f32_buf_gguf(gpu0, draft_gf, &format!("{lp}.attn_norm.weight"))?;
+            let post_norm = load_f32_buf_gguf(gpu0, draft_gf, &format!("{lp}.ffn_norm.weight"))?;
+            let q_norm = load_f32_buf_gguf(gpu0, draft_gf, &format!("{lp}.attn_q_norm.weight"))?;
+            let k_norm = load_f32_buf_gguf(gpu0, draft_gf, &format!("{lp}.attn_k_norm.weight"))?;
+            let attn_base = load_f32_as_bf16_buf_gguf(gpu0, draft_gf, &format!("{lp}.attn_conv_base"))?;
+            let (attn_kproj, attn_kproj_q) = if use_q_kproj {
+                let (meta, raw) = draft_gf.tensor(&format!("{lp}.attn_conv_proj.weight"))?;
+                if meta.ggml_type != 30 {
+                    bail!("{lp}.attn_conv_proj.weight: expected BF16(30), got {}", meta.ggml_type);
+                }
+                (None, Some(QuantMatrix::Nvfp4(quantize_bf16_to_nvfp4(gpu0, raw, kproj_out, h, false)?)))
+            } else {
+                (Some(load_bf16_buf_gguf(gpu0, draft_gf, &format!("{lp}.attn_conv_proj.weight"))?), None)
+            };
+            let mlp_base = load_f32_as_bf16_buf_gguf(gpu0, draft_gf, &format!("{lp}.ffn_conv_base"))?;
+            let (mlp_kproj, mlp_kproj_q) = if use_q_kproj {
+                let (meta, raw) = draft_gf.tensor(&format!("{lp}.ffn_conv_proj.weight"))?;
+                if meta.ggml_type != 30 {
+                    bail!("{lp}.ffn_conv_proj.weight: expected BF16(30), got {}", meta.ggml_type);
+                }
+                (None, Some(QuantMatrix::Nvfp4(quantize_bf16_to_nvfp4(gpu0, raw, kproj_out, h, false)?)))
+            } else {
+                (Some(load_bf16_buf_gguf(gpu0, draft_gf, &format!("{lp}.ffn_conv_proj.weight"))?), None)
+            };
+
+            let (wq, sq, gq) = repack_nvfp4_slice(draft_gf, &format!("{lp}.attn_q.weight"), &format!("{lp}.attn_q.scale"), 0, q_full, 0, h, 0)?;
+            let (wk, sk, gk) = repack_nvfp4_slice(draft_gf, &format!("{lp}.attn_k.weight"), &format!("{lp}.attn_k.scale"), 0, kv_full, 0, h, 0)?;
+            let (wv, sv, gv) = repack_nvfp4_slice(draft_gf, &format!("{lp}.attn_v.weight"), &format!("{lp}.attn_v.scale"), 0, kv_full, 0, h, 0)?;
+            let mut w_qkv = Vec::with_capacity(wq.len() + wk.len() + wv.len());
+            w_qkv.extend_from_slice(&wq); w_qkv.extend_from_slice(&wk); w_qkv.extend_from_slice(&wv);
+            let mut s_qkv = Vec::with_capacity(sq.len() + sk.len() + sv.len());
+            s_qkv.extend_from_slice(&sq); s_qkv.extend_from_slice(&sk); s_qkv.extend_from_slice(&sv);
+            let mut tgs_qkv = Vec::with_capacity((q_full + 2 * kv_full) / 16);
+            tgs_qkv.extend(std::iter::repeat_n(gq, q_full / 16));
+            tgs_qkv.extend(std::iter::repeat_n(gk, kv_full / 16));
+            tgs_qkv.extend(std::iter::repeat_n(gv, kv_full / 16));
+            let qkv_proj = QuantMatrix::Nvfp4(upload_nvfp4(gpu0, &w_qkv, &s_qkv, &tgs_qkv, q_full + 2 * kv_full, h, true)?);
+            let n_kt_h = h / 256;
+            let row_sf_h = h / 16;
+            let kv_n = 2 * kv_full;
+            let mut kv_sf_tm_host = vec![0u8; n_kt_h * kv_n * 16];
+            for kt in 0..n_kt_h {
+                let off = kt * 16;
+                for r in 0..kv_n {
+                    let dst_base = (kt * kv_n + r) * 16;
+                    let src_base = (q_full + r) * row_sf_h + off;
+                    kv_sf_tm_host[dst_base..dst_base + 16].copy_from_slice(&s_qkv[src_base..src_base + 16]);
+                }
+            }
+            let kv_w_sf_tm = Some(gpu0.upload(&kv_sf_tm_host)?);
+
+            let (wo, so, go) = repack_nvfp4_slice(draft_gf, &format!("{lp}.attn_output.weight"), &format!("{lp}.attn_output.scale"), 0, h, 0, q_full, 0)?;
+            let o_proj = QuantMatrix::Nvfp4(upload_nvfp4(gpu0, &wo, &so, &vec![go; h / 16], h, q_full, false)?);
+
+            let upload_gu = |gpu: &Gpu, start, rows| -> Result<QuantMatrix> {
+                gpu.bind();
+                let (mut wg, mut sg, gg) = repack_nvfp4_slice(draft_gf, &format!("{lp}.ffn_gate.weight"), &format!("{lp}.ffn_gate.scale"), start, rows, 0, h, 0)?;
+                let (wu, su, gu) = repack_nvfp4_slice(draft_gf, &format!("{lp}.ffn_up.weight"), &format!("{lp}.ffn_up.scale"), start, rows, 0, h, 0)?;
+                wg.extend_from_slice(&wu);
+                sg.extend_from_slice(&su);
+                let mut tgs = Vec::with_capacity((2 * rows) / 16);
+                tgs.extend(std::iter::repeat_n(gg, rows / 16));
+                tgs.extend(std::iter::repeat_n(gu, rows / 16));
+                Ok(QuantMatrix::Nvfp4(upload_nvfp4(gpu, &wg, &sg, &tgs, 2 * rows, h, false)?))
+            };
+            let peer_gu = gpu1.map(|gpu| upload_gu(gpu, local_i, peer_i)).transpose()?;
+            let mlp_gu = upload_gu(gpu0, 0, local_i)?;
+
+            let peer_dn = gpu1.map(|gpu| {
+                gpu.bind();
+                let (wd, sd, gd) = repack_nvfp4_slice(draft_gf, &format!("{lp}.ffn_down.weight"), &format!("{lp}.ffn_down.scale"), 0, h, local_i, peer_i, 0)?;
+                Ok::<_, anyhow::Error>(QuantMatrix::Nvfp4(upload_nvfp4(gpu, &wd, &sd, &vec![gd; h / 16], h, peer_i, false)?))
+            }).transpose()?;
+            gpu0.bind();
+            let (wd, sd, gd) = repack_nvfp4_slice(draft_gf, &format!("{lp}.ffn_down.weight"), &format!("{lp}.ffn_down.scale"), 0, h, 0, local_i, 0)?;
+            let mlp_dn = QuantMatrix::Nvfp4(upload_nvfp4(gpu0, &wd, &sd, &vec![gd; h / 16], h, local_i, false)?);
+
+            let k_ring = gpu0.alloc_zeroed(ring_bytes)?;
+            let v_ring = gpu0.alloc_zeroed(ring_bytes)?;
+
+            let kp_bytes = attn_kproj.as_ref().map(|b| b.bytes).unwrap_or(0)
+                + attn_kproj_q.as_ref().map(|m| m.vram_bytes()).unwrap_or(0)
+                + mlp_kproj.as_ref().map(|b| b.bytes).unwrap_or(0)
+                + mlp_kproj_q.as_ref().map(|m| m.vram_bytes()).unwrap_or(0);
+            vram_bytes += in_norm.bytes + post_norm.bytes + q_norm.bytes + k_norm.bytes
+                + attn_base.bytes + mlp_base.bytes + kp_bytes
+                + qkv_proj.vram_bytes() + kv_w_sf_tm.as_ref().map(|b| b.bytes).unwrap_or(0)
+                + o_proj.vram_bytes() + mlp_gu.vram_bytes() + mlp_dn.vram_bytes()
+                + k_ring.bytes + v_ring.bytes;
+
+            layers.push(DFlashLayer {
+                in_norm,
+                post_norm,
+                q_norm,
+                k_norm,
+                attn_base,
+                attn_kproj,
+                attn_kproj_q,
+                mlp_base,
+                mlp_kproj,
+                mlp_kproj_q,
+                qkv_proj,
+                kv_sc_off_gm: None,
+                kv_w_sf_tm,
+                o_proj,
+                mlp_gu,
+                peer_gu,
+                mlp_dn,
+                peer_dn,
+                k_ring,
+                v_ring,
+            });
+        }
+
+        let n_q = cfg.num_attention_heads;
+        let max_blk_k = h.max(i_full);
+        let ng_conv = h / 16;
+
+        let (g1_gu_out, g1_dn_x_u8, g1_dn_x_sf, g1_sub_out) = if let Some(g1) = gpu1 {
+            g1.bind();
+            (
+                Some(g1.alloc_zeroed(DFLASH_BLOCK_SIZE * 2 * peer_i * 2)?),
+                Some(g1.alloc_zeroed(DFLASH_BLOCK_SIZE * (peer_i / 2))?),
+                Some(g1.alloc_zeroed(DFLASH_BLOCK_SIZE * (peer_i / 16))?),
+                Some(g1.alloc_zeroed(DFLASH_BLOCK_SIZE * h * 2)?),
+            )
+        } else {
+            (None, None, None, None)
+        };
+        let gu_cols = 2 * local_i;
+        let (g1_x_u8, g1_x_sf, g1_tk_part_v, g1_tk_part_i) = if let Some(g1) = gpu1 {
+            g1.bind();
+            (
+                Some(g1.alloc_zeroed(DFLASH_BLOCK_SIZE * (h / 2))?),
+                Some(g1.alloc_zeroed(DFLASH_BLOCK_SIZE * (h / 16))?),
+                Some(g1.alloc_zeroed(DFLASH_NUM_SLOTS * Q2_SCREEN_CTAS * 4 * 4)?),
+                Some(g1.alloc_zeroed(DFLASH_NUM_SLOTS * Q2_SCREEN_CTAS * 4 * 4)?),
+            )
+        } else {
+            (None, None, None, None)
+        };
+
+        gpu0.bind();
+        let ev_taps_ready = gpu0.event()?;
+        let ev_ctx_done = gpu0.event()?;
+
+        let s = Self {
+            cfg,
+            vram_bytes,
+            is_nvfp4: true,
+            k,
+            k_g1,
+            fc,
+            hidden_norm,
+            norm,
+            sel_hproj,
+            sel_pred,
+            sel_succ,
+            layers,
+            mask_emb_dev,
+            anchor_emb_dev,
+            host_anchor_emb,
+            ev_taps_ready,
+            ev_ctx_done,
+            ctx_xq: Buf::empty(gpu0.ctx),
+            ctx_x_scale: Buf::empty(gpu0.ctx),
+            ctx_x_gsum: Buf::empty(gpu0.ctx),
+            ctx_x_u8: gpu0.alloc_zeroed(MAX_CHUNK_M * (5 * h / 2))?,
+            ctx_x_sf: gpu0.alloc_zeroed(MAX_CHUNK_M * (5 * h / 16))?,
+            ctx_x_bf16: gpu0.alloc_zeroed(4 * h * 2)?,
+            ctx_h: gpu0.alloc_zeroed(MAX_CHUNK_M * h * 2)?,
+            ctx_kv: gpu0.alloc_zeroed(MAX_CHUNK_M * 2 * kv_full * 2)?,
+            pos_dev: gpu0.alloc_zeroed(4)?,
+            anchor_dev: gpu0.alloc_zeroed(4)?,
+            xq: Buf::empty(gpu0.ctx),
+            x_scale: Buf::empty(gpu0.ctx),
+            x_gsum: Buf::empty(gpu0.ctx),
+            x_u8: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * (max_blk_k / 2))?,
+            x_sf: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * (max_blk_k / 16))?,
+            res: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * h * 2)?,
+            x_norm: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * h * 2)?,
+            conv_coeff: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * 4 * ng_conv * 4)?,
+            qkv_blk: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * (q_full + 2 * kv_full) * 2)?,
+            q_rot: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * q_full * 2)?,
+            k_blk: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * kv_full * 2)?,
+            v_blk: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * kv_full * 2)?,
+            df_part_o: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * n_q * DFLASH_ATTN_SPLITS * 128 * 4)?,
+            df_part_ml: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * n_q * DFLASH_ATTN_SPLITS * 2 * 4)?,
+            sub_out: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * h * 2)?,
+            mlp_gu_out: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * gu_cols * 2)?,
+            g1_gu_out,
+            g1_dn_xq: None,
+            g1_dn_x_scale: None,
+            g1_dn_x_gsum: None,
+            g1_dn_x_u8,
+            g1_dn_x_sf,
+            g1_sub_out,
+            use_q_kproj,
+            q2_gsum32: Buf::empty(gpu0.ctx),
+            q2_cand_val: Buf::empty(gpu0.ctx),
+            q2_cand_id: Buf::empty(gpu0.ctx),
+            tk_part_v: gpu0.alloc_zeroed(DFLASH_NUM_SLOTS * Q2_SCREEN_CTAS * 4 * 4)?,
+            tk_part_i: gpu0.alloc_zeroed(DFLASH_NUM_SLOTS * Q2_SCREEN_CTAS * 4 * 4)?,
+            tk_v0: gpu0.alloc_zeroed(DFLASH_NUM_SLOTS * DFLASH_TOP_K * 4)?,
+            tk_i0: gpu0.alloc_zeroed(DFLASH_NUM_SLOTS * DFLASH_TOP_K * 4)?,
+            cand_v: gpu0.alloc_zeroed(DFLASH_NUM_SLOTS * DFLASH_TOP_K * 4)?,
+            cand_i: gpu0.alloc_zeroed(DFLASH_NUM_SLOTS * DFLASH_TOP_K * 4)?,
+            proj_h: gpu0.alloc_zeroed(DFLASH_NUM_SLOTS * 256 * 4)?,
+            scores: gpu0.alloc_zeroed(DFLASH_NUM_SLOTS * DFLASH_TOP_K * DFLASH_TOP_K * 4)?,
+            host_cand_i: HostBuf::new(DFLASH_NUM_SLOTS * DFLASH_TOP_K * 4, false)?,
+            host_scores: HostBuf::new(DFLASH_NUM_SLOTS * DFLASH_TOP_K * DFLASH_TOP_K * 4, false)?,
+            g1_xq: None,
+            g1_x_scale: None,
+            g1_x_gsum: None,
+            g1_x_u8,
+            g1_x_sf,
+            g1_q2_gsum32: None,
+            g1_q2_cand_val: None,
+            g1_q2_cand_id: None,
+            g1_tk_part_v,
+            g1_tk_part_i,
+            draft_graph_g0: None,
+            draft_graph_g1: None,
+            ring_log_ctx_h: Vec::new(),
+            ring_log_len: 0,
+        };
+        let kp_mode = if s.use_q_kproj { "NVFP4 kproj" } else { "BF16 kproj" };
+        eprintln!(
+            "[mgx] DFlash-2 NVFP4 drafter loaded: {:.2} GB GPU0 VRAM (sm_120a W4A4 MMA + TC split-KV attn + TP2 MLP + {} + 2-GPU NVFP4 split lm_head)",
+            s.vram_bytes as f64 / 1e9,
+            kp_mode
+        );
+        Ok(s)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_nvfp4_on(
+        &self,
+        gpu: &Gpu,
+        side: bool,
+        w_u8_ptr: u64,
+        w_sf_rm_ptr: u64,
+        w_sf_tm_ptr: u64,
+        tgs_ptr: u64,
+        x_u8_ptr: u64,
+        x_sf_ptr: u64,
+        x_bf16_ptr: u64,
+        out_ptr: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        let do_launch = |kern: Kernel, grid: (u32, u32, u32), block: u32, args: &[Arg]| -> Result<()> {
+            if side {
+                gpu.launch_side(kern, grid, block, 0, args)
+            } else {
+                gpu.launch(kern, grid, block, 0, args)
+            }
+        };
+        if m <= 4 {
+            do_launch(
+                self.k.gemv_nvfp4_bf16,
+                ((n as u32).div_ceil(8), m as u32, 1),
+                128,
+                &[
+                    Arg::P(w_u8_ptr),
+                    Arg::P(w_sf_rm_ptr),
+                    Arg::P(tgs_ptr),
+                    Arg::P(x_bf16_ptr),
+                    Arg::P(out_ptr),
+                    Arg::I(n as i32),
+                    Arg::I(k as i32),
+                ],
+            )
+        } else if m <= 16 {
+            do_launch(
+                self.k.gemm_nvfp4_mma_m16_bn64,
+                ((n as u32).div_ceil(64), (m as u32).div_ceil(16), 1),
+                128,
+                &[
+                    Arg::P(w_u8_ptr),
+                    Arg::P(w_sf_tm_ptr),
+                    Arg::P(tgs_ptr),
+                    Arg::P(x_u8_ptr),
+                    Arg::P(x_sf_ptr),
+                    Arg::P(out_ptr),
+                    Arg::I(m as i32),
+                    Arg::I(n as i32),
+                    Arg::I(k as i32),
+                ],
+            )
+        } else if m <= 32 {
+            do_launch(
+                self.k.gemm_nvfp4_mma_m32_bn64,
+                ((n as u32).div_ceil(64), (m as u32).div_ceil(32), 1),
+                128,
+                &[
+                    Arg::P(w_u8_ptr),
+                    Arg::P(w_sf_tm_ptr),
+                    Arg::P(tgs_ptr),
+                    Arg::P(x_u8_ptr),
+                    Arg::P(x_sf_ptr),
+                    Arg::P(out_ptr),
+                    Arg::I(m as i32),
+                    Arg::I(n as i32),
+                    Arg::I(k as i32),
+                ],
+            )
+        } else {
+            do_launch(
+                self.k.gemm_nvfp4_mma_m64_bn64,
+                ((m as u32).div_ceil(64), (n as u32).div_ceil(64), 1),
+                128,
+                &[
+                    Arg::P(w_u8_ptr),
+                    Arg::P(w_sf_tm_ptr),
+                    Arg::P(tgs_ptr),
+                    Arg::P(x_u8_ptr),
+                    Arg::P(x_sf_ptr),
+                    Arg::P(out_ptr),
+                    Arg::I(m as i32),
+                    Arg::I(n as i32),
+                    Arg::I(k as i32),
+                ],
+            )
+        }
     }
 
     fn launch_fq4_on(
@@ -712,6 +1173,99 @@ impl DFlash2Engine {
         let kv_full = self.cfg.num_key_value_heads * self.cfg.head_dim;
         let n_kv = self.cfg.num_key_value_heads;
 
+        if self.is_nvfp4 {
+            let fc_nv = self.fc.as_nvfp4();
+            if n_tokens > 4 {
+                let n_blks = ((n_tokens * (5 * h / 16)) as u32).div_ceil(256);
+                gpu.launch_side(
+                    self.k.quant_bf16_to_nvfp4,
+                    (n_blks, 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(taps_ptr),
+                        Arg::P(self.ctx_x_u8.ptr),
+                        Arg::P(self.ctx_x_sf.ptr),
+                        Arg::I(n_tokens as i32),
+                        Arg::I((5 * h) as i32),
+                    ],
+                )?;
+            }
+            self.launch_nvfp4_on(
+                gpu,
+                true,
+                fc_nv.w_u8.ptr,
+                fc_nv.w_sf.ptr,
+                fc_nv.w_sf_tm.ptr,
+                fc_nv.tile_gscale.ptr,
+                self.ctx_x_u8.ptr,
+                self.ctx_x_sf.ptr,
+                taps_ptr,
+                self.ctx_h.ptr,
+                n_tokens,
+                h,
+                5 * h,
+            )?;
+            let bf16_ptr = if n_tokens <= 4 { self.ctx_x_bf16.ptr } else { 0 };
+            gpu.launch_side(
+                self.k.rmsnorm_quant_nvfp4,
+                (n_tokens as u32, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.ctx_h.ptr),
+                    Arg::P(self.hidden_norm.ptr),
+                    Arg::P(self.ctx_x_u8.ptr),
+                    Arg::P(self.ctx_x_sf.ptr),
+                    Arg::P(bf16_ptr),
+                    Arg::I(h as i32),
+                    Arg::F(self.cfg.rms_norm_eps),
+                ],
+            )?;
+            let kv_w_off = (q_full * (h / 2)) as u64;
+            let kv_s_off = (q_full * (h / 16)) as u64;
+            let kv_g_off = ((q_full / 16) * 4) as u64;
+            for l in 0..self.layers.len() {
+                let dl = &self.layers[l];
+                let qkv_nv = dl.qkv_proj.as_nvfp4();
+                self.launch_nvfp4_on(
+                    gpu,
+                    true,
+                    qkv_nv.w_u8.ptr + kv_w_off,
+                    qkv_nv.w_sf.ptr + kv_s_off,
+                    dl.kv_w_sf_tm.as_ref().unwrap().ptr,
+                    qkv_nv.tile_gscale.ptr + kv_g_off,
+                    self.ctx_x_u8.ptr,
+                    self.ctx_x_sf.ptr,
+                    bf16_ptr,
+                    self.ctx_kv.ptr,
+                    n_tokens,
+                    2 * kv_full,
+                    h,
+                )?;
+                gpu.launch_side(
+                    self.k.dflash_ctx_kv_write,
+                    (n_kv as u32, n_tokens as u32, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(self.ctx_kv.ptr),
+                        Arg::P(dl.k_norm.ptr),
+                        Arg::P(dl.k_ring.ptr),
+                        Arg::P(dl.v_ring.ptr),
+                        Arg::P(pos_dev_ptr),
+                        Arg::I(0),
+                        Arg::I(n_kv as i32),
+                        Arg::I(SWA_RING_CAP as i32),
+                        Arg::F(500000.0f32),
+                        Arg::F(self.cfg.rms_norm_eps),
+                    ],
+                )?;
+            }
+            return Ok(());
+        }
+
+        let fc_fq = self.fc.as_fq4();
         gpu.launch_side(
             self.k.quant_bf16_to_i8_g256,
             (n_tokens as u32, 1, 1),
@@ -728,9 +1282,9 @@ impl DFlash2Engine {
         self.launch_fq4_on(
             gpu,
             true,
-            self.fc.qw.ptr,
-            self.fc.sc_off.ptr,
-            self.fc.sc_off_gm.ptr,
+            fc_fq.qw.ptr,
+            fc_fq.sc_off.ptr,
+            fc_fq.sc_off_gm.ptr,
             self.ctx_xq.ptr,
             self.ctx_x_scale.ptr,
             self.ctx_x_gsum.ptr,
@@ -762,12 +1316,13 @@ impl DFlash2Engine {
 
         for l in 0..self.layers.len() {
             let dl = &self.layers[l];
+            let qkv_fq = dl.qkv_proj.as_fq4();
             self.launch_fq4_on(
                 gpu,
                 true,
-                dl.qkv_proj.qw.ptr + kv_qw_off,
-                dl.qkv_proj.sc_off.ptr + kv_so_off,
-                dl.kv_sc_off_gm.ptr,
+                qkv_fq.qw.ptr + kv_qw_off,
+                qkv_fq.sc_off.ptr + kv_so_off,
+                dl.kv_sc_off_gm.as_ref().unwrap().ptr,
                 self.ctx_xq.ptr,
                 self.ctx_x_scale.ptr,
                 self.ctx_x_gsum.ptr,
@@ -809,6 +1364,99 @@ impl DFlash2Engine {
         let kv_full = self.cfg.num_key_value_heads * self.cfg.head_dim;
         let n_kv = self.cfg.num_key_value_heads;
 
+        if self.is_nvfp4 {
+            let fc_nv = self.fc.as_nvfp4();
+            if n_tokens > 4 {
+                let n_blks = ((n_tokens * (5 * h / 16)) as u32).div_ceil(256);
+                gpu.launch(
+                    self.k.quant_bf16_to_nvfp4,
+                    (n_blks, 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(taps_ptr),
+                        Arg::P(self.ctx_x_u8.ptr),
+                        Arg::P(self.ctx_x_sf.ptr),
+                        Arg::I(n_tokens as i32),
+                        Arg::I((5 * h) as i32),
+                    ],
+                )?;
+            }
+            self.launch_nvfp4_on(
+                gpu,
+                false,
+                fc_nv.w_u8.ptr,
+                fc_nv.w_sf.ptr,
+                fc_nv.w_sf_tm.ptr,
+                fc_nv.tile_gscale.ptr,
+                self.ctx_x_u8.ptr,
+                self.ctx_x_sf.ptr,
+                taps_ptr,
+                self.ctx_h.ptr,
+                n_tokens,
+                h,
+                5 * h,
+            )?;
+            let bf16_ptr = if n_tokens <= 4 { self.ctx_x_bf16.ptr } else { 0 };
+            gpu.launch(
+                self.k.rmsnorm_quant_nvfp4,
+                (n_tokens as u32, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.ctx_h.ptr),
+                    Arg::P(self.hidden_norm.ptr),
+                    Arg::P(self.ctx_x_u8.ptr),
+                    Arg::P(self.ctx_x_sf.ptr),
+                    Arg::P(bf16_ptr),
+                    Arg::I(h as i32),
+                    Arg::F(self.cfg.rms_norm_eps),
+                ],
+            )?;
+            let kv_w_off = (q_full * (h / 2)) as u64;
+            let kv_s_off = (q_full * (h / 16)) as u64;
+            let kv_g_off = ((q_full / 16) * 4) as u64;
+            for l in 0..self.layers.len() {
+                let dl = &self.layers[l];
+                let qkv_nv = dl.qkv_proj.as_nvfp4();
+                self.launch_nvfp4_on(
+                    gpu,
+                    false,
+                    qkv_nv.w_u8.ptr + kv_w_off,
+                    qkv_nv.w_sf.ptr + kv_s_off,
+                    dl.kv_w_sf_tm.as_ref().unwrap().ptr,
+                    qkv_nv.tile_gscale.ptr + kv_g_off,
+                    self.ctx_x_u8.ptr,
+                    self.ctx_x_sf.ptr,
+                    bf16_ptr,
+                    self.ctx_kv.ptr,
+                    n_tokens,
+                    2 * kv_full,
+                    h,
+                )?;
+                gpu.launch(
+                    self.k.dflash_ctx_kv_write,
+                    (n_kv as u32, n_tokens as u32, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(self.ctx_kv.ptr),
+                        Arg::P(dl.k_norm.ptr),
+                        Arg::P(dl.k_ring.ptr),
+                        Arg::P(dl.v_ring.ptr),
+                        Arg::P(0),
+                        Arg::I(start_pos as i32),
+                        Arg::I(n_kv as i32),
+                        Arg::I(SWA_RING_CAP as i32),
+                        Arg::F(500000.0f32),
+                        Arg::F(self.cfg.rms_norm_eps),
+                    ],
+                )?;
+            }
+            return Ok(());
+        }
+
+        let fc_fq = self.fc.as_fq4();
         gpu.launch(
             self.k.quant_bf16_to_i8_g256,
             (n_tokens as u32, 1, 1),
@@ -825,9 +1473,9 @@ impl DFlash2Engine {
         self.launch_fq4_on(
             gpu,
             false,
-            self.fc.qw.ptr,
-            self.fc.sc_off.ptr,
-            self.fc.sc_off_gm.ptr,
+            fc_fq.qw.ptr,
+            fc_fq.sc_off.ptr,
+            fc_fq.sc_off_gm.ptr,
             self.ctx_xq.ptr,
             self.ctx_x_scale.ptr,
             self.ctx_x_gsum.ptr,
@@ -859,12 +1507,13 @@ impl DFlash2Engine {
 
         for l in 0..self.layers.len() {
             let dl = &self.layers[l];
+            let qkv_fq = dl.qkv_proj.as_fq4();
             self.launch_fq4_on(
                 gpu,
                 false,
-                dl.qkv_proj.qw.ptr + kv_qw_off,
-                dl.qkv_proj.sc_off.ptr + kv_so_off,
-                dl.kv_sc_off_gm.ptr,
+                qkv_fq.qw.ptr + kv_qw_off,
+                qkv_fq.sc_off.ptr + kv_so_off,
+                dl.kv_sc_off_gm.as_ref().unwrap().ptr,
                 self.ctx_xq.ptr,
                 self.ctx_x_scale.ptr,
                 self.ctx_x_gsum.ptr,
@@ -928,6 +1577,9 @@ impl DFlash2Engine {
         let so_row_bytes = (h / 256) * 4;
         let kv_qw_off = (q_full * qw_row_bytes) as u64;
         let kv_so_off = (q_full * so_row_bytes) as u64;
+        let kv_w_off_nv = (q_full * (h / 2)) as u64;
+        let kv_s_off_nv = (q_full * (h / 16)) as u64;
+        let kv_g_off_nv = ((q_full / 16) * 4) as u64;
 
         let from = target_pos.saturating_sub(self.cfg.sliding_window);
         let mut p = from;
@@ -935,55 +1587,112 @@ impl DFlash2Engine {
             let chunk = (target_pos - p).min(MAX_CHUNK_M);
             let slice = &self.ring_log_ctx_h[p * h..(p + chunk) * h];
             gpu.htod_async(self.ctx_h.ptr, slice)?;
-            gpu.launch(
-                self.k.rmsnorm_quant_i8_g256,
-                (chunk as u32, 1, 1),
-                256,
-                0,
-                &[
-                    Arg::P(self.ctx_h.ptr),
-                    Arg::P(self.hidden_norm.ptr),
-                    Arg::P(self.ctx_xq.ptr),
-                    Arg::P(self.ctx_x_scale.ptr),
-                    Arg::P(self.ctx_x_gsum.ptr),
-                    Arg::I(h as i32),
-                    Arg::F(self.cfg.rms_norm_eps),
-                ],
-            )?;
-            for l in 0..self.layers.len() {
-                let dl = &self.layers[l];
-                self.launch_fq4_on(
-                    gpu,
-                    false,
-                    dl.qkv_proj.qw.ptr + kv_qw_off,
-                    dl.qkv_proj.sc_off.ptr + kv_so_off,
-                    dl.kv_sc_off_gm.ptr,
-                    self.ctx_xq.ptr,
-                    self.ctx_x_scale.ptr,
-                    self.ctx_x_gsum.ptr,
-                    self.ctx_kv.ptr,
-                    chunk,
-                    2 * kv_full,
-                    h,
-                )?;
+            if self.is_nvfp4 {
+                let bf16_ptr = if chunk <= 4 { self.ctx_x_bf16.ptr } else { 0 };
                 gpu.launch(
-                    self.k.dflash_ctx_kv_write,
-                    (n_kv as u32, chunk as u32, 1),
-                    128,
+                    self.k.rmsnorm_quant_nvfp4,
+                    (chunk as u32, 1, 1),
+                    256,
                     0,
                     &[
-                        Arg::P(self.ctx_kv.ptr),
-                        Arg::P(dl.k_norm.ptr),
-                        Arg::P(dl.k_ring.ptr),
-                        Arg::P(dl.v_ring.ptr),
-                        Arg::P(0),
-                        Arg::I(p as i32),
-                        Arg::I(n_kv as i32),
-                        Arg::I(SWA_RING_CAP as i32),
-                        Arg::F(500000.0f32),
+                        Arg::P(self.ctx_h.ptr),
+                        Arg::P(self.hidden_norm.ptr),
+                        Arg::P(self.ctx_x_u8.ptr),
+                        Arg::P(self.ctx_x_sf.ptr),
+                        Arg::P(bf16_ptr),
+                        Arg::I(h as i32),
                         Arg::F(self.cfg.rms_norm_eps),
                     ],
                 )?;
+                for l in 0..self.layers.len() {
+                    let dl = &self.layers[l];
+                    let qkv_nv = dl.qkv_proj.as_nvfp4();
+                    self.launch_nvfp4_on(
+                        gpu,
+                        false,
+                        qkv_nv.w_u8.ptr + kv_w_off_nv,
+                        qkv_nv.w_sf.ptr + kv_s_off_nv,
+                        dl.kv_w_sf_tm.as_ref().unwrap().ptr,
+                        qkv_nv.tile_gscale.ptr + kv_g_off_nv,
+                        self.ctx_x_u8.ptr,
+                        self.ctx_x_sf.ptr,
+                        bf16_ptr,
+                        self.ctx_kv.ptr,
+                        chunk,
+                        2 * kv_full,
+                        h,
+                    )?;
+                    gpu.launch(
+                        self.k.dflash_ctx_kv_write,
+                        (n_kv as u32, chunk as u32, 1),
+                        128,
+                        0,
+                        &[
+                            Arg::P(self.ctx_kv.ptr),
+                            Arg::P(dl.k_norm.ptr),
+                            Arg::P(dl.k_ring.ptr),
+                            Arg::P(dl.v_ring.ptr),
+                            Arg::P(0),
+                            Arg::I(p as i32),
+                            Arg::I(n_kv as i32),
+                            Arg::I(SWA_RING_CAP as i32),
+                            Arg::F(500000.0f32),
+                            Arg::F(self.cfg.rms_norm_eps),
+                        ],
+                    )?;
+                }
+            } else {
+                gpu.launch(
+                    self.k.rmsnorm_quant_i8_g256,
+                    (chunk as u32, 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(self.ctx_h.ptr),
+                        Arg::P(self.hidden_norm.ptr),
+                        Arg::P(self.ctx_xq.ptr),
+                        Arg::P(self.ctx_x_scale.ptr),
+                        Arg::P(self.ctx_x_gsum.ptr),
+                        Arg::I(h as i32),
+                        Arg::F(self.cfg.rms_norm_eps),
+                    ],
+                )?;
+                for l in 0..self.layers.len() {
+                    let dl = &self.layers[l];
+                    let qkv_fq = dl.qkv_proj.as_fq4();
+                    self.launch_fq4_on(
+                        gpu,
+                        false,
+                        qkv_fq.qw.ptr + kv_qw_off,
+                        qkv_fq.sc_off.ptr + kv_so_off,
+                        dl.kv_sc_off_gm.as_ref().unwrap().ptr,
+                        self.ctx_xq.ptr,
+                        self.ctx_x_scale.ptr,
+                        self.ctx_x_gsum.ptr,
+                        self.ctx_kv.ptr,
+                        chunk,
+                        2 * kv_full,
+                        h,
+                    )?;
+                    gpu.launch(
+                        self.k.dflash_ctx_kv_write,
+                        (n_kv as u32, chunk as u32, 1),
+                        128,
+                        0,
+                        &[
+                            Arg::P(self.ctx_kv.ptr),
+                            Arg::P(dl.k_norm.ptr),
+                            Arg::P(dl.k_ring.ptr),
+                            Arg::P(dl.v_ring.ptr),
+                            Arg::P(0),
+                            Arg::I(p as i32),
+                            Arg::I(n_kv as i32),
+                            Arg::I(SWA_RING_CAP as i32),
+                            Arg::F(500000.0f32),
+                            Arg::F(self.cfg.rms_norm_eps),
+                        ],
+                    )?;
+                }
             }
             p += chunk;
         }
@@ -998,11 +1707,50 @@ impl DFlash2Engine {
     fn enqueue_g0_head_half(
         &self,
         gpu: &Gpu,
-        lm_head_lo: &Fq4Matrix,
+        lm_head_lo: &QuantMatrix,
         q2_lo: Option<&Q2LmHead>,
         out_v: u64,
         out_i: u64,
     ) -> Result<()> {
+        if let QuantMatrix::Nvfp4(nv) = lm_head_lo {
+            let lm_ctas = gpu.lm_head_ctas();
+            gpu.launch(
+                self.k.lm_head_nvfp4_mma_bn64_topk,
+                (lm_ctas as u32, 1, 1),
+                128,
+                0,
+                &[
+                    Arg::P(nv.w_u8.ptr),
+                    Arg::P(nv.w_sf_tm.ptr),
+                    Arg::P(nv.tile_gscale.ptr),
+                    Arg::P(self.x_u8.ptr),
+                    Arg::P(self.x_sf.ptr),
+                    Arg::P(self.tk_part_v.ptr),
+                    Arg::P(self.tk_part_i.ptr),
+                    Arg::I(DFLASH_NUM_SLOTS as i32),
+                    Arg::I(nv.n as i32),
+                    Arg::I(nv.k as i32),
+                    Arg::I(0),
+                    Arg::F(1.0f32),
+                    Arg::F(0.0f32),
+                ],
+            )?;
+            return gpu.launch(
+                self.k.topk64_stage2,
+                (DFLASH_NUM_SLOTS as u32, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.tk_part_v.ptr),
+                    Arg::P(self.tk_part_i.ptr),
+                    Arg::P(out_v),
+                    Arg::P(out_i),
+                    Arg::I((lm_ctas * 4) as i32),
+                    Arg::I(DFLASH_TOP_K as i32),
+                ],
+            );
+        }
+        let lm_head_lo = lm_head_lo.as_fq4();
         if let Some(q2) = q2_lo {
             gpu.launch(
                 self.k.q2_prep_x_gsum32,
@@ -1099,17 +1847,118 @@ impl DFlash2Engine {
     fn enqueue_g1_draft(
         &self,
         gpu1: &Gpu,
-        lm_head_hi: &Fq4Matrix,
+        lm_head_hi: &QuantMatrix,
         q2_hi: Option<&Q2LmHead>,
         vocab_offset: usize,
         ex: &Tp2Exchange,
         flag_val: u32,
     ) -> Result<()> {
         let k1 = self.k_g1.as_ref().unwrap();
+        let h = self.cfg.hidden_size;
+        if self.is_nvfp4 {
+            let xu1 = self.g1_x_u8.as_ref().unwrap();
+            let xs1 = self.g1_x_sf.as_ref().unwrap();
+            let gu = self.g1_gu_out.as_ref().unwrap();
+            let dn_u8 = self.g1_dn_x_u8.as_ref().unwrap();
+            let dn_sf = self.g1_dn_x_sf.as_ref().unwrap();
+            let sub_out = self.g1_sub_out.as_ref().unwrap();
+            let pull_nv = |rows: usize, slot: usize| -> Result<()> {
+                gpu1.wait_value(ex.flag_g0_to_g1(slot), flag_val)?;
+                let n_u4 = ((rows * (h / 2)) / 16) as u32;
+                gpu1.launch(
+                    k1.tp2_pull_df_nvfp4_to_vram,
+                    (n_u4.div_ceil(256), 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(ex.df_xq_g0_to_g1()),
+                        Arg::P(ex.df_xq_g0_to_g1() + DF_NVFP4_SF_OFFSET as u64),
+                        Arg::P(xu1.ptr),
+                        Arg::P(xs1.ptr),
+                        Arg::I(rows as i32),
+                        Arg::I(h as i32),
+                    ],
+                )
+            };
+            for (l, dl) in self.layers.iter().enumerate() {
+                let w_gu = dl.peer_gu.as_ref().unwrap().as_nvfp4();
+                let w_dn = dl.peer_dn.as_ref().unwrap().as_nvfp4();
+                let slot = SYNC_SLOT_DF_MLP + l;
+                let ping = l & 1;
+                let peer_i = w_gu.n / 2;
+                pull_nv(DFLASH_BLOCK_SIZE, slot)?;
+                gpu1.launch(
+                    k1.gemm_nvfp4_mma_m16_bn64,
+                    ((w_gu.n / 64) as u32, 1, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(w_gu.w_u8.ptr), Arg::P(w_gu.w_sf_tm.ptr), Arg::P(w_gu.tile_gscale.ptr),
+                        Arg::P(xu1.ptr), Arg::P(xs1.ptr), Arg::P(gu.ptr),
+                        Arg::I(DFLASH_BLOCK_SIZE as i32), Arg::I(w_gu.n as i32), Arg::I(h as i32),
+                    ],
+                )?;
+                gpu1.launch(
+                    k1.swiglu_quant_nvfp4,
+                    (DFLASH_BLOCK_SIZE as u32, 1, 1),
+                    512,
+                    0,
+                    &[
+                        Arg::P(gu.ptr), Arg::P(dn_u8.ptr), Arg::P(dn_sf.ptr),
+                        Arg::P(0), Arg::I(peer_i as i32),
+                    ],
+                )?;
+                let buf = ex.buf_g1_to_g0(ping);
+                gpu1.launch(
+                    k1.gemm_nvfp4_mma_m16_bn64_q8,
+                    ((w_dn.n / 64) as u32, 1, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(w_dn.w_u8.ptr), Arg::P(w_dn.w_sf_tm.ptr), Arg::P(w_dn.tile_gscale.ptr),
+                        Arg::P(dn_u8.ptr), Arg::P(dn_sf.ptr), Arg::P(sub_out.ptr),
+                        Arg::I(DFLASH_BLOCK_SIZE as i32), Arg::I(w_dn.n as i32), Arg::I(peer_i as i32),
+                        Arg::P(buf), Arg::P(buf + SLOT_SC_OFFSET as u64),
+                    ],
+                )?;
+                gpu1.write_value(ex.flag_g1_to_g0(slot), flag_val)?;
+            }
+            pull_nv(DFLASH_NUM_SLOTS, SYNC_SLOT_DF_XQ)?;
+            let lm_nv = lm_head_hi.as_nvfp4();
+            let pv = self.g1_tk_part_v.as_ref().unwrap();
+            let pi = self.g1_tk_part_i.as_ref().unwrap();
+            let lm_ctas = gpu1.lm_head_ctas();
+            gpu1.launch(
+                k1.lm_head_nvfp4_mma_bn64_topk,
+                (lm_ctas as u32, 1, 1),
+                128,
+                0,
+                &[
+                    Arg::P(lm_nv.w_u8.ptr), Arg::P(lm_nv.w_sf_tm.ptr), Arg::P(lm_nv.tile_gscale.ptr),
+                    Arg::P(xu1.ptr), Arg::P(xs1.ptr),
+                    Arg::P(pv.ptr), Arg::P(pi.ptr),
+                    Arg::I(DFLASH_NUM_SLOTS as i32), Arg::I(lm_nv.n as i32), Arg::I(lm_nv.k as i32),
+                    Arg::I(vocab_offset as i32), Arg::F(1.0f32), Arg::F(0.0f32),
+                ],
+            )?;
+            gpu1.launch(
+                k1.topk64_stage2,
+                (DFLASH_NUM_SLOTS as u32, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(pv.ptr), Arg::P(pi.ptr),
+                    Arg::P(ex.df_topk_val_g1()), Arg::P(ex.df_topk_id_g1()),
+                    Arg::I((lm_ctas * 4) as i32), Arg::I(DFLASH_TOP_K as i32),
+                ],
+            )?;
+            return gpu1.write_value(ex.flag_g1_to_g0(SYNC_SLOT_DF_TOPK), flag_val);
+        }
+
+        let lm_head_hi = lm_head_hi.as_fq4();
         let xq1 = self.g1_xq.as_ref().unwrap();
         let xsc1 = self.g1_x_scale.as_ref().unwrap();
         let xgs1 = self.g1_x_gsum.as_ref().unwrap();
-        let h = self.cfg.hidden_size;
         let pull = |rows: usize, slot: usize| -> Result<()> {
             gpu1.wait_value(ex.flag_g0_to_g1(slot), flag_val)?;
             let n_vec = ((rows * h) / 16) as u32;
@@ -1136,8 +1985,8 @@ impl DFlash2Engine {
         let dn_xgs = self.g1_dn_x_gsum.as_ref().unwrap();
         let sub_out = self.g1_sub_out.as_ref().unwrap();
         for (l, dl) in self.layers.iter().enumerate() {
-            let w_gu = dl.peer_gu.as_ref().unwrap();
-            let w_dn = dl.peer_dn.as_ref().unwrap();
+            let w_gu = dl.peer_gu.as_ref().unwrap().as_fq4();
+            let w_dn = dl.peer_dn.as_ref().unwrap().as_fq4();
             let slot = SYNC_SLOT_DF_MLP + l;
             let ping = l & 1;
             let peer_i = w_gu.n / 2;
@@ -1280,12 +2129,12 @@ impl DFlash2Engine {
         gpu1.write_value(ex.flag_g1_to_g0(SYNC_SLOT_DF_TOPK), flag_val)
     }
 
-    /// Enqueue the full 16-token DFlash-2 forward + 2-GPU split Q2 `lm_head` + top-16 + `CandidateSelector`
+    /// Enqueue the full 16-token DFlash-2 forward + 2-GPU split lm_head + top-16 + `CandidateSelector`
     /// lattice + async D2H to pinned host memory on GPU0 (capturable as a single CUDA Graph!).
     fn enqueue_draft_core_g0(
         &self,
         gpu0: &Gpu,
-        lm_head_lo: &Fq4Matrix,
+        lm_head_lo: &QuantMatrix,
         q2_lo: Option<&Q2LmHead>,
         ex: Option<&Tp2Exchange>,
         flag_val: u32,
@@ -1300,23 +2149,41 @@ impl DFlash2Engine {
         let kproj_out = 4 * (h / 16); // 1664
         let base_side1_off = (2 * h * 2) as u64;
         let publish = |ex: &Tp2Exchange, rows: usize, slot: usize| -> Result<()> {
-            let n_vec = ((rows * h) / 16) as u32;
-            gpu0.launch(
-                self.k.tp2_publish_df_xq_wc,
-                (n_vec.div_ceil(256), 1, 1),
-                256,
-                0,
-                &[
-                    Arg::P(self.xq.ptr),
-                    Arg::P(self.x_scale.ptr),
-                    Arg::P(self.x_gsum.ptr),
-                    Arg::P(ex.df_xq_g0_to_g1()),
-                    Arg::P(ex.df_xsc_g0_to_g1()),
-                    Arg::P(ex.df_xgs_g0_to_g1()),
-                    Arg::I(rows as i32),
-                    Arg::I(h as i32),
-                ],
-            )?;
+            if self.is_nvfp4 {
+                let n_u4 = ((rows * (h / 2)) / 16) as u32;
+                gpu0.launch(
+                    self.k.tp2_publish_df_nvfp4_wc,
+                    (n_u4.div_ceil(256), 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(self.x_u8.ptr),
+                        Arg::P(self.x_sf.ptr),
+                        Arg::P(ex.df_xq_g0_to_g1()),
+                        Arg::P(ex.df_xq_g0_to_g1() + DF_NVFP4_SF_OFFSET as u64),
+                        Arg::I(rows as i32),
+                        Arg::I(h as i32),
+                    ],
+                )?;
+            } else {
+                let n_vec = ((rows * h) / 16) as u32;
+                gpu0.launch(
+                    self.k.tp2_publish_df_xq_wc,
+                    (n_vec.div_ceil(256), 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(self.xq.ptr),
+                        Arg::P(self.x_scale.ptr),
+                        Arg::P(self.x_gsum.ptr),
+                        Arg::P(ex.df_xq_g0_to_g1()),
+                        Arg::P(ex.df_xsc_g0_to_g1()),
+                        Arg::P(ex.df_xgs_g0_to_g1()),
+                        Arg::I(rows as i32),
+                        Arg::I(h as i32),
+                    ],
+                )?;
+            }
             gpu0.write_value(ex.flag_g0_to_g1(slot), flag_val)
         };
 
@@ -1334,110 +2201,138 @@ impl DFlash2Engine {
             ],
         )?;
 
-        // Layer 0 input_layernorm (+ fused INT8 quant of x_norm if using FQ4 kproj!)
-        let (q_ptr, qs_ptr, qg_ptr) = if self.use_fq4_kproj {
-            (self.xq.ptr, self.x_scale.ptr, self.x_gsum.ptr)
-        } else {
-            (0, 0, 0)
-        };
-        gpu0.launch(
-            self.k.dflash_rmsnorm_bf16,
-            (DFLASH_BLOCK_SIZE as u32, 1, 1),
-            256,
-            0,
-            &[
-                Arg::P(self.res.ptr),
-                Arg::P(self.layers[0].in_norm.ptr),
-                Arg::P(self.x_norm.ptr),
-                Arg::P(q_ptr),
-                Arg::P(qs_ptr),
-                Arg::P(qg_ptr),
-                Arg::I(h as i32),
-                Arg::F(eps),
-            ],
-        )?;
-
-        for l in 0..self.layers.len() {
-            let dl = &self.layers[l];
-
-            // 1. Attention DFlashGroupedConv prepare + INT8 quant
-            if let Some(kp) = &dl.attn_kproj_fq4 {
-                gpu0.launch(
-                    self.k.gemm_fq4_i8_mma_bn64_f32,
-                    ((kproj_out as u32).div_ceil(64), 1, 1),
-                    128,
-                    0,
-                    &[
-                        Arg::P(kp.qw.ptr),
-                        Arg::P(kp.sc_off_gm.ptr),
-                        Arg::P(self.xq.ptr),
-                        Arg::P(self.x_scale.ptr),
-                        Arg::P(self.x_gsum.ptr),
-                        Arg::P(self.conv_coeff.ptr),
-                        Arg::I(DFLASH_BLOCK_SIZE as i32),
-                        Arg::I(kproj_out as i32),
-                        Arg::I(h as i32),
-                    ],
-                )?;
-            } else {
-                gpu0.gemm_bf16(
-                    self.x_norm.ptr,
-                    dl.attn_kproj.as_ref().unwrap().ptr,
-                    self.conv_coeff.ptr,
-                    DFLASH_BLOCK_SIZE,
-                    h,
-                    kproj_out,
-                    kproj_out,
-                )?;
-            }
+        // Layer 0 input_layernorm (+ fused quant of x_norm if using quantized kproj!)
+        if self.is_nvfp4 {
+            let (u_ptr, s_ptr) = if self.use_q_kproj { (self.x_u8.ptr, self.x_sf.ptr) } else { (0, 0) };
             gpu0.launch(
-                self.k.dflash_conv_prepare_quant_i8_g256,
+                self.k.dflash_rmsnorm_bf16_nvfp4,
                 (DFLASH_BLOCK_SIZE as u32, 1, 1),
                 256,
                 0,
                 &[
+                    Arg::P(self.res.ptr),
+                    Arg::P(self.layers[0].in_norm.ptr),
                     Arg::P(self.x_norm.ptr),
-                    Arg::P(self.conv_coeff.ptr),
-                    Arg::P(dl.attn_base.ptr),
-                    Arg::P(self.xq.ptr),
-                    Arg::P(self.x_scale.ptr),
-                    Arg::P(self.x_gsum.ptr),
+                    Arg::P(u_ptr),
+                    Arg::P(s_ptr),
                     Arg::I(h as i32),
+                    Arg::F(eps),
                 ],
             )?;
-
-            // 2. QKV proj -> QK-norm + RoPE -> SM86 TC Split-KV Bidirectional Attention + Fused INT8 Quant -> o_proj
-            self.launch_fq4_on(
-                gpu0,
-                false,
-                dl.qkv_proj.qw.ptr,
-                dl.qkv_proj.sc_off.ptr,
-                dl.qkv_proj.sc_off_gm.ptr,
-                self.xq.ptr,
-                self.x_scale.ptr,
-                self.x_gsum.ptr,
-                self.qkv_blk.ptr,
-                DFLASH_BLOCK_SIZE,
-                q_full + 2 * kv_full,
-                h,
+        } else {
+            let (q_ptr, qs_ptr, qg_ptr) = if self.use_q_kproj {
+                (self.xq.ptr, self.x_scale.ptr, self.x_gsum.ptr)
+            } else {
+                (0, 0, 0)
+            };
+            gpu0.launch(
+                self.k.dflash_rmsnorm_bf16,
+                (DFLASH_BLOCK_SIZE as u32, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.res.ptr),
+                    Arg::P(self.layers[0].in_norm.ptr),
+                    Arg::P(self.x_norm.ptr),
+                    Arg::P(q_ptr),
+                    Arg::P(qs_ptr),
+                    Arg::P(qg_ptr),
+                    Arg::I(h as i32),
+                    Arg::F(eps),
+                ],
             )?;
+        }
+
+        for l in 0..self.layers.len() {
+            let dl = &self.layers[l];
+
+            // 1. Attention DFlashGroupedConv prepare + quant
+            match &dl.attn_kproj_q {
+                Some(QuantMatrix::Nvfp4(kp)) => {
+                    gpu0.launch(
+                        self.k.gemm_nvfp4_mma_m16_bn64_f32,
+                        ((kproj_out as u32).div_ceil(64), 1, 1),
+                        128,
+                        0,
+                        &[
+                            Arg::P(kp.w_u8.ptr), Arg::P(kp.w_sf_tm.ptr), Arg::P(kp.tile_gscale.ptr),
+                            Arg::P(self.x_u8.ptr), Arg::P(self.x_sf.ptr), Arg::P(self.conv_coeff.ptr),
+                            Arg::I(DFLASH_BLOCK_SIZE as i32), Arg::I(kproj_out as i32), Arg::I(h as i32),
+                        ],
+                    )?;
+                }
+                Some(QuantMatrix::Fq4(kp)) => {
+                    gpu0.launch(
+                        self.k.gemm_fq4_i8_mma_bn64_f32,
+                        ((kproj_out as u32).div_ceil(64), 1, 1),
+                        128,
+                        0,
+                        &[
+                            Arg::P(kp.qw.ptr), Arg::P(kp.sc_off_gm.ptr),
+                            Arg::P(self.xq.ptr), Arg::P(self.x_scale.ptr), Arg::P(self.x_gsum.ptr),
+                            Arg::P(self.conv_coeff.ptr),
+                            Arg::I(DFLASH_BLOCK_SIZE as i32), Arg::I(kproj_out as i32), Arg::I(h as i32),
+                        ],
+                    )?;
+                }
+                None => {
+                    gpu0.gemm_bf16(
+                        self.x_norm.ptr,
+                        dl.attn_kproj.as_ref().unwrap().ptr,
+                        self.conv_coeff.ptr,
+                        DFLASH_BLOCK_SIZE,
+                        h,
+                        kproj_out,
+                        kproj_out,
+                    )?;
+                }
+            }
+            if self.is_nvfp4 {
+                gpu0.launch(
+                    self.k.dflash_conv_prepare_quant_nvfp4,
+                    (DFLASH_BLOCK_SIZE as u32, 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(self.x_norm.ptr), Arg::P(self.conv_coeff.ptr), Arg::P(dl.attn_base.ptr),
+                        Arg::P(self.x_u8.ptr), Arg::P(self.x_sf.ptr), Arg::I(h as i32),
+                    ],
+                )?;
+                let qkv_nv = dl.qkv_proj.as_nvfp4();
+                self.launch_nvfp4_on(
+                    gpu0, false, qkv_nv.w_u8.ptr, qkv_nv.w_sf.ptr, qkv_nv.w_sf_tm.ptr, qkv_nv.tile_gscale.ptr,
+                    self.x_u8.ptr, self.x_sf.ptr, 0, self.qkv_blk.ptr,
+                    DFLASH_BLOCK_SIZE, q_full + 2 * kv_full, h,
+                )?;
+            } else {
+                gpu0.launch(
+                    self.k.dflash_conv_prepare_quant_i8_g256,
+                    (DFLASH_BLOCK_SIZE as u32, 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(self.x_norm.ptr), Arg::P(self.conv_coeff.ptr), Arg::P(dl.attn_base.ptr),
+                        Arg::P(self.xq.ptr), Arg::P(self.x_scale.ptr), Arg::P(self.x_gsum.ptr), Arg::I(h as i32),
+                    ],
+                )?;
+                let qkv_fq = dl.qkv_proj.as_fq4();
+                self.launch_fq4_on(
+                    gpu0, false, qkv_fq.qw.ptr, qkv_fq.sc_off.ptr, qkv_fq.sc_off_gm.ptr,
+                    self.xq.ptr, self.x_scale.ptr, self.x_gsum.ptr, self.qkv_blk.ptr,
+                    DFLASH_BLOCK_SIZE, q_full + 2 * kv_full, h,
+                )?;
+            }
+
             gpu0.launch(
                 self.k.dflash_block_qk_norm_rope,
                 ((n_q + n_kv) as u32, DFLASH_BLOCK_SIZE as u32, 1),
                 128,
                 0,
                 &[
-                    Arg::P(self.qkv_blk.ptr),
-                    Arg::P(dl.q_norm.ptr),
-                    Arg::P(dl.k_norm.ptr),
-                    Arg::P(self.q_rot.ptr),
-                    Arg::P(self.k_blk.ptr),
-                    Arg::P(self.v_blk.ptr),
-                    Arg::P(self.pos_dev.ptr),
-                    Arg::I(n_q as i32),
-                    Arg::I(n_kv as i32),
-                    Arg::F(500000.0f32),
-                    Arg::F(eps),
+                    Arg::P(self.qkv_blk.ptr), Arg::P(dl.q_norm.ptr), Arg::P(dl.k_norm.ptr),
+                    Arg::P(self.q_rot.ptr), Arg::P(self.k_blk.ptr), Arg::P(self.v_blk.ptr),
+                    Arg::P(self.pos_dev.ptr), Arg::I(n_q as i32), Arg::I(n_kv as i32),
+                    Arg::F(500000.0f32), Arg::F(eps),
                 ],
             )?;
             gpu0.launch(
@@ -1446,165 +2341,197 @@ impl DFlash2Engine {
                 128,
                 0,
                 &[
-                    Arg::P(self.q_rot.ptr),
-                    Arg::P(dl.k_ring.ptr),
-                    Arg::P(dl.v_ring.ptr),
-                    Arg::P(self.k_blk.ptr),
-                    Arg::P(self.v_blk.ptr),
-                    Arg::P(self.df_part_o.ptr),
-                    Arg::P(self.df_part_ml.ptr),
-                    Arg::P(self.pos_dev.ptr),
-                    Arg::I(n_q as i32),
-                    Arg::I(n_kv as i32),
-                    Arg::I(SWA_RING_CAP as i32),
-                    Arg::I(self.cfg.sliding_window as i32),
-                    Arg::F(scale),
-                ],
-            )?;
-            gpu0.launch(
-                self.k.dflash_attn_merge_quant_i8_g256,
-                (DFLASH_BLOCK_SIZE as u32, 1, 1),
-                512,
-                0,
-                &[
-                    Arg::P(self.df_part_o.ptr),
-                    Arg::P(self.df_part_ml.ptr),
-                    Arg::P(self.xq.ptr),
-                    Arg::P(self.x_scale.ptr),
-                    Arg::P(self.x_gsum.ptr),
-                    Arg::I(n_q as i32),
-                    Arg::I(DFLASH_ATTN_SPLITS as i32),
-                ],
-            )?;
-            self.launch_fq4_on(
-                gpu0,
-                false,
-                dl.o_proj.qw.ptr,
-                dl.o_proj.sc_off.ptr,
-                dl.o_proj.sc_off_gm.ptr,
-                self.xq.ptr,
-                self.x_scale.ptr,
-                self.x_gsum.ptr,
-                self.sub_out.ptr,
-                DFLASH_BLOCK_SIZE,
-                h,
-                q_full,
-            )?;
-
-            // 3. Attention conv finish + residual add + post_attention_layernorm -> x_norm (+ fused quant for FQ4 kproj!)
-            let q_mode_attn = if self.use_fq4_kproj { 2i32 } else { 0i32 };
-            gpu0.launch(
-                self.k.dflash_conv_finish_add_rmsnorm,
-                (DFLASH_BLOCK_SIZE as u32, 1, 1),
-                256,
-                0,
-                &[
-                    Arg::P(self.sub_out.ptr),
-                    Arg::P(self.conv_coeff.ptr),
-                    Arg::P(dl.attn_base.ptr + base_side1_off),
-                    Arg::P(self.res.ptr),
-                    Arg::P(dl.post_norm.ptr),
-                    Arg::P(self.x_norm.ptr),
-                    Arg::P(self.xq.ptr),
-                    Arg::P(self.x_scale.ptr),
-                    Arg::P(self.x_gsum.ptr),
-                    Arg::I(h as i32),
-                    Arg::F(eps),
-                    Arg::I(q_mode_attn),
+                    Arg::P(self.q_rot.ptr), Arg::P(dl.k_ring.ptr), Arg::P(dl.v_ring.ptr),
+                    Arg::P(self.k_blk.ptr), Arg::P(self.v_blk.ptr),
+                    Arg::P(self.df_part_o.ptr), Arg::P(self.df_part_ml.ptr),
+                    Arg::P(self.pos_dev.ptr), Arg::I(n_q as i32), Arg::I(n_kv as i32),
+                    Arg::I(SWA_RING_CAP as i32), Arg::I(self.cfg.sliding_window as i32), Arg::F(scale),
                 ],
             )?;
 
-            // 4. MLP DFlashGroupedConv prepare + INT8 quant -> 50/50 TP=2 gate_up -> SwiGLU+INT8 -> down_proj!
-            if let Some(kp) = &dl.mlp_kproj_fq4 {
+            if self.is_nvfp4 {
                 gpu0.launch(
-                    self.k.gemm_fq4_i8_mma_bn64_f32,
-                    ((kproj_out as u32).div_ceil(64), 1, 1),
-                    128,
+                    self.k.dflash_attn_merge_quant_nvfp4,
+                    (DFLASH_BLOCK_SIZE as u32, 1, 1),
+                    512,
                     0,
                     &[
-                        Arg::P(kp.qw.ptr),
-                        Arg::P(kp.sc_off_gm.ptr),
-                        Arg::P(self.xq.ptr),
-                        Arg::P(self.x_scale.ptr),
-                        Arg::P(self.x_gsum.ptr),
-                        Arg::P(self.conv_coeff.ptr),
-                        Arg::I(DFLASH_BLOCK_SIZE as i32),
-                        Arg::I(kproj_out as i32),
-                        Arg::I(h as i32),
+                        Arg::P(self.df_part_o.ptr), Arg::P(self.df_part_ml.ptr),
+                        Arg::P(self.x_u8.ptr), Arg::P(self.x_sf.ptr),
+                        Arg::I(n_q as i32), Arg::I(DFLASH_ATTN_SPLITS as i32),
+                    ],
+                )?;
+                let o_nv = dl.o_proj.as_nvfp4();
+                self.launch_nvfp4_on(
+                    gpu0, false, o_nv.w_u8.ptr, o_nv.w_sf.ptr, o_nv.w_sf_tm.ptr, o_nv.tile_gscale.ptr,
+                    self.x_u8.ptr, self.x_sf.ptr, 0, self.sub_out.ptr,
+                    DFLASH_BLOCK_SIZE, h, q_full,
+                )?;
+                let q_mode_attn = if self.use_q_kproj { 2i32 } else { 0i32 };
+                gpu0.launch(
+                    self.k.dflash_conv_finish_add_rmsnorm_nvfp4,
+                    (DFLASH_BLOCK_SIZE as u32, 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(self.sub_out.ptr), Arg::P(self.conv_coeff.ptr),
+                        Arg::P(dl.attn_base.ptr + base_side1_off), Arg::P(self.res.ptr),
+                        Arg::P(dl.post_norm.ptr), Arg::P(self.x_norm.ptr),
+                        Arg::P(self.x_u8.ptr), Arg::P(self.x_sf.ptr),
+                        Arg::I(h as i32), Arg::F(eps), Arg::I(q_mode_attn),
                     ],
                 )?;
             } else {
-                gpu0.gemm_bf16(
-                    self.x_norm.ptr,
-                    dl.mlp_kproj.as_ref().unwrap().ptr,
-                    self.conv_coeff.ptr,
-                    DFLASH_BLOCK_SIZE,
-                    h,
-                    kproj_out,
-                    kproj_out,
+                gpu0.launch(
+                    self.k.dflash_attn_merge_quant_i8_g256,
+                    (DFLASH_BLOCK_SIZE as u32, 1, 1),
+                    512,
+                    0,
+                    &[
+                        Arg::P(self.df_part_o.ptr), Arg::P(self.df_part_ml.ptr),
+                        Arg::P(self.xq.ptr), Arg::P(self.x_scale.ptr), Arg::P(self.x_gsum.ptr),
+                        Arg::I(n_q as i32), Arg::I(DFLASH_ATTN_SPLITS as i32),
+                    ],
+                )?;
+                let o_fq = dl.o_proj.as_fq4();
+                self.launch_fq4_on(
+                    gpu0, false, o_fq.qw.ptr, o_fq.sc_off.ptr, o_fq.sc_off_gm.ptr,
+                    self.xq.ptr, self.x_scale.ptr, self.x_gsum.ptr, self.sub_out.ptr,
+                    DFLASH_BLOCK_SIZE, h, q_full,
+                )?;
+                let q_mode_attn = if self.use_q_kproj { 2i32 } else { 0i32 };
+                gpu0.launch(
+                    self.k.dflash_conv_finish_add_rmsnorm,
+                    (DFLASH_BLOCK_SIZE as u32, 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(self.sub_out.ptr), Arg::P(self.conv_coeff.ptr),
+                        Arg::P(dl.attn_base.ptr + base_side1_off), Arg::P(self.res.ptr),
+                        Arg::P(dl.post_norm.ptr), Arg::P(self.x_norm.ptr),
+                        Arg::P(self.xq.ptr), Arg::P(self.x_scale.ptr), Arg::P(self.x_gsum.ptr),
+                        Arg::I(h as i32), Arg::F(eps), Arg::I(q_mode_attn),
+                    ],
                 )?;
             }
-            gpu0.launch(
-                self.k.dflash_conv_prepare_quant_i8_g256,
-                (DFLASH_BLOCK_SIZE as u32, 1, 1),
-                256,
-                0,
-                &[
-                    Arg::P(self.x_norm.ptr),
-                    Arg::P(self.conv_coeff.ptr),
-                    Arg::P(dl.mlp_base.ptr),
-                    Arg::P(self.xq.ptr),
-                    Arg::P(self.x_scale.ptr),
-                    Arg::P(self.x_gsum.ptr),
-                    Arg::I(h as i32),
-                ],
-            )?;
-            let slot = SYNC_SLOT_DF_MLP + l;
-            if let Some(ex) = ex {
-                publish(ex, DFLASH_BLOCK_SIZE, slot)?;
+
+            // 4. MLP DFlashGroupedConv prepare + quant -> asymmetric TP=2 gate_up -> SwiGLU -> down_proj!
+            match &dl.mlp_kproj_q {
+                Some(QuantMatrix::Nvfp4(kp)) => {
+                    gpu0.launch(
+                        self.k.gemm_nvfp4_mma_m16_bn64_f32,
+                        ((kproj_out as u32).div_ceil(64), 1, 1),
+                        128,
+                        0,
+                        &[
+                            Arg::P(kp.w_u8.ptr), Arg::P(kp.w_sf_tm.ptr), Arg::P(kp.tile_gscale.ptr),
+                            Arg::P(self.x_u8.ptr), Arg::P(self.x_sf.ptr), Arg::P(self.conv_coeff.ptr),
+                            Arg::I(DFLASH_BLOCK_SIZE as i32), Arg::I(kproj_out as i32), Arg::I(h as i32),
+                        ],
+                    )?;
+                }
+                Some(QuantMatrix::Fq4(kp)) => {
+                    gpu0.launch(
+                        self.k.gemm_fq4_i8_mma_bn64_f32,
+                        ((kproj_out as u32).div_ceil(64), 1, 1),
+                        128,
+                        0,
+                        &[
+                            Arg::P(kp.qw.ptr), Arg::P(kp.sc_off_gm.ptr),
+                            Arg::P(self.xq.ptr), Arg::P(self.x_scale.ptr), Arg::P(self.x_gsum.ptr),
+                            Arg::P(self.conv_coeff.ptr),
+                            Arg::I(DFLASH_BLOCK_SIZE as i32), Arg::I(kproj_out as i32), Arg::I(h as i32),
+                        ],
+                    )?;
+                }
+                None => {
+                    gpu0.gemm_bf16(
+                        self.x_norm.ptr,
+                        dl.mlp_kproj.as_ref().unwrap().ptr,
+                        self.conv_coeff.ptr,
+                        DFLASH_BLOCK_SIZE,
+                        h,
+                        kproj_out,
+                        kproj_out,
+                    )?;
+                }
             }
-            let local_i = dl.mlp_gu.n / 2;
-            self.launch_fq4_on(
-                gpu0,
-                false,
-                dl.mlp_gu.qw.ptr,
-                dl.mlp_gu.sc_off.ptr,
-                dl.mlp_gu.sc_off_gm.ptr,
-                self.xq.ptr,
-                self.x_scale.ptr,
-                self.x_gsum.ptr,
-                self.mlp_gu_out.ptr,
-                DFLASH_BLOCK_SIZE,
-                dl.mlp_gu.n,
-                h,
-            )?;
-            gpu0.launch(
-                self.k.swiglu_quant_i8_g256,
-                (DFLASH_BLOCK_SIZE as u32, 1, 1),
-                512,
-                0,
-                &[
-                    Arg::P(self.mlp_gu_out.ptr),
-                    Arg::P(self.xq.ptr),
-                    Arg::P(self.x_scale.ptr),
-                    Arg::P(self.x_gsum.ptr),
-                    Arg::I(local_i as i32),
-                ],
-            )?;
-            self.launch_fq4_on(
-                gpu0,
-                false,
-                dl.mlp_dn.qw.ptr,
-                dl.mlp_dn.sc_off.ptr,
-                dl.mlp_dn.sc_off_gm.ptr,
-                self.xq.ptr,
-                self.x_scale.ptr,
-                self.x_gsum.ptr,
-                self.sub_out.ptr,
-                DFLASH_BLOCK_SIZE,
-                h,
-                local_i,
-            )?;
+            let slot = SYNC_SLOT_DF_MLP + l;
+            let local_i = dl.mlp_gu.n() / 2;
+            if self.is_nvfp4 {
+                gpu0.launch(
+                    self.k.dflash_conv_prepare_quant_nvfp4,
+                    (DFLASH_BLOCK_SIZE as u32, 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(self.x_norm.ptr), Arg::P(self.conv_coeff.ptr), Arg::P(dl.mlp_base.ptr),
+                        Arg::P(self.x_u8.ptr), Arg::P(self.x_sf.ptr), Arg::I(h as i32),
+                    ],
+                )?;
+                if let Some(ex) = ex {
+                    publish(ex, DFLASH_BLOCK_SIZE, slot)?;
+                }
+                let gu_nv = dl.mlp_gu.as_nvfp4();
+                self.launch_nvfp4_on(
+                    gpu0, false, gu_nv.w_u8.ptr, gu_nv.w_sf.ptr, gu_nv.w_sf_tm.ptr, gu_nv.tile_gscale.ptr,
+                    self.x_u8.ptr, self.x_sf.ptr, 0, self.mlp_gu_out.ptr,
+                    DFLASH_BLOCK_SIZE, gu_nv.n, h,
+                )?;
+                gpu0.launch(
+                    self.k.swiglu_quant_nvfp4,
+                    (DFLASH_BLOCK_SIZE as u32, 1, 1),
+                    512,
+                    0,
+                    &[
+                        Arg::P(self.mlp_gu_out.ptr), Arg::P(self.x_u8.ptr), Arg::P(self.x_sf.ptr),
+                        Arg::P(0), Arg::I(local_i as i32),
+                    ],
+                )?;
+                let dn_nv = dl.mlp_dn.as_nvfp4();
+                self.launch_nvfp4_on(
+                    gpu0, false, dn_nv.w_u8.ptr, dn_nv.w_sf.ptr, dn_nv.w_sf_tm.ptr, dn_nv.tile_gscale.ptr,
+                    self.x_u8.ptr, self.x_sf.ptr, 0, self.sub_out.ptr,
+                    DFLASH_BLOCK_SIZE, h, local_i,
+                )?;
+            } else {
+                gpu0.launch(
+                    self.k.dflash_conv_prepare_quant_i8_g256,
+                    (DFLASH_BLOCK_SIZE as u32, 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(self.x_norm.ptr), Arg::P(self.conv_coeff.ptr), Arg::P(dl.mlp_base.ptr),
+                        Arg::P(self.xq.ptr), Arg::P(self.x_scale.ptr), Arg::P(self.x_gsum.ptr), Arg::I(h as i32),
+                    ],
+                )?;
+                if let Some(ex) = ex {
+                    publish(ex, DFLASH_BLOCK_SIZE, slot)?;
+                }
+                let gu_fq = dl.mlp_gu.as_fq4();
+                self.launch_fq4_on(
+                    gpu0, false, gu_fq.qw.ptr, gu_fq.sc_off.ptr, gu_fq.sc_off_gm.ptr,
+                    self.xq.ptr, self.x_scale.ptr, self.x_gsum.ptr, self.mlp_gu_out.ptr,
+                    DFLASH_BLOCK_SIZE, gu_fq.n, h,
+                )?;
+                gpu0.launch(
+                    self.k.swiglu_quant_i8_g256,
+                    (DFLASH_BLOCK_SIZE as u32, 1, 1),
+                    512,
+                    0,
+                    &[
+                        Arg::P(self.mlp_gu_out.ptr), Arg::P(self.xq.ptr),
+                        Arg::P(self.x_scale.ptr), Arg::P(self.x_gsum.ptr), Arg::I(local_i as i32),
+                    ],
+                )?;
+                let dn_fq = dl.mlp_dn.as_fq4();
+                self.launch_fq4_on(
+                    gpu0, false, dn_fq.qw.ptr, dn_fq.sc_off.ptr, dn_fq.sc_off_gm.ptr,
+                    self.xq.ptr, self.x_scale.ptr, self.x_gsum.ptr, self.sub_out.ptr,
+                    DFLASH_BLOCK_SIZE, h, local_i,
+                )?;
+            }
+
             if let Some(ex) = ex {
                 let ping = l & 1;
                 let peer_buf = ex.buf_g1_to_g0(ping);
@@ -1626,30 +2553,39 @@ impl DFlash2Engine {
             // 5. MLP conv finish + residual add + NEXT input_layernorm (or final norm + quant slots 1..15!)
             let is_last = l + 1 == self.layers.len();
             let next_norm_ptr = if is_last { self.norm.ptr } else { self.layers[l + 1].in_norm.ptr };
-            let q_mode_mlp = if is_last { 1i32 } else if self.use_fq4_kproj { 2i32 } else { 0i32 };
-            gpu0.launch(
-                self.k.dflash_conv_finish_add_rmsnorm,
-                (DFLASH_BLOCK_SIZE as u32, 1, 1),
-                256,
-                0,
-                &[
-                    Arg::P(self.sub_out.ptr),
-                    Arg::P(self.conv_coeff.ptr),
-                    Arg::P(dl.mlp_base.ptr + base_side1_off),
-                    Arg::P(self.res.ptr),
-                    Arg::P(next_norm_ptr),
-                    Arg::P(self.x_norm.ptr),
-                    Arg::P(self.xq.ptr),
-                    Arg::P(self.x_scale.ptr),
-                    Arg::P(self.x_gsum.ptr),
-                    Arg::I(h as i32),
-                    Arg::F(eps),
-                    Arg::I(q_mode_mlp),
-                ],
-            )?;
+            let q_mode_mlp = if is_last { 1i32 } else if self.use_q_kproj { 2i32 } else { 0i32 };
+            if self.is_nvfp4 {
+                gpu0.launch(
+                    self.k.dflash_conv_finish_add_rmsnorm_nvfp4,
+                    (DFLASH_BLOCK_SIZE as u32, 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(self.sub_out.ptr), Arg::P(self.conv_coeff.ptr),
+                        Arg::P(dl.mlp_base.ptr + base_side1_off), Arg::P(self.res.ptr),
+                        Arg::P(next_norm_ptr), Arg::P(self.x_norm.ptr),
+                        Arg::P(self.x_u8.ptr), Arg::P(self.x_sf.ptr),
+                        Arg::I(h as i32), Arg::F(eps), Arg::I(q_mode_mlp),
+                    ],
+                )?;
+            } else {
+                gpu0.launch(
+                    self.k.dflash_conv_finish_add_rmsnorm,
+                    (DFLASH_BLOCK_SIZE as u32, 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(self.sub_out.ptr), Arg::P(self.conv_coeff.ptr),
+                        Arg::P(dl.mlp_base.ptr + base_side1_off), Arg::P(self.res.ptr),
+                        Arg::P(next_norm_ptr), Arg::P(self.x_norm.ptr),
+                        Arg::P(self.xq.ptr), Arg::P(self.x_scale.ptr), Arg::P(self.x_gsum.ptr),
+                        Arg::I(h as i32), Arg::F(eps), Arg::I(q_mode_mlp),
+                    ],
+                )?;
+            }
         }
 
-        // 6. 2-GPU Split Q2/FQ4 lm_head + CandidateSelector hidden_proj!
+        // 6. 2-GPU Split Q2/FQ4/NVFP4 lm_head + CandidateSelector hidden_proj!
         if let Some(ex) = ex {
             publish(ex, DFLASH_NUM_SLOTS, SYNC_SLOT_DF_XQ)?;
 
@@ -1733,9 +2669,9 @@ impl DFlash2Engine {
         gpu0: &Gpu,
         gpu1: Option<&Gpu>,
         embed: &HostEmbedTable,
-        lm_head_lo: &Fq4Matrix,
+        lm_head_lo: &QuantMatrix,
         q2_lo: Option<&Q2LmHead>,
-        lm_head_hi: Option<&Fq4Matrix>,
+        lm_head_hi: Option<&QuantMatrix>,
         q2_hi: Option<&Q2LmHead>,
         vocab_offset_hi: usize,
         mut ex: Option<&mut Tp2Exchange>,

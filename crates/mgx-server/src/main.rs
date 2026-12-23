@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use mgx_core::chat::{render_chat_prompt, ChatMessage, ReasoningEffort, StreamSegmentParser, TOK_EOS, TOK_EOT};
-use mgx_core::MgxFile;
+use mgx_core::{GgufFile, MgxFile};
 use mgx_server::backend::{Topology, DFLASH_BLOCK_SIZE, DFLASH_NUM_SLOTS, DFLASH_TOP_K};
 use mgx_server::sampling::{
     build_ze_tree16, exp_race_draw, sample_from_dist, sample_residual, target_dist,
@@ -174,6 +174,79 @@ enum Cmd {
         #[arg(long)]
         burst_edit: bool,
     },
+    /// Inspect GGUF metadata, tensor types, and NVFP4 block layout (pure Rust)
+    InspectGguf {
+        #[arg(long)]
+        path: PathBuf,
+        #[arg(long)]
+        ref_mgx: Option<PathBuf>,
+    },
+}
+
+#[cfg(any(feature = "cuda", feature = "metal"))]
+fn is_gguf_path(path: &std::path::Path) -> bool {
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("gguf"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if let Ok(mut f) = std::fs::File::open(path) {
+        use std::io::Read;
+        let mut magic = [0u8; 4];
+        if f.read_exact(&mut magic).is_ok() && magic == mgx_core::gguf::GGUF_MAGIC {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(any(feature = "cuda", feature = "metal"))]
+fn load_engine_and_tokenizer(
+    model: &std::path::Path,
+    draft: Option<&std::path::Path>,
+    topo: Topology,
+    ctx: usize,
+    need_tok: bool,
+) -> Result<(mgx_server::backend::MgxEngine, Option<Tokenizer>)> {
+    if is_gguf_path(model) {
+        #[cfg(feature = "cuda")]
+        {
+            let gf = GgufFile::open(model)?;
+            let tok = if need_tok { Some(gf.build_tokenizer()?) } else { None };
+            let mut eng = mgx_server::backend::MgxEngine::load_gguf(&gf, topo, ctx)?;
+            if let Some(dpath) = draft {
+                let d_gf = GgufFile::open(dpath)?;
+                eng.attach_dflash2_gguf(&d_gf)?;
+            }
+            return Ok((eng, tok));
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            anyhow::bail!("GGUF NVFP4 loading requires --features cuda");
+        }
+    }
+    let mgx = MgxFile::open(model)?;
+    let tok = if need_tok {
+        Some(
+            Tokenizer::from_bytes(
+                mgx.tokenizer_json()
+                    .ok_or_else(|| anyhow::anyhow!("missing tokenizer_json in mgx"))?
+                    .as_bytes(),
+            )
+            .map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?,
+        )
+    } else {
+        None
+    };
+    let mut eng = mgx_server::backend::MgxEngine::load(&mgx, topo, ctx)?;
+    if let Some(dpath) = draft {
+        let d_mgx = MgxFile::open(dpath)?;
+        eng.attach_dflash2(&mgx, &d_mgx)?;
+    }
+    Ok((eng, tok))
 }
 
 #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -195,19 +268,9 @@ fn run(cli: Cli) -> Result<()> {
             spec_mode,
             webui_dir,
         } => {
-            let mgx = MgxFile::open(&model)?;
-            let tok = Tokenizer::from_bytes(
-                mgx.tokenizer_json()
-                    .ok_or_else(|| anyhow::anyhow!("missing tokenizer_json in mgx"))?
-                    .as_bytes(),
-            )
-            .map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?;
             let topo = Topology::from_str_opt(&topology).unwrap_or(Topology::Tp2);
-            let mut eng = mgx_server::backend::MgxEngine::load(&mgx, topo, ctx)?;
-            if let Some(dpath) = &draft {
-                let d_mgx = MgxFile::open(dpath)?;
-                eng.attach_dflash2(&mgx, &d_mgx)?;
-            }
+            let (mut eng, tok_opt) = load_engine_and_tokenizer(&model, draft.as_deref(), topo, ctx, true)?;
+            let tok = tok_opt.unwrap();
             if let Some(vpath) = &vision {
                 let v_mgx = MgxFile::open(vpath)?;
                 eng.attach_vision(&v_mgx)?;
@@ -236,15 +299,9 @@ fn run(cli: Cli) -> Result<()> {
             ctx,
             no_graphs,
         } => {
-            let mgx = MgxFile::open(&model)?;
-            let tok = Tokenizer::from_bytes(
-                mgx.tokenizer_json()
-                    .ok_or_else(|| anyhow::anyhow!("missing tokenizer_json in mgx"))?
-                    .as_bytes(),
-            )
-            .map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?;
             let topo = Topology::from_str_opt(&topology).unwrap_or(Topology::Tp2);
-            let mut eng = mgx_server::backend::MgxEngine::load(&mgx, topo, ctx)?;
+            let (mut eng, tok_opt) = load_engine_and_tokenizer(&model, None, topo, ctx, true)?;
+            let tok = tok_opt.unwrap();
             eng.use_graphs = !no_graphs;
 
             let g: serde_json::Value = serde_json::from_slice(&std::fs::read(&golden)?)?;
@@ -269,7 +326,15 @@ fn run(cli: Cli) -> Result<()> {
                 .collect();
 
             let t0 = Instant::now();
-            let out = eng.forward(&ids)?;
+            let out = if std::env::var("MGX_VERIFY_SEQ").ok().as_deref() == Some("1") {
+                let mut last = Vec::new();
+                for &tid in &ids {
+                    last = eng.forward(&[tid])?;
+                }
+                last
+            } else {
+                eng.forward(&ids)?
+            };
             let dt = t0.elapsed().as_secs_f64();
             let top = &out[out.len() - 1];
             println!("Prefill {} tokens in {:.1} ms ({:.1} tok/s)", ids.len(), dt * 1e3, ids.len() as f64 / dt);
@@ -315,18 +380,10 @@ fn run(cli: Cli) -> Result<()> {
             ctx,
             no_graphs,
         } => {
-            let mgx = MgxFile::open(&model)?;
-            let d_mgx = MgxFile::open(&draft)?;
-            let tok = Tokenizer::from_bytes(
-                mgx.tokenizer_json()
-                    .ok_or_else(|| anyhow::anyhow!("missing tokenizer_json in mgx"))?
-                    .as_bytes(),
-            )
-            .map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?;
             let topo = Topology::from_str_opt(&topology).unwrap_or(Topology::Tp2);
-            let mut eng = mgx_server::backend::MgxEngine::load(&mgx, topo, ctx)?;
+            let (mut eng, tok_opt) = load_engine_and_tokenizer(&model, Some(&draft), topo, ctx, true)?;
+            let tok = tok_opt.unwrap();
             eng.use_graphs = !no_graphs;
-            eng.attach_dflash2(&mgx, &d_mgx)?;
 
             let g: serde_json::Value = serde_json::from_slice(&std::fs::read(&golden)?)?;
             let prompt_ids: Vec<u32> = g["prompt_ids"]
@@ -522,9 +579,8 @@ fn run(cli: Cli) -> Result<()> {
             no_graphs,
             profile,
         } => {
-            let mgx = MgxFile::open(&model)?;
             let topo = Topology::from_str_opt(&topology).unwrap_or(Topology::Tp2);
-            let mut eng = mgx_server::backend::MgxEngine::load(&mgx, topo, ctx)?;
+            let (mut eng, _) = load_engine_and_tokenizer(&model, None, topo, ctx, false)?;
             eng.use_graphs = !no_graphs;
 
             let prompt: Vec<u32> = (0..pp).map(|i| 1000 + (i as u32 % 50000)).collect();
@@ -637,19 +693,9 @@ fn run(cli: Cli) -> Result<()> {
             seed,
             spec_mode,
         } => {
-            let mgx = MgxFile::open(&model)?;
-            let tok = Tokenizer::from_bytes(
-                mgx.tokenizer_json()
-                    .ok_or_else(|| anyhow::anyhow!("missing tokenizer_json in mgx"))?
-                    .as_bytes(),
-            )
-            .map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?;
             let topo = Topology::from_str_opt(&topology).unwrap_or(Topology::Tp2);
-            let mut eng = mgx_server::backend::MgxEngine::load(&mgx, topo, ctx)?;
-            if let Some(dpath) = &draft {
-                let d_mgx = MgxFile::open(dpath)?;
-                eng.attach_dflash2(&mgx, &d_mgx)?;
-            }
+            let (mut eng, tok_opt) = load_engine_and_tokenizer(&model, draft.as_deref(), topo, ctx, true)?;
+            let tok = tok_opt.unwrap();
 
             let eff = ReasoningEffort::from_str_opt(&effort).unwrap_or(ReasoningEffort::Low);
             let rendered = render_chat_prompt(
@@ -908,21 +954,9 @@ fn run(cli: Cli) -> Result<()> {
             spec_mode,
             burst_edit,
         } => {
-            let mgx = MgxFile::open(&model)?;
-            let tok = std::sync::Arc::new(
-                Tokenizer::from_bytes(
-                    mgx.tokenizer_json()
-                        .ok_or_else(|| anyhow::anyhow!("missing tokenizer_json in mgx"))?
-                        .as_bytes(),
-                )
-                .map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?,
-            );
             let topo = Topology::from_str_opt(&topology).unwrap_or(Topology::Tp2);
-            let mut eng = mgx_server::backend::MgxEngine::load(&mgx, topo, ctx)?;
-            if let Some(dpath) = &draft {
-                let d_mgx = MgxFile::open(dpath)?;
-                eng.attach_dflash2(&mgx, &d_mgx)?;
-            }
+            let (mut eng, tok_opt) = load_engine_and_tokenizer(&model, draft.as_deref(), topo, ctx, true)?;
+            let tok = std::sync::Arc::new(tok_opt.unwrap());
             let eff = ReasoningEffort::from_str_opt(&effort).unwrap_or(ReasoningEffort::Low);
             let smode = SpecMode::from_str_opt(&spec_mode).unwrap_or(SpecMode::TreeZe);
             mgx_server::eval_multi::run_eval_multi(
@@ -938,6 +972,16 @@ fn run(cli: Cli) -> Result<()> {
                 burst_edit,
                 max_tokens,
             )
+        }
+        Cmd::InspectGguf { path, ref_mgx } => {
+            let gf = mgx_core::GgufFile::open(&path)?;
+            if let Some(rm) = ref_mgx {
+                let mgx = MgxFile::open(&rm)?;
+                gf.verify_layout_against_mgx(&mgx)?;
+            } else {
+                gf.inspect_summary();
+            }
+            Ok(())
         }
     }
 }

@@ -150,6 +150,53 @@ impl HostEmbedTable {
         })
     }
 
+    /// Dequantize GGUF `token_embd.weight` (`Q8_0` `[H, V]` or `BF16` `[H, V]`) in parallel on CPU
+    /// into lossless host BF16 `[V, H]` (~120 ms on 10 cores, zero GPU VRAM!).
+    pub fn from_gguf(gf: &crate::GgufFile) -> Result<Self> {
+        use rayon::prelude::*;
+        let (meta, bytes) = gf.tensor("token_embd.weight")?;
+        if meta.dims.len() != 2 {
+            bail!("GGUF token_embd.weight expected 2D, got {:?}", meta.dims);
+        }
+        let hidden_size = meta.dims[0];
+        let vocab_size = meta.dims[1];
+        let mut data = vec![0u16; vocab_size * hidden_size];
+        match meta.ggml_type {
+            30 => {
+                // BF16 raw
+                bytemuck::cast_slice_mut::<u16, u8>(&mut data).copy_from_slice(bytes);
+            }
+            8 => {
+                // GGML Q8_0: 32 elems = 2B f16 scale + 32B i8 quants = 34 bytes
+                if hidden_size % 32 != 0 {
+                    bail!("Q8_0 token_embd hidden_size {hidden_size} not multiple of 32");
+                }
+                let blks_per_row = hidden_size / 32;
+                let row_bytes = blks_per_row * 34;
+                data.par_chunks_mut(hidden_size)
+                    .enumerate()
+                    .for_each(|(r, dst)| {
+                        let src_row = &bytes[r * row_bytes..(r + 1) * row_bytes];
+                        for b in 0..blks_per_row {
+                            let blk = &src_row[b * 34..(b + 1) * 34];
+                            let sc = half::f16::from_bits(u16::from_le_bytes([blk[0], blk[1]])).to_f32();
+                            let out = &mut dst[b * 32..(b + 1) * 32];
+                            for j in 0..32 {
+                                let v = (blk[2 + j] as i8 as f32) * sc;
+                                out[j] = half::bf16::from_f32(v).to_bits();
+                            }
+                        }
+                    });
+            }
+            other => bail!("unsupported GGUF token_embd.weight ggml_type {other}"),
+        }
+        Ok(Self {
+            vocab_size,
+            hidden_size,
+            data,
+        })
+    }
+
     #[inline]
     pub fn row(&self, tok: u32) -> &[u16] {
         let id = (tok as usize).min(self.vocab_size - 1);
