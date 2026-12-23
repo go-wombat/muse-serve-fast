@@ -20,6 +20,14 @@ __device__ __forceinline__ uint4 ld_global_cv_u4(const uint4* ptr) {
     return v;
 }
 
+__device__ __forceinline__ uint2 ld_global_cv_u2(const uint2* ptr) {
+    uint2 v;
+    asm volatile("ld.global.cv.v2.u32 {%0, %1}, [%2];\n"
+                 : "=r"(v.x), "=r"(v.y)
+                 : "l"(ptr));
+    return v;
+}
+
 // Coalesced 128-bit (uint4 = 8 BF16 elements) write-combined publish.
 // Only threads that wrote execute __threadfence_system() to avoid PCIe fence congestion!
 // Grid: (ceil(M * H / (256 * 8))), Block: 256
@@ -105,6 +113,70 @@ extern "C" __global__ void tp2_publish_q4_wc(
                 *reinterpret_cast<const uint4*>(s_sc);
         }
         __threadfence_system();
+    }
+}
+
+// Block-32 symmetric Q6_0 quantizer -> Write-Combined mapped host memory!
+// Cuts TP=2 PCIe activation traffic by 23.5% vs Q8_0 (5,408 B/tok vs 7,072 B/tok) with
+// 16x lower quantization error than Q4_0 (63 levels in [-31, 31], near-lossless!).
+// Contiguous layout in `wc_buf` for single-DMA support:
+//   [0 .. M*H/2)          : qs_lo (low 4 bits, 2 nibbles/byte)
+//   [M*H/2 .. M*3*H/4)    : qs_hi (high 2 bits, 4 values/byte)
+//   [M*3*H/4 .. M*13*H/16): sc    (fp16 scale per 32 elements)
+// Grid: (ceil(H / 256), M), Block: 256 (8 warps = 8 blocks of 32 elements)
+extern "C" __global__ void tp2_publish_q6_wc(
+    const uint16_t* __restrict__ src,
+    uint8_t* __restrict__ wc_lo,
+    uint8_t* __restrict__ wc_hi,
+    half* __restrict__ wc_sc,
+    int H
+) {
+    int m = blockIdx.y;
+    int wid = threadIdx.x >> 5;
+    int g32 = blockIdx.x * 8 + wid;
+    int lane = threadIdx.x & 31;
+    if (g32 * 32 >= H) return;
+
+    const uint16_t* row = src + (size_t)m * H;
+    int i = g32 * 32 + lane;
+    float v = bf16_to_f32(row[i]);
+    float amax = warp_max(fabsf(v));
+    float sc = fmaxf(amax, 1e-12f) / 31.0f;
+    half sc_h = __float2half(sc);
+    float inv_sc = 1.0f / fmaxf(__half2float(sc_h), 1e-12f);
+    int q = max(-31, min(31, __float2int_rn(v * inv_sc)));
+    uint32_t u = (uint32_t)(q + 32); // 1..63 (6 bits)
+
+    uint32_t lo = u & 0xFu;
+    uint32_t hi = (u >> 4) & 0x3u;
+    uint32_t lo1 = __shfl_down_sync(0xffffffffu, lo, 1);
+    uint32_t hi1 = __shfl_down_sync(0xffffffffu, hi, 1);
+    uint32_t hi2 = __shfl_down_sync(0xffffffffu, hi, 2);
+    uint32_t hi3 = __shfl_down_sync(0xffffffffu, hi, 3);
+
+    __shared__ __align__(16) uint8_t s_lo[128];
+    __shared__ __align__(16) uint8_t s_hi[64];
+    __shared__ __align__(16) half s_sc[8];
+    if ((lane & 1) == 0) {
+        s_lo[wid * 16 + (lane >> 1)] = (uint8_t)(lo | (lo1 << 4));
+    }
+    if ((lane & 3) == 0) {
+        s_hi[wid * 8 + (lane >> 2)] = (uint8_t)(hi | (hi1 << 2) | (hi2 << 4) | (hi3 << 6));
+    }
+    if (lane == 0) s_sc[wid] = sc_h;
+    __syncthreads();
+
+    if (threadIdx.x < 8) {
+        reinterpret_cast<uint4*>(wc_lo + (size_t)m * (H >> 1) + blockIdx.x * 128)[threadIdx.x] =
+            reinterpret_cast<const uint4*>(s_lo)[threadIdx.x];
+        if (threadIdx.x < 4) {
+            reinterpret_cast<uint4*>(wc_hi + (size_t)m * (H >> 2) + blockIdx.x * 64)[threadIdx.x] =
+                reinterpret_cast<const uint4*>(s_hi)[threadIdx.x];
+        }
+        if (threadIdx.x == 0) {
+            reinterpret_cast<uint4*>(wc_sc + (size_t)m * (H >> 5) + blockIdx.x * 8)[0] =
+                *reinterpret_cast<const uint4*>(s_sc);
+        }
     }
 }
 
@@ -283,6 +355,61 @@ extern "C" __global__ void tp2_reduce_postnorm_res_fused(
                     float f1 = bf16_to_f32(sb1);
                     ss = __fmaf_rn(f0, f0, ss);
                     ss = __fmaf_rn(f1, f1, ss);
+                }
+                sv4[v * 4 + c] = *reinterpret_cast<const uint4*>(out8);
+            }
+        }
+    } else if (peer_mode == 6) {
+        // peer_mode == 6: Q6_0 contiguous [qs_lo (M*H/2) | qs_hi (M*H/4) | sc (M*H/32)]
+        // `peer_bf16` carries `qs_hi` ptr (reused arg slot!) to avoid changing kernel ABI!
+        if (threadIdx.x < 26) {
+            uint4 sc8 = ld_global_cv_u4(&reinterpret_cast<const uint4*>(ps_row)[threadIdx.x]);
+            const half* hp = reinterpret_cast<const half*>(&sc8);
+            #pragma unroll
+            for (int k = 0; k < 8; k++) {
+                s_ps[threadIdx.x * 8 + k] = __half2float(hp[k]);
+            }
+        }
+        __syncthreads();
+        const uint4* lv4 = reinterpret_cast<const uint4*>(loc_row);
+        const uint4* lo4 = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(peer_qs) + (size_t)t * (H >> 1));
+        const uint2* hi2 = reinterpret_cast<const uint2*>(reinterpret_cast<const uint8_t*>(peer_bf16) + (size_t)t * (H >> 2));
+        uint4* sv4 = reinterpret_cast<uint4*>(s_v);
+        int n32 = H >> 5; // 208 blocks of 32 elements
+        for (int v = threadIdx.x; v < n32; v += 256) {
+            uint4 ql = ld_global_cv_u4(&lo4[v]); // 16 bytes = 32 low nibbles
+            uint2 qh = ld_global_cv_u2(&hi2[v]); // 8 bytes = 32 high 2-bit pairs
+            float sc = s_ps[v];
+            const uint8_t* lb = reinterpret_cast<const uint8_t*>(&ql);
+            const uint8_t* hb = reinterpret_cast<const uint8_t*>(&qh);
+            #pragma unroll
+            for (int c = 0; c < 4; c++) {
+                uint4 lu = lv4[v * 4 + c];
+                const uint16_t* lp = reinterpret_cast<const uint16_t*>(&lu);
+                uint16_t out8[8];
+                #pragma unroll
+                for (int b = 0; b < 2; b++) {
+                    uint8_t hb_byte = hb[c * 2 + b];
+                    uint8_t lb0 = lb[c * 4 + b * 2];
+                    uint8_t lb1 = lb[c * 4 + b * 2 + 1];
+                    int q0 = (int)((lb0 & 0xFu) | ((hb_byte & 0x3u) << 4)) - 32;
+                    int q1 = (int)((lb0 >> 4)   | (((hb_byte >> 2) & 0x3u) << 4)) - 32;
+                    int q2 = (int)((lb1 & 0xFu) | (((hb_byte >> 4) & 0x3u) << 4)) - 32;
+                    int q3 = (int)((lb1 >> 4)   | (((hb_byte >> 6) & 0x3u) << 4)) - 32;
+                    uint16_t sb0 = f32_to_bf16(bf16_to_f32(lp[b * 4 + 0]) + (float)q0 * sc);
+                    uint16_t sb1 = f32_to_bf16(bf16_to_f32(lp[b * 4 + 1]) + (float)q1 * sc);
+                    uint16_t sb2 = f32_to_bf16(bf16_to_f32(lp[b * 4 + 2]) + (float)q2 * sc);
+                    uint16_t sb3 = f32_to_bf16(bf16_to_f32(lp[b * 4 + 3]) + (float)q3 * sc);
+                    out8[b * 4 + 0] = sb0;
+                    out8[b * 4 + 1] = sb1;
+                    out8[b * 4 + 2] = sb2;
+                    out8[b * 4 + 3] = sb3;
+                    float f0 = bf16_to_f32(sb0), f1 = bf16_to_f32(sb1);
+                    float f2 = bf16_to_f32(sb2), f3 = bf16_to_f32(sb3);
+                    ss = __fmaf_rn(f0, f0, ss);
+                    ss = __fmaf_rn(f1, f1, ss);
+                    ss = __fmaf_rn(f2, f2, ss);
+                    ss = __fmaf_rn(f3, f3, ss);
                 }
                 sv4[v * 4 + c] = *reinterpret_cast<const uint4*>(out8);
             }
@@ -571,4 +698,51 @@ extern "C" __global__ void tp2_dflash_swiglu(
         reinterpret_cast<uint16_t*>(&result)[i] = f32_to_bf16((g / (1.0f + __expf(-g))) * u);
     }
     out[t * stride + v] = result;
+}
+
+// Add peer Q8_0 (WC mapped host memory) into local BF16 [M, H] in-place (coalesced uint4 PCIe reads!).
+// Used by 50/50 TP=2 DFlash-2 mlp_dn so GPU1 returns 113 KB Q8 (2.25x less than BF16 SwiGLU) overlapped!
+// Grid: (M), Block: 256
+extern "C" __global__ void tp2_add_q8_to_bf16_inplace(
+    uint16_t* __restrict__ dst,
+    const int8_t* __restrict__ peer_qs,
+    const half* __restrict__ peer_sc,
+    int H
+) {
+    int t = blockIdx.x;
+    uint16_t* d_row = dst + (size_t)t * H;
+    const int8_t* pq_row = peer_qs + (size_t)t * H;
+    const half* ps_row = peer_sc + (size_t)t * (H >> 5);
+
+    __shared__ float s_ps[208];
+    if (threadIdx.x < 26) {
+        uint4 sc8 = ld_global_cv_u4(&reinterpret_cast<const uint4*>(ps_row)[threadIdx.x]);
+        const half* hp = reinterpret_cast<const half*>(&sc8);
+        #pragma unroll
+        for (int k = 0; k < 8; k++) {
+            s_ps[threadIdx.x * 8 + k] = __half2float(hp[k]);
+        }
+    }
+    __syncthreads();
+
+    uint4* dv4 = reinterpret_cast<uint4*>(d_row);
+    const uint4* pq4 = reinterpret_cast<const uint4*>(pq_row);
+    int n16 = H >> 4;
+    for (int v = threadIdx.x; v < n16; v += 256) {
+        uint4 qu = ld_global_cv_u4(&pq4[v]);
+        uint4 l0 = dv4[v * 2];
+        uint4 l1 = dv4[v * 2 + 1];
+        float sc = s_ps[v >> 1];
+        const int8_t* qp = reinterpret_cast<const int8_t*>(&qu);
+        const uint16_t* lp0 = reinterpret_cast<const uint16_t*>(&l0);
+        const uint16_t* lp1 = reinterpret_cast<const uint16_t*>(&l1);
+        uint16_t o0[8], o1[8];
+        #pragma unroll
+        for (int k = 0; k < 8; k++) {
+            o0[k] = f32_to_bf16(bf16_to_f32(lp0[k]) + (float)qp[k] * sc);
+            o1[k] = f32_to_bf16(bf16_to_f32(lp1[k]) + (float)qp[8 + k] * sc);
+        }
+        dv4[v * 2] = *reinterpret_cast<const uint4*>(o0);
+        dv4[v * 2 + 1] = *reinterpret_cast<const uint4*>(o1);
+    }
 }

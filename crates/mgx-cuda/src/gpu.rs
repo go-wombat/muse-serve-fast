@@ -297,6 +297,22 @@ impl Gpu {
         });
     }
 
+    /// Optimal CTA grid count for strided `lm_head_fq4_i8_mma_bn64_topk` (avoids 36-SM wave tails!).
+    pub fn lm_head_ctas(&self) -> usize {
+        if let Ok(v) = std::env::var("MGX_LM_CTAS") {
+            if let Ok(n) = v.parse::<usize>() {
+                return n.clamp(36, crate::weights::Q2_SCREEN_CTAS);
+            }
+        }
+        // 36 SMs (RTX 5060 Ti): 108 CTAs = 1 persistent wave (3 CTAs/SM), zero tail wave!
+        // 82 SMs (RTX 3090): 328 CTAs = 4 * 82 SMs.
+        if self.sms <= 48 {
+            (self.sms * 3).clamp(36, crate::weights::Q2_SCREEN_CTAS)
+        } else {
+            (self.sms * 4).clamp(64, crate::weights::Q2_SCREEN_CTAS)
+        }
+    }
+
     fn load_module(image: &[u8]) -> Result<cu::CUmodule> {
         unsafe {
             // Ensure 8-byte alignment for cuModuleLoadData

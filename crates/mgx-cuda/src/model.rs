@@ -35,9 +35,11 @@ struct RankKernels {
     gemm_fq4_i8_mma_bn64: Kernel,
     gemm_fq4_i8_mma_bn64_q8: Kernel,
     gemm_fq4_i8_mma_prefill: Kernel,
+    gemm_fq4_i8_mma_prefill_q8: Kernel,
     gemm_fq4_i8_mma_prefill64: Kernel,
     lm_head_fq4_i8_f32: Kernel,
     lm_head_fq4_i8_mma_bn64_topk: Kernel,
+    lm_head_fq4_i8_mma_bm32_bn64_topk: Kernel,
     topk64_stage1: Kernel,
     topk64_stage2: Kernel,
     q2_prep_x_gsum32: Kernel,
@@ -51,6 +53,7 @@ struct RankKernels {
     compact_tree_taps: Kernel,
     tp2_publish_bf16_wc: Kernel,
     tp2_publish_q8_wc: Kernel,
+    tp2_publish_q6_wc: Kernel,
     tp2_publish_q4_wc: Kernel,
     tp2_reduce_postnorm_res_fused: Kernel,
     tp2_pull_bf16_rmsnorm_quant: Kernel,
@@ -72,9 +75,11 @@ impl RankKernels {
             gemm_fq4_i8_mma_bn64: gpu.kernel("gemm_fq4_i8_mma_bn64")?,
             gemm_fq4_i8_mma_bn64_q8: gpu.kernel("gemm_fq4_i8_mma_bn64_q8")?,
             gemm_fq4_i8_mma_prefill: gpu.kernel("gemm_fq4_i8_mma_prefill")?,
+            gemm_fq4_i8_mma_prefill_q8: gpu.kernel("gemm_fq4_i8_mma_prefill_q8")?,
             gemm_fq4_i8_mma_prefill64: gpu.kernel("gemm_fq4_i8_mma_prefill64")?,
             lm_head_fq4_i8_f32: gpu.kernel("lm_head_fq4_i8_f32")?,
             lm_head_fq4_i8_mma_bn64_topk: gpu.kernel("lm_head_fq4_i8_mma_bn64_topk")?,
+            lm_head_fq4_i8_mma_bm32_bn64_topk: gpu.kernel("lm_head_fq4_i8_mma_bm32_bn64_topk")?,
             topk64_stage1: gpu.kernel("topk64_stage1")?,
             topk64_stage2: gpu.kernel("topk64_stage2")?,
             q2_prep_x_gsum32: gpu.kernel("q2_prep_x_gsum32")?,
@@ -88,6 +93,7 @@ impl RankKernels {
             compact_tree_taps: gpu.kernel("compact_tree_taps")?,
             tp2_publish_bf16_wc: gpu.kernel("tp2_publish_bf16_wc")?,
             tp2_publish_q8_wc: gpu.kernel("tp2_publish_q8_wc")?,
+            tp2_publish_q6_wc: gpu.kernel("tp2_publish_q6_wc")?,
             tp2_publish_q4_wc: gpu.kernel("tp2_publish_q4_wc")?,
             tp2_reduce_postnorm_res_fused: gpu.kernel("tp2_reduce_postnorm_res_fused")?,
             tp2_pull_bf16_rmsnorm_quant: gpu.kernel("tp2_pull_bf16_rmsnorm_quant")?,
@@ -277,8 +283,9 @@ impl Drop for RankState {
 
 enum Projection {
     Local,
-    Published,
+    Published(usize),
     Receiving(Event),
+    PublishedAndReceiving(Event),
 }
 
 pub struct MgxEngine {
@@ -340,7 +347,7 @@ impl MgxEngine {
                 kv_tot as f64 / 1e9,
                 (w.vram_bytes + kv_tot) as f64 / 1e9
             );
-            let attn_rx = if r == 1 { Some((gpu.event()?, gpu.event()?)) } else { None };
+            let attn_rx = if tp_size == 2 { Some((gpu.event()?, gpu.event()?)) } else { None };
             ranks.push(RankState { gpu, k, w, kv, pp_peer_kv, s, attn_rx });
         }
 
@@ -394,6 +401,7 @@ impl MgxEngine {
         self.pp_synced = 0;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn launch_tp_projection(
         rs: &RankState,
         mat: &Fq4Matrix,
@@ -402,28 +410,92 @@ impl MgxEngine {
         mode: u8,
         sync_slot: usize,
         flag_val: u32,
+        allow_rx_dma: bool,
     ) -> Result<Projection> {
-        if let Some(ex) = ex.filter(|_| m == 16 && mode == 2 && mat.n % 64 == 0) {
-            let ping = sync_slot & 1;
+        let ping = sync_slot & 1;
+        // Q6_0 mode (mode == 6): Rank 1 overlaps H2D DMA of Rank 0's Q6 buffer during o_proj,
+        // then both publish contiguous Q6_0 (23.5% smaller than Q8_0, 16x finer than Q4_0!).
+        if let Some(ex) = ex.filter(|_| (m == 16 || m == 32) && mode == 6 && ping == 0) {
+            if rs.w.rank == 1 {
+                if let Some((start, done)) = rs.attn_rx {
+                    let src = ex
+                        .payload_buf
+                        .host_ptr()
+                        .wrapping_add(crate::handoff::OFF_BUF_G0_TO_G1);
+                    let len = (m * mat.n * 13) / 16; // lo(1/2) + hi(1/4) + sc(1/16) = 13/16
+                    debug_assert!(len <= rs.s.part_o.bytes);
+                    rs.gpu.record(start, false)?;
+                    rs.gpu.wait_event(start, true)?;
+                    rs.gpu.wait_value_side(ex.flag_g0_to_g1(sync_slot * 4), flag_val)?;
+                    rs.gpu.htod_ptr_side(rs.s.part_o.ptr, src, len)?;
+                    rs.gpu.record(done, true)?;
+                    Self::launch_fq4_linear(rs, mat, rs.s.partial_h.ptr, m)?;
+                    return Ok(Projection::Receiving(done));
+                }
+            }
+        }
+        if let Some(ex) = ex.filter(|_| (m == 16 || m == 32) && mode == 2 && mat.n % 64 == 0) {
             let bytes = m * mat.n;
-            // Even slots carry attention. Rank 1 can reuse the merged attention
-            // scratch to receive rank 0's packed Q8 rows during its own projection.
-            if let (0, Some((start, done))) = (ping, rs.attn_rx) {
-                let src = ex.payload_buf.host_ptr().wrapping_add(crate::handoff::OFF_BUF_G0_TO_G1);
-                let len = bytes + bytes / 16; // one fp16 scale per 32 values
-                debug_assert!(len <= rs.s.part_o.bytes);
-                rs.gpu.record(start, false)?;
-                rs.gpu.wait_event(start, true)?;
-                rs.gpu.wait_value_side(ex.flag_g0_to_g1(sync_slot * 4), flag_val)?;
-                rs.gpu.htod_ptr_side(rs.s.part_o.ptr, src, len)?;
-                rs.gpu.record(done, true)?;
-                Self::launch_fq4_linear(rs, mat, rs.s.partial_h.ptr, m)?;
-                return Ok(Projection::Receiving(done));
+            // Contiguous qs + sc layout enables single-DMA H2D side-stream receive on both attn & MLP!
+            let sc_offset = bytes;
+            // Asymmetric PCIe schedule tuned for box2 (GPU0 x8, GPU1 x4):
+            // - On o_proj (ping==0): Rank 1 runs plain launch_fq4_linear (3 CTAs/SM, zero PCIe x4
+            //   WC contention during side-DMA!) followed by coalesced tp2_publish_q8_wc.
+            // - On mlp_dn (ping==1): BOTH ranks fuse Q8 publish into mlp_dn (long 88us window hides
+            //   WC traffic!), AND GPU0 overlaps side-stream H2D DMA of Rank 1's Q8 payload (-0.35ms M=16, -3.3ms M=32!).
+            if ping == 0 && rs.w.rank == 1 {
+                if let Some((start, done)) = rs.attn_rx {
+                    let src = ex
+                        .payload_buf
+                        .host_ptr()
+                        .wrapping_add(crate::handoff::OFF_BUF_G0_TO_G1);
+                    let len = bytes + bytes / 16;
+                    debug_assert!(len <= rs.s.part_o.bytes);
+                    rs.gpu.record(start, false)?;
+                    rs.gpu.wait_event(start, true)?;
+                    rs.gpu.wait_value_side(ex.flag_g0_to_g1(sync_slot * 4), flag_val)?;
+                    rs.gpu.htod_ptr_side(rs.s.part_o.ptr, src, len)?;
+                    rs.gpu.record(done, true)?;
+                    Self::launch_fq4_linear(rs, mat, rs.s.partial_h.ptr, m)?;
+                    return Ok(Projection::Receiving(done));
+                }
+            }
+            let rx_mode: u8 = std::env::var("MGX_RX_DMA")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(1);
+            let want_rx = match rx_mode {
+                0 => false,
+                1 => rs.w.rank == 0 && ping == 1 && allow_rx_dma,
+                2 => rs.w.rank == 0 && allow_rx_dma,
+                _ => false,
+            };
+            let mut rx_done = None;
+            if want_rx {
+                if let Some((start, done)) = rs.attn_rx {
+                    let src = ex
+                        .payload_buf
+                        .host_ptr()
+                        .wrapping_add(crate::handoff::OFF_BUF_G1_TO_G0 + ping * crate::handoff::SLOT_BYTES);
+                    let peer_flag = ex.flag_g1_to_g0(sync_slot * 4);
+                    let len = bytes + bytes / 16;
+                    debug_assert!(len <= rs.s.part_o.bytes);
+                    rs.gpu.record(start, false)?;
+                    rs.gpu.wait_event(start, true)?;
+                    rs.gpu.wait_value_side(peer_flag, flag_val)?;
+                    rs.gpu.htod_ptr_side(rs.s.part_o.ptr, src, len)?;
+                    rs.gpu.record(done, true)?;
+                    rx_done = Some(done);
+                }
             }
             let buf = if rs.w.rank == 0 { ex.buf_g0_to_g1(ping) } else { ex.buf_g1_to_g0(ping) };
-            let sc_offset = if ping == 0 { bytes } else { SLOT_SC_OFFSET };
+            let kern = if m == 16 {
+                rs.k.gemm_fq4_i8_mma_bn64_q8
+            } else {
+                rs.k.gemm_fq4_i8_mma_prefill_q8
+            };
             rs.gpu.launch(
-                rs.k.gemm_fq4_i8_mma_bn64_q8,
+                kern,
                 ((mat.n / 64) as u32, 1, 1),
                 128,
                 0,
@@ -441,7 +513,10 @@ impl MgxEngine {
                     Arg::P(buf + sc_offset as u64),
                 ],
             )?;
-            return Ok(Projection::Published);
+            return Ok(match rx_done {
+                Some(done) => Projection::PublishedAndReceiving(done),
+                None => Projection::Published(sc_offset),
+            });
         }
         Self::launch_fq4_linear(rs, mat, rs.s.partial_h.ptr, m)?;
         Ok(Projection::Local)
@@ -567,13 +642,20 @@ impl MgxEngine {
         let i_loc = cfg.intermediate_size / tp;
         let scale = cfg.attn_scale();
         let swa = cfg.sliding_window;
-        // Wave-5C: MGX_TP2_Q4=0 (Q8_0 default for m>=4), 1 (Q4_0 attn+MLP), 2 (Q8_0 attn + Q4_0 MLP)
+        // Wave-5C + Q6: MGX_TP2_Q6=1 (Q6_0 attn + Q8_0 overlapped MLP), 2 (Q6_0 both);
+        // MGX_TP2_Q4=0 (Q8_0 default for m>=4), 1 (Q4_0 attn+MLP), 2 (Q8_0 attn + Q4_0 MLP)
+        let tp2_q6_mode: u8 = std::env::var("MGX_TP2_Q6")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
         let tp2_q4_mode: u8 = std::env::var("MGX_TP2_Q4")
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
         let attn_wc_mode: u8 = if m < 4 {
             1
+        } else if tp2_q6_mode >= 1 {
+            6
         } else if tp2_q4_mode == 1 {
             4
         } else {
@@ -581,6 +663,8 @@ impl MgxEngine {
         };
         let mlp_wc_mode: u8 = if m < 4 {
             1
+        } else if tp2_q6_mode == 2 {
+            6
         } else if tp2_q4_mode == 1 || tp2_q4_mode == 2 {
             4
         } else {
@@ -766,7 +850,8 @@ impl MgxEngine {
             )?;
 
             // Row-parallel o_proj -> Fused AllReduce + PostAttnNorm + Residual + PreFFNNorm + INT8 Quant!
-            let output = Self::launch_tp_projection(rs, &lw.o_proj, m, ex, attn_wc_mode, l * 2, flag_val)?;
+            let allow_rx_dma = !(spec_commit && l >= DFLASH_TAPS[DFLASH_TAPS.len() - 1]);
+            let output = Self::launch_tp_projection(rs, &lw.o_proj, m, ex, attn_wc_mode, l * 2, flag_val, allow_rx_dma)?;
             Self::tp2_allreduce_postnorm_fused(
                 rs,
                 ex,
@@ -798,7 +883,7 @@ impl MgxEngine {
                     Arg::I(i_loc as i32),
                 ],
             )?;
-            let output = Self::launch_tp_projection(rs, &lw.mlp_dn, m, ex, mlp_wc_mode, l * 2 + 1, flag_val)?;
+            let output = Self::launch_tp_projection(rs, &lw.mlp_dn, m, ex, mlp_wc_mode, l * 2 + 1, flag_val, allow_rx_dma)?;
 
             // Fused AllReduce + PostFFNNorm + Residual + NEXT Layer input_norm (or final_norm!) + INT8 Quant!
             let (next_norm_ptr, quant_last_only) = if l + 1 < n_layers {
@@ -943,23 +1028,45 @@ impl MgxEngine {
                 )?;
             } else {
                 // Exact FRAC_Q4_G256 2-stage cp.async BN=64 fused Top-4/CTA (ZERO 6.5MB logit HBM write!)
-                // Supports both M=16 (1 call) and Wave-5D M=32 (2x16-token slices -> single topk64_stage2!)
-                for chunk_off in (0..lm_m).step_by(16) {
-                    let cm = (lm_m - chunk_off).min(16);
+                // Single weight pass for BOTH M<=16 (BM=16) AND M=17..32 (BM=32)!
+                let lm_ctas = rs.gpu.lm_head_ctas();
+                if lm_m > 16 {
                     rs.gpu.launch(
-                        rs.k.lm_head_fq4_i8_mma_bn64_topk,
-                        (Q2_SCREEN_CTAS as u32, 1, 1),
+                        rs.k.lm_head_fq4_i8_mma_bm32_bn64_topk,
+                        (lm_ctas as u32, 1, 1),
                         128,
                         0,
                         &[
                             Arg::P(rs.w.lm_head.qw.ptr),
                             Arg::P(rs.w.lm_head.sc_off_gm.ptr),
-                            Arg::P(rs.s.xq.ptr + (chunk_off * h) as u64),
-                            Arg::P(rs.s.x_scale.ptr + (chunk_off * 4) as u64),
-                            Arg::P(rs.s.x_gsum.ptr + (chunk_off * (h / 256) * 4) as u64),
-                            Arg::P(rs.s.tk_part_val.ptr + (chunk_off * Q2_SCREEN_CTAS * 4 * 4) as u64),
-                            Arg::P(rs.s.tk_part_id.ptr + (chunk_off * Q2_SCREEN_CTAS * 4 * 4) as u64),
-                            Arg::I(cm as i32),
+                            Arg::P(rs.s.xq.ptr),
+                            Arg::P(rs.s.x_scale.ptr),
+                            Arg::P(rs.s.x_gsum.ptr),
+                            Arg::P(rs.s.tk_part_val.ptr),
+                            Arg::P(rs.s.tk_part_id.ptr),
+                            Arg::I(lm_m as i32),
+                            Arg::I(rs.w.lm_head.n as i32),
+                            Arg::I(rs.w.lm_head.k as i32),
+                            Arg::I(rs.w.vocab_offset as i32),
+                            Arg::F(cfg.output_multiplier),
+                            Arg::F(cfg.final_logit_softcapping),
+                        ],
+                    )?;
+                } else {
+                    rs.gpu.launch(
+                        rs.k.lm_head_fq4_i8_mma_bn64_topk,
+                        (lm_ctas as u32, 1, 1),
+                        128,
+                        0,
+                        &[
+                            Arg::P(rs.w.lm_head.qw.ptr),
+                            Arg::P(rs.w.lm_head.sc_off_gm.ptr),
+                            Arg::P(rs.s.xq.ptr),
+                            Arg::P(rs.s.x_scale.ptr),
+                            Arg::P(rs.s.x_gsum.ptr),
+                            Arg::P(rs.s.tk_part_val.ptr),
+                            Arg::P(rs.s.tk_part_id.ptr),
+                            Arg::I(lm_m as i32),
                             Arg::I(rs.w.lm_head.n as i32),
                             Arg::I(rs.w.lm_head.k as i32),
                             Arg::I(rs.w.vocab_offset as i32),
@@ -978,7 +1085,7 @@ impl MgxEngine {
                         Arg::P(rs.s.tk_part_id.ptr),
                         Arg::P(out_val_ptr),
                         Arg::P(out_id_ptr),
-                        Arg::I((Q2_SCREEN_CTAS * 4) as i32),
+                        Arg::I((lm_ctas * 4) as i32),
                         Arg::I(TOPK_EXCHANGE as i32),
                     ],
                 )?;
@@ -1032,7 +1139,23 @@ impl MgxEngine {
                 )
             };
 
-            if wc_mode == 4 {
+            if wc_mode == 6 {
+                let lo_bytes = (m * h) / 2;
+                let hi_bytes = (m * h) / 4;
+                rs.gpu.launch(
+                    rs.k.tp2_publish_q6_wc,
+                    ((h as u32).div_ceil(256), m as u32, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(rs.s.partial_h.ptr),
+                        Arg::P(my_buf),
+                        Arg::P(my_buf + lo_bytes as u64),
+                        Arg::P(my_buf + (lo_bytes + hi_bytes) as u64),
+                        Arg::I(h as i32),
+                    ],
+                )?;
+            } else if wc_mode == 4 {
                 rs.gpu.launch(
                     rs.k.tp2_publish_q4_wc,
                     ((h as u32).div_ceil(256), m as u32, 1),
@@ -1045,7 +1168,8 @@ impl MgxEngine {
                         Arg::I(h as i32),
                     ],
                 )?;
-            } else if wc_mode == 2 && !matches!(output, Projection::Published) {
+            } else if wc_mode == 2 && matches!(output, Projection::Local | Projection::Receiving(_)) {
+                let my_sc_off = if (m == 16 || m == 32) && h % 64 == 0 { m * h } else { SLOT_SC_OFFSET };
                 rs.gpu.launch(
                     rs.k.tp2_publish_q8_wc,
                     (((h * m) as u32).div_ceil(1024), 1, 1),
@@ -1054,7 +1178,7 @@ impl MgxEngine {
                     &[
                         Arg::P(rs.s.partial_h.ptr),
                         Arg::P(my_buf),
-                        Arg::P(my_buf + SLOT_SC_OFFSET as u64),
+                        Arg::P(my_buf + my_sc_off as u64),
                         Arg::I((h * m) as i32),
                     ],
                 )?;
@@ -1070,17 +1194,45 @@ impl MgxEngine {
                 )?;
             }
             rs.gpu.write_value(my_flag, flag_val)?;
-            if let Projection::Receiving(done) = output {
-                rs.gpu.wait_event(done, false)?;
-                (0u64, rs.s.part_o.ptr, rs.s.part_o.ptr + (m * h) as u64, 2i32)
-            } else {
-                rs.gpu.wait_value(peer_flag, flag_val)?;
-                if wc_mode == 4 {
-                    (0u64, peer_buf, peer_buf + SLOT_SC_OFFSET as u64, 4i32)
-                } else if wc_mode == 2 {
-                    (0u64, peer_buf, peer_buf + SLOT_SC_OFFSET as u64, 2i32)
-                } else {
-                    (peer_buf, 0u64, 0u64, 1i32)
+            match output {
+                Projection::Receiving(done) | Projection::PublishedAndReceiving(done) => {
+                    rs.gpu.wait_event(done, false)?;
+                    if wc_mode == 6 {
+                        let lo_bytes = (m * h) / 2;
+                        let hi_bytes = (m * h) / 4;
+                        (
+                            rs.s.part_o.ptr + lo_bytes as u64,
+                            rs.s.part_o.ptr,
+                            rs.s.part_o.ptr + (lo_bytes + hi_bytes) as u64,
+                            6i32,
+                        )
+                    } else {
+                        (0u64, rs.s.part_o.ptr, rs.s.part_o.ptr + (m * h) as u64, 2i32)
+                    }
+                }
+                Projection::Published(sc_off) => {
+                    rs.gpu.wait_value(peer_flag, flag_val)?;
+                    (0u64, peer_buf, peer_buf + sc_off as u64, 2i32)
+                }
+                Projection::Local => {
+                    rs.gpu.wait_value(peer_flag, flag_val)?;
+                    if wc_mode == 6 {
+                        let lo_bytes = (m * h) / 2;
+                        let hi_bytes = (m * h) / 4;
+                        (
+                            peer_buf + lo_bytes as u64,
+                            peer_buf,
+                            peer_buf + (lo_bytes + hi_bytes) as u64,
+                            6i32,
+                        )
+                    } else if wc_mode == 4 {
+                        (0u64, peer_buf, peer_buf + SLOT_SC_OFFSET as u64, 4i32)
+                    } else if wc_mode == 2 {
+                        let sc_off = if (m == 16 || m == 32) && h % 64 == 0 { m * h } else { SLOT_SC_OFFSET };
+                        (0u64, peer_buf, peer_buf + sc_off as u64, 2i32)
+                    } else {
+                        (peer_buf, 0u64, 0u64, 1i32)
+                    }
                 }
             }
         } else {
@@ -2304,12 +2456,16 @@ impl MgxEngine {
         let i_loc = cfg.intermediate_size / tp;
         let scale = cfg.attn_scale();
         let swa = cfg.sliding_window;
+        let tp2_q6_mode: u8 = std::env::var("MGX_TP2_Q6")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
         let tp2_q4_mode: u8 = std::env::var("MGX_TP2_Q4")
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
-        let attn_wc_mode: u8 = if m < 4 { 1 } else if tp2_q4_mode == 1 { 4 } else { 2 };
-        let mlp_wc_mode: u8 = if m < 4 { 1 } else if tp2_q4_mode == 1 || tp2_q4_mode == 2 { 4 } else { 2 };
+        let attn_wc_mode: u8 = if m < 4 { 1 } else if tp2_q6_mode >= 1 { 6 } else if tp2_q4_mode == 1 { 4 } else { 2 };
+        let mlp_wc_mode: u8 = if m < 4 { 1 } else if tp2_q6_mode == 2 { 6 } else if tp2_q4_mode == 1 || tp2_q4_mode == 2 { 4 } else { 2 };
 
         let run_r0 = |rs: &RankState, evs: &[crate::gpu::Event]| -> Result<()> {
             let mut ei = 0usize;
@@ -2374,7 +2530,7 @@ impl MgxEngine {
                     Arg::I(n_q as i32), Arg::I(n_kv as i32), Arg::I(layer_splits as i32),
                 ])?;
                 rec(&mut ei)?; // 3: attn_merge_q
-                let output = Self::launch_tp_projection(rs, &lw.o_proj, m, ex, attn_wc_mode, l * 2, flag_val)?;
+                let output = Self::launch_tp_projection(rs, &lw.o_proj, m, ex, attn_wc_mode, l * 2, flag_val, true)?;
                 rec(&mut ei)?; // 4: o_proj
                 Self::tp2_allreduce_postnorm_fused(
                     rs, ex, lw.post_attn_norm.ptr, lw.pre_ffn_norm.ptr, m, h,
@@ -2388,7 +2544,7 @@ impl MgxEngine {
                     Arg::P(rs.s.x_gsum.ptr), Arg::I(i_loc as i32),
                 ])?;
                 rec(&mut ei)?; // 7: swiglu
-                let output = Self::launch_tp_projection(rs, &lw.mlp_dn, m, ex, mlp_wc_mode, l * 2 + 1, flag_val)?;
+                let output = Self::launch_tp_projection(rs, &lw.mlp_dn, m, ex, mlp_wc_mode, l * 2 + 1, flag_val, true)?;
                 rec(&mut ei)?; // 8: mlp_dn
                 let (next_norm_ptr, quant_last_only) = if l + 1 < n_layers {
                     (rs.w.layers[l + 1].input_norm.ptr, false)
@@ -2439,16 +2595,21 @@ impl MgxEngine {
                     Arg::I(64 * 16), Arg::I(TOPK_EXCHANGE as i32),
                 ])?;
             } else {
-                for chunk_off in (0..lm_m).step_by(16) {
-                    let cm = (lm_m - chunk_off).min(16);
-                    rs.gpu.launch(rs.k.lm_head_fq4_i8_mma_bn64_topk, (Q2_SCREEN_CTAS as u32, 1, 1), 128, 0, &[
+                let lm_ctas = rs.gpu.lm_head_ctas();
+                if lm_m > 16 {
+                    rs.gpu.launch(rs.k.lm_head_fq4_i8_mma_bm32_bn64_topk, (lm_ctas as u32, 1, 1), 128, 0, &[
                         Arg::P(rs.w.lm_head.qw.ptr), Arg::P(rs.w.lm_head.sc_off_gm.ptr),
-                        Arg::P(rs.s.xq.ptr + (chunk_off * h) as u64),
-                        Arg::P(rs.s.x_scale.ptr + (chunk_off * 4) as u64),
-                        Arg::P(rs.s.x_gsum.ptr + (chunk_off * (h / 256) * 4) as u64),
-                        Arg::P(rs.s.tk_part_val.ptr + (chunk_off * Q2_SCREEN_CTAS * 4 * 4) as u64),
-                        Arg::P(rs.s.tk_part_id.ptr + (chunk_off * Q2_SCREEN_CTAS * 4 * 4) as u64),
-                        Arg::I(cm as i32), Arg::I(rs.w.lm_head.n as i32), Arg::I(rs.w.lm_head.k as i32),
+                        Arg::P(rs.s.xq.ptr), Arg::P(rs.s.x_scale.ptr), Arg::P(rs.s.x_gsum.ptr),
+                        Arg::P(rs.s.tk_part_val.ptr), Arg::P(rs.s.tk_part_id.ptr),
+                        Arg::I(lm_m as i32), Arg::I(rs.w.lm_head.n as i32), Arg::I(rs.w.lm_head.k as i32),
+                        Arg::I(rs.w.vocab_offset as i32), Arg::F(cfg.output_multiplier), Arg::F(cfg.final_logit_softcapping),
+                    ])?;
+                } else {
+                    rs.gpu.launch(rs.k.lm_head_fq4_i8_mma_bn64_topk, (lm_ctas as u32, 1, 1), 128, 0, &[
+                        Arg::P(rs.w.lm_head.qw.ptr), Arg::P(rs.w.lm_head.sc_off_gm.ptr),
+                        Arg::P(rs.s.xq.ptr), Arg::P(rs.s.x_scale.ptr), Arg::P(rs.s.x_gsum.ptr),
+                        Arg::P(rs.s.tk_part_val.ptr), Arg::P(rs.s.tk_part_id.ptr),
+                        Arg::I(lm_m as i32), Arg::I(rs.w.lm_head.n as i32), Arg::I(rs.w.lm_head.k as i32),
                         Arg::I(rs.w.vocab_offset as i32), Arg::F(cfg.output_multiplier), Arg::F(cfg.final_logit_softcapping),
                     ])?;
                 }
@@ -2456,7 +2617,7 @@ impl MgxEngine {
                 rs.gpu.launch(rs.k.topk64_stage2, (lm_m as u32, 1, 1), 256, 0, &[
                     Arg::P(rs.s.tk_part_val.ptr), Arg::P(rs.s.tk_part_id.ptr),
                     Arg::P(rs.s.tk_val.ptr), Arg::P(rs.s.tk_id.ptr),
-                    Arg::I((Q2_SCREEN_CTAS * 4) as i32), Arg::I(TOPK_EXCHANGE as i32),
+                    Arg::I((lm_ctas * 4) as i32), Arg::I(TOPK_EXCHANGE as i32),
                 ])?;
             }
             if let Some(ex) = ex {

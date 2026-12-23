@@ -53,12 +53,15 @@ extern "C" __global__ void compact_tree_taps(
     }
 }
 
-// Plain RMSNorm BF16 -> BF16 (used for hidden_norm and layer 0 input_layernorm).
+// Plain RMSNorm BF16 -> BF16 (+ optional fused INT8 quant when xq != nullptr for quantized kproj!).
 // Grid: (M), Block: 256
 extern "C" __global__ void dflash_rmsnorm_bf16(
     const uint16_t* __restrict__ x,
     const float* __restrict__ w,
     uint16_t* __restrict__ y,
+    int8_t* __restrict__ xq,
+    float* __restrict__ x_scale,
+    float* __restrict__ x_gsum,
     int H,
     float eps
 ) {
@@ -66,6 +69,9 @@ extern "C" __global__ void dflash_rmsnorm_bf16(
     const uint16_t* xrow = x + (size_t)t * H;
     uint16_t* yrow = y + (size_t)t * H;
     __shared__ float smem[8];
+    __shared__ float s_inv;
+    __shared__ float s_scale;
+    __shared__ __align__(16) uint16_t s_v[6656];
     int wid = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
 
@@ -80,12 +86,59 @@ extern "C" __global__ void dflash_rmsnorm_bf16(
     if (wid == 0) {
         float s = (lane < 8) ? smem[lane] : 0.0f;
         s = warp_sum(s);
-        if (lane == 0) smem[0] = rsqrtf(s / (float)H + eps);
+        if (lane == 0) s_inv = rsqrtf(s / (float)H + eps);
     }
     __syncthreads();
-    float inv = smem[0];
+    float inv = s_inv;
+    float amax = 0.0f;
     for (int i = threadIdx.x; i < H; i += 256) {
-        yrow[i] = f32_to_bf16(bf16_to_f32(xrow[i]) * inv * w[i]);
+        uint16_t yb = f32_to_bf16(bf16_to_f32(xrow[i]) * inv * w[i]);
+        yrow[i] = yb;
+        if (xq) {
+            s_v[i] = yb;
+            amax = fmaxf(amax, fabsf(bf16_to_f32(yb)));
+        }
+    }
+    if (!xq) return;
+
+    amax = warp_max(amax);
+    if (lane == 0) smem[wid] = amax;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < 8) ? smem[lane] : 0.0f;
+        v = warp_max(v);
+        if (lane == 0) {
+            float sc = fmaxf(v, 1e-12f) / 127.0f;
+            s_scale = sc;
+            x_scale[t] = sc;
+        }
+    }
+    __syncthreads();
+    float inv_sc = 1.0f / s_scale;
+
+    int n_groups = H >> 8;
+    int8_t* qrow = xq + (size_t)t * H;
+    float* gs_row = x_gsum + (size_t)t * n_groups;
+    #pragma unroll 4
+    for (int g = wid; g < n_groups; g += 8) {
+        int base = (g << 8) + (lane << 3);
+        int gsum = 0;
+        uint32_t p0 = 0, p1 = 0;
+        #pragma unroll
+        for (int k = 0; k < 4; k++) {
+            int q = max(-127, min(127, __float2int_rn(bf16_to_f32(s_v[base + k]) * inv_sc)));
+            gsum += q;
+            p0 |= ((uint32_t)(uint8_t)(int8_t)q) << (k * 8);
+        }
+        #pragma unroll
+        for (int k = 0; k < 4; k++) {
+            int q = max(-127, min(127, __float2int_rn(bf16_to_f32(s_v[base + 4 + k]) * inv_sc)));
+            gsum += q;
+            p1 |= ((uint32_t)(uint8_t)(int8_t)q) << (k * 8);
+        }
+        reinterpret_cast<uint2*>(qrow + base)[0] = make_uint2(p0, p1);
+        gsum = warp_sum_i32(gsum);
+        if (lane == 0) gs_row[g] = (float)gsum;
     }
 }
 
@@ -193,7 +246,7 @@ extern "C" __global__ void dflash_conv_finish_add_rmsnorm(
     float* __restrict__ x_gsum_slots,     // [15, H/256] f32
     int H,
     float eps,
-    int quant_slots_1_15
+    int quant_mode
 ) {
     int t = blockIdx.x;
     int ng = H >> 4;
@@ -250,8 +303,8 @@ extern "C" __global__ void dflash_conv_finish_add_rmsnorm(
         amax = fmaxf(amax, fabsf(bf16_to_f32(yb)));
     }
 
-    if (!quant_slots_1_15 || t == 0) return;
-    int slot = t - 1; // 0..14
+    if (quant_mode == 0 || (quant_mode == 1 && t == 0)) return;
+    int slot = (quant_mode == 1) ? (t - 1) : t;
 
     amax = warp_max(amax);
     if (lane == 0) smem[wid] = amax;

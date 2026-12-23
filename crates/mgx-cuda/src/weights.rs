@@ -206,6 +206,60 @@ pub(crate) fn load_f32_buf(gpu: &Gpu, mgx: &MgxFile, name: &str) -> Result<Buf> 
     gpu.upload(raw)
 }
 
+/// Quantize a BF16 `[n, k]` weight matrix (`k % 256 == 0`) on CPU into exact `FRAC_Q4_G256` layout
+/// for fast Tensor-Core W4A8 execution (4x smaller VRAM & bandwidth vs BF16 cuBLAS!).
+pub(crate) fn quantize_bf16_to_fq4(gpu: &Gpu, raw_bf16: &[u8], n: usize, k: usize) -> Result<Fq4Matrix> {
+    assert!(k % 256 == 0);
+    let src = bytemuck::cast_slice::<u8, u16>(raw_bf16);
+    assert_eq!(src.len(), n * k);
+    let n_groups = k / 256;
+    let k_words = k / 8;
+    let mut qw_out = vec![0u32; n * k_words];
+    let mut so_out = vec![0u32; n * n_groups];
+
+    qw_out
+        .par_chunks_mut(k_words)
+        .zip(so_out.par_chunks_mut(n_groups))
+        .enumerate()
+        .for_each(|(r, (w_dst, so_dst))| {
+            let row = &src[r * k..(r + 1) * k];
+            for g in 0..n_groups {
+                let g_base = g * 256;
+                let mut mn = f32::INFINITY;
+                let mut mx = f32::NEG_INFINITY;
+                let mut vals = [0.0f32; 256];
+                for i in 0..256 {
+                    let v = half::bf16::from_bits(row[g_base + i]).to_f32();
+                    vals[i] = v;
+                    if v < mn { mn = v; }
+                    if v > mx { mx = v; }
+                }
+                let span = (mx - mn).max(1e-12);
+                let sc_h = half::f16::from_f32(span / 15.0);
+                let sc_f = sc_h.to_f32().max(1e-12);
+                let off_h = half::f16::from_f32(mn / sc_f);
+                let off_f = off_h.to_f32();
+                so_dst[g] = (sc_h.to_bits() as u32) | ((off_h.to_bits() as u32) << 16);
+
+                let inv_sc = 1.0 / sc_f;
+                let mut qs = [0u8; 256];
+                for i in 0..256 {
+                    qs[i] = ((vals[i] * inv_sc - off_f).round() as i32).clamp(0, 15) as u8;
+                }
+                for w in 0..32 {
+                    let b = w * 8;
+                    let o0 = (qs[b] | (qs[b + 4] << 4)) as u32;
+                    let o1 = (qs[b + 1] | (qs[b + 5] << 4)) as u32;
+                    let o2 = (qs[b + 2] | (qs[b + 6] << 4)) as u32;
+                    let o3 = (qs[b + 3] | (qs[b + 7] << 4)) as u32;
+                    w_dst[g * 32 + w] = o0 | (o1 << 8) | (o2 << 16) | (o3 << 24);
+                }
+            }
+        });
+
+    upload_fq4(gpu, &qw_out, &so_out, n, k)
+}
+
 impl RankWeights {
     pub fn load(gpu: &Gpu, mgx: &MgxFile, cfg: &MuseGlimmerConfig, rank: usize, tp_size: usize) -> Result<Self> {
         let h = cfg.hidden_size;
