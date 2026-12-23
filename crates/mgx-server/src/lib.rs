@@ -5,5 +5,7 @@ pub use mgx_cuda as backend;
 
 pub mod sampling;
 #[cfg(any(feature = "cuda", feature = "metal"))]
+pub mod eval_multi;
+#[cfg(any(feature = "cuda", feature = "metal"))]
 pub mod server;
 pub mod suffix;

@@ -145,6 +145,35 @@ enum Cmd {
         #[arg(long, default_value = "ze")]
         spec_mode: String,
     },
+    /// Pure-Rust 12-task Multilingual (EN/ES/UK/RU) Fact-Extraction & JSON Categorization Benchmark
+    EvalMulti {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        draft: Option<PathBuf>,
+        #[arg(long, default_value = "tp2")]
+        topology: String,
+        #[arg(long, default_value = "low")]
+        effort: String,
+        #[arg(long)]
+        no_think: bool,
+        #[arg(long, default_value_t = 1024)]
+        max_tokens: usize,
+        #[arg(long, default_value_t = 32768)]
+        ctx: usize,
+        #[arg(long, default_value_t = 0.0)]
+        temperature: f32,
+        #[arg(long, default_value_t = 0.95)]
+        top_p: f32,
+        #[arg(long, default_value_t = 64)]
+        top_k: usize,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        #[arg(long, default_value = "ze")]
+        spec_mode: String,
+        #[arg(long)]
+        burst_edit: bool,
+    },
 }
 
 #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -863,6 +892,52 @@ fn run(cli: Cli) -> Result<()> {
                 );
             }
             Ok(())
+        }
+        Cmd::EvalMulti {
+            model,
+            draft,
+            topology,
+            effort,
+            no_think,
+            max_tokens,
+            ctx,
+            temperature,
+            top_p,
+            top_k,
+            seed,
+            spec_mode,
+            burst_edit,
+        } => {
+            let mgx = MgxFile::open(&model)?;
+            let tok = std::sync::Arc::new(
+                Tokenizer::from_bytes(
+                    mgx.tokenizer_json()
+                        .ok_or_else(|| anyhow::anyhow!("missing tokenizer_json in mgx"))?
+                        .as_bytes(),
+                )
+                .map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?,
+            );
+            let topo = Topology::from_str_opt(&topology).unwrap_or(Topology::Tp2);
+            let mut eng = mgx_server::backend::MgxEngine::load(&mgx, topo, ctx)?;
+            if let Some(dpath) = &draft {
+                let d_mgx = MgxFile::open(dpath)?;
+                eng.attach_dflash2(&mgx, &d_mgx)?;
+            }
+            let eff = ReasoningEffort::from_str_opt(&effort).unwrap_or(ReasoningEffort::Low);
+            let smode = SpecMode::from_str_opt(&spec_mode).unwrap_or(SpecMode::TreeZe);
+            mgx_server::eval_multi::run_eval_multi(
+                &mut eng,
+                &tok,
+                eff,
+                no_think,
+                temperature,
+                top_p,
+                top_k,
+                seed,
+                smode,
+                burst_edit,
+                max_tokens,
+            )
         }
     }
 }
