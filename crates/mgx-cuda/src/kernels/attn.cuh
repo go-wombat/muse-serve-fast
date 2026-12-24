@@ -18,8 +18,8 @@
 // Apply QK-norm + optional NeoX RoPE to Q and K, and write K, V into either:
 //   is_sliding == 1: FP16 ring buffer (slot = kv_pos % ring_cap)
 //   is_sliding == 0: INT8 per-token-head global KV cache (slot = kv_pos)
-// Supports Verify-16 Tree via optional `tree_pos_off[16]` (RoPE uses base_pos + depth;
-// KV slot uses base_pos + t so all 16 tree nodes coexist cleanly!).
+// Supports Verify-16 & Verify-32 Tree via optional `tree_pos_off[M]` (RoPE uses base_pos + depth;
+// KV slot uses base_pos + t so all tree nodes coexist cleanly!).
 // Grid: (n_q + n_kv, T), Block: 128
 extern "C" __global__ void qk_norm_rope_kv_write(
     const uint16_t* __restrict__ qkvg,
@@ -211,8 +211,8 @@ extern "C" __global__ void attn_gqa16_tc_stage1(
     float* __restrict__ part_o,          // [M, n_q, n_splits, 128]
     float* __restrict__ part_ml,         // [M, n_q, n_splits, 2]
     const int32_t* __restrict__ pos_ptr,
-    const int32_t* __restrict__ tree_pos_off, // optional [16] depths (nullptr => linear)
-    const uint16_t* __restrict__ tree_mask,   // optional [16] ancestor bitmasks (nullptr => causal)
+    const int32_t* __restrict__ tree_pos_off, // optional [M<=32] depths (nullptr => linear)
+    const uint32_t* __restrict__ tree_mask,   // optional [M<=32] ancestor bitmasks (nullptr => causal)
     int n_q,
     int n_kv,
     int ring_cap,
@@ -233,7 +233,7 @@ extern "C" __global__ void attn_gqa16_tc_stage1(
     // In topological tree order (parent < node), all ancestors of node t lie in [base_pos .. base_pos + t]!
     int k_end = base_pos + t + 1;
     int k_len = k_end - k_start;
-    uint16_t tmask = tree_mask ? tree_mask[t] : 0xFFFFu;
+    uint32_t tmask = tree_mask ? tree_mask[t] : 0xFFFFFFFFu;
 
     int per_split = (k_len + n_splits - 1) / n_splits;
     int lo = k_start + s * per_split;

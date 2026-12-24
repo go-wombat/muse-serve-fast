@@ -31,8 +31,9 @@ use tokenizers::Tokenizer;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::sampling::{
-    build_ze_tree16, exp_race_draw, sample_from_dist, sample_residual, target_dist,
-    verify_linear_ze, verify_ze_tree16, SampleParams, SpecGovernor, SpecMode, XorShift64,
+    build_hybrid_tree, exp_race_draw, sample_from_dist, sample_residual, target_dist,
+    verify_linear_ze, verify_ze_tree16, verify_ze_tree32, HybridTree, SampleParams, SpecGovernor,
+    SpecMode, TreeCostTracker, XorShift64,
 };
 use crate::suffix::{linear_draft_tree16, SuffixDrafterV5};
 
@@ -383,6 +384,7 @@ fn run_single_job(
         let mut gov = SpecGovernor::default();
         let mut adaptive = (spec_mode == SpecMode::TreeZe && job.params.temperature > 1e-5)
             .then(crate::sampling::AdaptiveZe::new);
+        let mut cost_tracker = TreeCostTracker::new(eng.is_nvfp4());
         let mut stopped = check_stop_and_emit(anchor);
         if !stopped {
             completion_tokens += 1;
@@ -498,40 +500,71 @@ fn run_single_job(
 
             let block_start = eng.pos;
             if spec_mode != SpecMode::Linear {
-                let tree = if used_suffix {
-                    linear_draft_tree16(anchor, &draft_ids)
-                } else if let Some(policy) = &mut adaptive {
-                    policy.tree(
-                        cached_tokens,
-                        anchor,
-                        dr_opt.as_ref().unwrap(),
-                        block_start,
-                        &job.params,
-                    )
+                let can_use_32 = cfg!(not(feature = "metal")) && eng.pos + 32 < eng.max_ctx;
+                let hybrid_tree = if used_suffix {
+                    HybridTree::Tree16(linear_draft_tree16(anchor, &draft_ids))
                 } else {
                     let dr = dr_opt.as_ref().unwrap();
-                    build_ze_tree16(
+                    let ranking = if let Some(policy) = &mut adaptive {
+                        let r = policy.pick_ranking(cached_tokens);
+                        policy.record_candidates(
+                            cached_tokens.len(),
+                            anchor,
+                            dr,
+                            block_start,
+                            &job.params,
+                        );
+                        r
+                    } else {
+                        (0.36, 1.0, 0.0)
+                    };
+                    let sd_arg = if burst_edit { Some(&mut *suffix_drafter) } else { None };
+                    build_hybrid_tree(
                         anchor,
                         dr,
+                        cached_tokens,
+                        sd_arg,
                         block_start,
                         job.params.temperature,
                         job.params.seed,
-                        0.36,
+                        ranking,
+                        &cost_tracker,
+                        can_use_32,
                     )
                 };
-                let v_out = eng.forward_tree16(&tree.tokens, &tree.depths, &tree.masks)?;
-                let (acc_path, acc_toks, bonus_tok) = verify_ze_tree16(
-                    &tree,
-                    &v_out,
-                    block_start,
-                    &job.params,
-                    spec_mode == SpecMode::TreeMze,
-                );
+                let (acc_path, acc_toks, bonus_tok, used_tree32) = match hybrid_tree {
+                    HybridTree::Tree16(tree) => {
+                        let v_out = eng.forward_tree16(&tree.tokens, &tree.depths, &tree.masks)?;
+                        let (p, a, b) = verify_ze_tree16(
+                            &tree,
+                            &v_out,
+                            block_start,
+                            &job.params,
+                            spec_mode == SpecMode::TreeMze,
+                        );
+                        (p, a, b, false)
+                    }
+                    HybridTree::Tree32(tree) => {
+                        let v_out = eng.forward_tree32(&tree.tokens, &tree.depths, &tree.masks)?;
+                        let (p, a, b) = verify_ze_tree32(
+                            &tree,
+                            &v_out,
+                            block_start,
+                            &job.params,
+                            spec_mode == SpecMode::TreeMze,
+                        );
+                        (p, a, b, true)
+                    }
+                };
                 eng.commit_verified_tree_dflash(block_start, &acc_path)?;
+                let step_us = round.elapsed().as_micros() as f64;
                 if used_suffix {
                     suffix_drafter.on_accept(acc_toks.len(), bonus_tok);
-                } else if let Some(policy) = &mut adaptive {
-                    policy.observe_tree(acc_toks.len() + 1, round.elapsed().as_micros() as f64);
+                } else {
+                    cost_tracker.observe(used_tree32, step_us);
+                    if let Some(policy) = &mut adaptive {
+                        policy.observe_tree(acc_toks.len() + 1, step_us);
+                    }
                 }
                 cached_tokens.push(anchor);
                 cached_tokens.extend_from_slice(&acc_toks);

@@ -10,8 +10,9 @@ use tokenizers::Tokenizer;
 
 use crate::backend::{MgxEngine, DFLASH_BLOCK_SIZE, DFLASH_NUM_SLOTS};
 use crate::sampling::{
-    build_ze_tree16, exp_race_draw, sample_from_dist, target_dist, verify_linear_ze,
-    verify_ze_tree16, AdaptiveZe, SampleParams, SpecGovernor, SpecMode, XorShift64,
+    build_hybrid_tree, exp_race_draw, sample_from_dist, target_dist, verify_linear_ze,
+    verify_ze_tree16, verify_ze_tree32, AdaptiveZe, HybridTree, SampleParams, SpecGovernor,
+    SpecMode, TreeCostTracker, XorShift64,
 };
 use crate::suffix::{linear_draft_tree16, SuffixDrafterV5};
 
@@ -311,6 +312,7 @@ pub fn run_eval_multi(
     let mut total_steps = 0usize;
     let mut total_suffix_steps = 0usize;
     let mut total_wide32_steps = 0usize;
+    let mut total_tree32_steps = 0usize;
     let mut total_draft_ms = 0.0f64;
     let mut total_verify_ms = 0.0f64;
     let mut total_ctx_ms = 0.0f64;
@@ -377,6 +379,7 @@ pub fn run_eval_multi(
         let mut n_steps = 0usize;
         let mut suf_steps = 0usize;
         let mut w32_steps = 0usize;
+        let mut t32_steps = 0usize;
         let mut draft_ms = 0.0f64;
         let mut verify_ms = 0.0f64;
         let mut ctx_ms = 0.0f64;
@@ -398,6 +401,7 @@ pub fn run_eval_multi(
             let mut gov = SpecGovernor::default();
             let mut adaptive = (spec_mode == SpecMode::TreeZe && temperature > 1e-5)
                 .then(AdaptiveZe::new);
+            let mut cost_tracker = TreeCostTracker::new(eng.is_nvfp4());
             let mut stopped = emit(anchor);
             if !stopped {
                 n_gen += 1;
@@ -510,39 +514,73 @@ pub fn run_eval_multi(
                 };
 
                 let block_start = eng.pos;
-                let tree = if used_suffix {
-                    linear_draft_tree16(anchor, &draft_ids)
-                } else if let Some(policy) = &mut adaptive {
-                    policy.tree(&history, anchor, dr_opt.as_ref().unwrap(), block_start, &sp)
+                let can_use_32 = eng.pos + 32 < eng.max_ctx;
+                let hybrid_tree = if used_suffix {
+                    HybridTree::Tree16(linear_draft_tree16(anchor, &draft_ids))
                 } else {
-                    build_ze_tree16(
+                    let dr = dr_opt.as_ref().unwrap();
+                    let ranking = if let Some(policy) = &mut adaptive {
+                        let r = policy.pick_ranking(&history);
+                        policy.record_candidates(history.len(), anchor, dr, block_start, &sp);
+                        r
+                    } else {
+                        (0.36, 1.0, 0.0)
+                    };
+                    let sd_arg = if burst_edit { Some(&mut suffix_drafter) } else { None };
+                    build_hybrid_tree(
                         anchor,
-                        dr_opt.as_ref().unwrap(),
+                        dr,
+                        &history,
+                        sd_arg,
                         block_start,
                         temperature,
                         seed,
-                        0.36,
+                        ranking,
+                        &cost_tracker,
+                        can_use_32,
                     )
                 };
 
-                let tv = Instant::now();
-                let v_out = eng.forward_tree16(&tree.tokens, &tree.depths, &tree.masks)?;
-                verify_ms += tv.elapsed().as_secs_f64() * 1e3;
-
-                let (acc_path, acc_toks, bonus_tok) = verify_ze_tree16(
-                    &tree,
-                    &v_out,
-                    block_start,
-                    &sp,
-                    spec_mode == SpecMode::TreeMze,
-                );
+                let (acc_path, acc_toks, bonus_tok, used_tree32) = match hybrid_tree {
+                    HybridTree::Tree16(tree) => {
+                        let tv = Instant::now();
+                        let v_out = eng.forward_tree16(&tree.tokens, &tree.depths, &tree.masks)?;
+                        verify_ms += tv.elapsed().as_secs_f64() * 1e3;
+                        let (p, a, b) = verify_ze_tree16(
+                            &tree,
+                            &v_out,
+                            block_start,
+                            &sp,
+                            spec_mode == SpecMode::TreeMze,
+                        );
+                        (p, a, b, false)
+                    }
+                    HybridTree::Tree32(tree) => {
+                        t32_steps += 1;
+                        let tv = Instant::now();
+                        let v_out = eng.forward_tree32(&tree.tokens, &tree.depths, &tree.masks)?;
+                        verify_ms += tv.elapsed().as_secs_f64() * 1e3;
+                        let (p, a, b) = verify_ze_tree32(
+                            &tree,
+                            &v_out,
+                            block_start,
+                            &sp,
+                            spec_mode == SpecMode::TreeMze,
+                        );
+                        (p, a, b, true)
+                    }
+                };
                 let tc = Instant::now();
                 eng.commit_verified_tree_dflash(block_start, &acc_path)?;
                 ctx_ms += tc.elapsed().as_secs_f64() * 1e3;
+                let step_us = round.elapsed().as_micros() as f64;
                 if used_suffix {
                     suffix_drafter.on_accept(acc_toks.len(), bonus_tok);
-                } else if let Some(policy) = &mut adaptive {
-                    policy.observe_tree(acc_toks.len() + 1, round.elapsed().as_micros() as f64);
+                } else {
+                    cost_tracker.observe(used_tree32, step_us);
+                    if let Some(policy) = &mut adaptive {
+                        policy.observe_tree(acc_toks.len() + 1, step_us);
+                    }
                 }
                 history.push(anchor);
                 history.extend_from_slice(&acc_toks);
@@ -596,7 +634,7 @@ pub fn run_eval_multi(
         let dc_tps = n_gen as f64 / decode_s.max(1e-6);
         let al = n_gen as f64 / n_steps.max(1) as f64;
         println!(
-            "[{:02}/12 {:<2} {:<17}] {} | json={} | pp={:4} ({:6.0} t/s) | gen={:4} ({:5.1} t/s, AL={:.2}, suf={}/{}, w32={}) | d={:.2} v={:.2} c={:.2} ms{}",
+            "[{:02}/12 {:<2} {:<17}] {} | json={} | pp={:4} ({:6.0} t/s) | gen={:4} ({:5.1} t/s, AL={:.2}, suf={}/{}, w32={}, t32={}) | d={:.2} v={:.2} c={:.2} ms{}",
             ti + 1,
             task.lang,
             task.id,
@@ -610,6 +648,7 @@ pub fn run_eval_multi(
             suf_steps,
             n_steps,
             w32_steps,
+            t32_steps,
             draft_ms / n_steps.max(1) as f64,
             verify_ms / n_steps.max(1) as f64,
             ctx_ms / n_steps.max(1) as f64,
@@ -636,6 +675,7 @@ pub fn run_eval_multi(
         total_steps += n_steps;
         total_suffix_steps += suf_steps;
         total_wide32_steps += w32_steps;
+        total_tree32_steps += t32_steps;
         total_draft_ms += draft_ms;
         total_verify_ms += verify_ms;
         total_ctx_ms += ctx_ms;
@@ -650,7 +690,7 @@ pub fn run_eval_multi(
         );
     }
     println!(
-        "{{\"eval\":\"multi_json\",\"passed\":{passed_cnt},\"json_valid\":{json_valid_cnt},\"total\":{},\"prompt_toks\":{total_prompt_toks},\"prefill_tps\":{:.1},\"gen_toks\":{total_gen_toks},\"decode_tps\":{:.1},\"avg_al\":{:.2},\"steps\":{total_steps},\"suffix_steps\":{total_suffix_steps},\"wide32_steps\":{total_wide32_steps},\"draft_ms\":{:.2},\"verify_ms\":{:.2},\"ctx_ms\":{:.2},\"wall_s\":{:.2}}}",
+        "{{\"eval\":\"multi_json\",\"passed\":{passed_cnt},\"json_valid\":{json_valid_cnt},\"total\":{},\"prompt_toks\":{total_prompt_toks},\"prefill_tps\":{:.1},\"gen_toks\":{total_gen_toks},\"decode_tps\":{:.1},\"avg_al\":{:.2},\"steps\":{total_steps},\"suffix_steps\":{total_suffix_steps},\"wide32_steps\":{total_wide32_steps},\"tree32_steps\":{total_tree32_steps},\"draft_ms\":{:.2},\"verify_ms\":{:.2},\"ctx_ms\":{:.2},\"wall_s\":{:.2}}}",
         tasks.len(),
         total_prompt_toks as f64 / total_prefill_s.max(1e-6),
         total_gen_toks as f64 / total_decode_s.max(1e-6),

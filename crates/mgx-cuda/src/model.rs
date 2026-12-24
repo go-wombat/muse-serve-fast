@@ -236,9 +236,9 @@ struct RankScratch {
     q2_gsum32: Buf,
     q2_cand_val: Buf,
     q2_cand_id: Buf,
-    tree_pos_off: Buf, // [16] i32
-    tree_mask: Buf,    // [16] u16
-    tree_path: Buf,    // [16] i32
+    tree_pos_off: Buf, // [32] i32
+    tree_mask: Buf,    // [32] u32
+    tree_path: Buf,    // [32] i32
     tap_buf: Buf,      // [tap_rows, 5 * H] bf16 (rank 0 only)
     tap_buf2: Buf,     // [tap_rows, 2 * H] bf16 (PP=2 compact taps 37 & 49 exchange)
 }
@@ -294,9 +294,9 @@ impl RankScratch {
             q2_gsum32: if !is_nvfp4 { gpu.alloc_zeroed(32 * (h / 32) * 4)? } else { Buf::empty(gpu.ctx) },
             q2_cand_val: if !is_nvfp4 { gpu.alloc_zeroed(32 * Q2_SCREEN_CTAS * 2 * 4)? } else { Buf::empty(gpu.ctx) },
             q2_cand_id: if !is_nvfp4 { gpu.alloc_zeroed(32 * Q2_SCREEN_CTAS * 2 * 4)? } else { Buf::empty(gpu.ctx) },
-            tree_pos_off: gpu.alloc_zeroed(16 * 4)?,
-            tree_mask: gpu.alloc_zeroed(16 * 2)?,
-            tree_path: gpu.alloc_zeroed(16 * 4)?,
+            tree_pos_off: gpu.alloc_zeroed(32 * 4)?,
+            tree_mask: gpu.alloc_zeroed(32 * 4)?,
+            tree_path: gpu.alloc_zeroed(32 * 4)?,
             tap_buf: if rank == 0 {
                 gpu.alloc_zeroed(tap_rows * 5 * h * 2)?
             } else {
@@ -527,6 +527,10 @@ impl MgxEngine {
 
     pub fn has_dflash2(&self) -> bool {
         self.dflash.is_some()
+    }
+
+    pub fn is_nvfp4(&self) -> bool {
+        self.ranks[0].w.is_nvfp4
     }
 
     pub fn reset(&mut self) {
@@ -1882,6 +1886,22 @@ impl MgxEngine {
         depths: &[i32; 16],
         masks: &[u16; 16],
     ) -> Result<Vec<Vec<(u32, f32)>>> {
+        let masks32: [u32; 16] = masks.map(|m| m as u32);
+        for rs in &self.ranks {
+            rs.gpu.htod_async(rs.s.tree_pos_off.ptr, depths)?;
+            rs.gpu.htod_async(rs.s.tree_mask.ptr, &masks32)?;
+        }
+        self.forward_chunk_impl(tokens, true, true)
+    }
+
+    /// Verify a 32-node speculative draft tree (`tokens[0] = anchor`, `tokens[1..32]` in topological
+    /// order `parent < node`) inside a dedicated `M=32` Dual-GPU CUDA Graph with `u32` ancestor masks!
+    pub fn forward_tree32(
+        &mut self,
+        tokens: &[u32; 32],
+        depths: &[i32; 32],
+        masks: &[u32; 32],
+    ) -> Result<Vec<Vec<(u32, f32)>>> {
         for rs in &self.ranks {
             rs.gpu.htod_async(rs.s.tree_pos_off.ptr, depths)?;
             rs.gpu.htod_async(rs.s.tree_mask.ptr, masks)?;
@@ -1889,15 +1909,15 @@ impl MgxEngine {
         self.forward_chunk_impl(tokens, true, true)
     }
 
-    /// Compact accepted Verify-16 Tree path KV + DFlash-2 context!
-    /// When the accepted path is contiguous (`path[i] == i`, e.g. trunk accepted), this does ZERO GPU work!
+    /// Compact accepted Verify-16 or Verify-32 Tree path KV + DFlash-2 context!
+    /// When the accepted path is contiguous (`path[i] == i`, e.g. canonical trunk accepted), this does ZERO GPU work!
     pub fn commit_verified_tree_dflash(
         &mut self,
         block_start: usize,
         accepted_path: &[usize],
     ) -> Result<()> {
         let path_len = accepted_path.len();
-        assert!(path_len >= 1 && path_len <= 16 && accepted_path[0] == 0);
+        assert!(path_len >= 1 && path_len <= 32 && accepted_path[0] == 0);
         let contiguous = accepted_path.iter().enumerate().all(|(i, &node)| node == i);
         self.pos = block_start + path_len;
         let was_spec = self.spec_committed_block_start == Some(block_start);
@@ -1911,7 +1931,7 @@ impl MgxEngine {
         }
 
         // Side branch accepted: compact Target KV in-place (~15 us) + compact tap_buf & commit DFlash-2!
-        let mut path_i32 = [0i32; 16];
+        let mut path_i32 = [0i32; 32];
         for (i, &node) in accepted_path.iter().enumerate() {
             path_i32[i] = node as i32;
         }

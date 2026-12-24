@@ -2,6 +2,7 @@
 //! rejection sampling for DFlash-2, and confidence-gated n-gram SuffixDrafter for burst edits.
 
 use crate::backend::{DraftBlockResult, DFLASH_BLOCK_SIZE, DFLASH_NUM_SLOTS, DFLASH_TOP_K};
+use crate::suffix::SuffixDrafterV5;
 
 /// Speculative verification mode for DFlash-2:
 /// - `Linear`: standard 15-token Markov chain + Leviathan rejection
@@ -41,6 +42,77 @@ pub struct DraftTree16 {
     pub depths: [i32; DFLASH_BLOCK_SIZE],
     pub masks: [u16; DFLASH_BLOCK_SIZE],
     pub children: [Vec<usize>; DFLASH_BLOCK_SIZE],
+}
+
+/// 32-node topological speculative draft tree (`node 0 = anchor`, `nodes 1..31 = 31 draft nodes`).
+/// Enables full 15-token DFlash-2 trunk + 16 extra branch/suffix nodes + Depth-31 suffix extensions
+/// inside a single `M=32` Dual-GPU CUDA Graph!
+#[derive(Debug, Clone)]
+pub struct DraftTree32 {
+    pub tokens: [u32; 32],
+    pub parents: [u8; 32],
+    pub depths: [i32; 32],
+    pub masks: [u32; 32],
+    pub children: [Vec<usize>; 32],
+}
+
+#[derive(Debug, Clone)]
+pub enum HybridTree {
+    Tree16(DraftTree16),
+    Tree32(DraftTree32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tree32Policy {
+    Off,
+    Auto,
+    Always,
+}
+
+impl Tree32Policy {
+    pub fn from_env() -> Self {
+        match std::env::var("MGX_TREE32")
+            .unwrap_or_else(|_| "auto".to_string())
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "0" | "off" | "false" => Self::Off,
+            "1" | "on" | "always" | "true" => Self::Always,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// Tracks empirical M=16 vs M=32 step latency EMAs for adaptive `Tree16`/`Tree32` selection.
+#[derive(Debug, Clone)]
+pub struct TreeCostTracker {
+    pub t16_us: f64,
+    pub t32_us: f64,
+    pub policy: Tree32Policy,
+}
+
+impl TreeCostTracker {
+    pub fn new(is_nvfp4: bool) -> Self {
+        let (t16, t32) = if is_nvfp4 {
+            (27_400.0, 30_800.0)
+        } else {
+            (25_200.0, 30_800.0)
+        };
+        Self {
+            t16_us: t16,
+            t32_us: t32,
+            policy: Tree32Policy::from_env(),
+        }
+    }
+
+    pub fn observe(&mut self, is_tree32: bool, us: f64) {
+        if is_tree32 {
+            self.t32_us = self.t32_us * 0.85 + us * 0.15;
+        } else {
+            self.t16_us = self.t16_us * 0.85 + us * 0.15;
+        }
+    }
 }
 
 /// Bijective SplitMix64 hash -> deterministic i.i.d. Uniform(0, 1) in (2^-53, 1.0)
@@ -151,14 +223,7 @@ impl AdaptiveZe {
         }
     }
 
-    pub fn tree(
-        &mut self,
-        history: &[u32],
-        anchor: u32,
-        dr: &DraftBlockResult,
-        pos: usize,
-        params: &SampleParams,
-    ) -> DraftTree16 {
+    pub fn pick_ranking(&mut self, history: &[u32]) -> (f64, f64, f64) {
         while self
             .pending
             .front()
@@ -183,12 +248,516 @@ impl AdaptiveZe {
                 pick = i;
             }
         }
+        RANKINGS[pick]
+    }
+
+    pub fn record_candidates(
+        &mut self,
+        history_len: usize,
+        anchor: u32,
+        dr: &DraftBlockResult,
+        pos: usize,
+        params: &SampleParams,
+    ) {
         let trees = RANKINGS.map(|ranking| {
             ranked_tree16(anchor, dr, pos, params.temperature, params.seed, ranking)
         });
-        let chosen = trees[pick].clone();
-        self.pending.push_back((history.len(), trees, self.tree_us));
-        chosen
+        self.pending.push_back((history_len, trees, self.tree_us));
+    }
+}
+
+/// Canonical trunk-first topological reordering for 16-node trees:
+/// Places the highest-reach primary trunk at indices `0, 1, ..., L` so trunk acceptance is 100%
+/// contiguous (`commit_verified_tree_dflash` does ZERO GPU work!).
+fn canonicalize_tree16(
+    raw_tokens: &[u32; 16],
+    raw_parents: &[u8; 16],
+    raw_children: &[Vec<usize>; 16],
+    raw_reach: &[f64; 16],
+) -> DraftTree16 {
+    let mut is_trunk = [false; 16];
+    let mut new_to_old = [0usize; 16];
+    let mut cnt = 0usize;
+    let mut cur = 0usize;
+    loop {
+        is_trunk[cur] = true;
+        new_to_old[cnt] = cur;
+        cnt += 1;
+        let next = raw_children[cur]
+            .iter()
+            .copied()
+            .max_by(|&a, &b| raw_reach[a].total_cmp(&raw_reach[b]).then_with(|| b.cmp(&a)));
+        match next {
+            Some(ch) => cur = ch,
+            None => break,
+        }
+    }
+    for u in 0..16 {
+        if !is_trunk[u] {
+            new_to_old[cnt] = u;
+            cnt += 1;
+        }
+    }
+    let mut old_to_new = [0usize; 16];
+    for (n_idx, &o_idx) in new_to_old.iter().enumerate() {
+        old_to_new[o_idx] = n_idx;
+    }
+    let mut tokens = [0u32; 16];
+    let mut parents = [0u8; 16];
+    let mut depths = [0i32; 16];
+    let mut masks = [0u16; 16];
+    let mut children: [Vec<usize>; 16] = std::array::from_fn(|_| Vec::new());
+    tokens[0] = raw_tokens[0];
+    masks[0] = 1u16;
+    for new_u in 1..16 {
+        let old_u = new_to_old[new_u];
+        let new_p = old_to_new[raw_parents[old_u] as usize];
+        debug_assert!(new_p < new_u);
+        tokens[new_u] = raw_tokens[old_u];
+        parents[new_u] = new_p as u8;
+        depths[new_u] = depths[new_p] + 1;
+        masks[new_u] = masks[new_p] | (1u16 << new_u);
+        children[new_p].push(new_u);
+    }
+    DraftTree16 {
+        tokens,
+        parents,
+        depths,
+        masks,
+        children,
+    }
+}
+
+/// Canonical trunk-first topological reordering for 32-node trees!
+fn canonicalize_tree32(
+    raw_tokens: &[u32; 32],
+    raw_parents: &[u8; 32],
+    raw_children: &[Vec<usize>; 32],
+    raw_reach: &[f64; 32],
+) -> DraftTree32 {
+    let mut is_trunk = [false; 32];
+    let mut new_to_old = [0usize; 32];
+    let mut cnt = 0usize;
+    let mut cur = 0usize;
+    loop {
+        is_trunk[cur] = true;
+        new_to_old[cnt] = cur;
+        cnt += 1;
+        let next = raw_children[cur]
+            .iter()
+            .copied()
+            .max_by(|&a, &b| raw_reach[a].total_cmp(&raw_reach[b]).then_with(|| b.cmp(&a)));
+        match next {
+            Some(ch) => cur = ch,
+            None => break,
+        }
+    }
+    for u in 0..32 {
+        if !is_trunk[u] {
+            new_to_old[cnt] = u;
+            cnt += 1;
+        }
+    }
+    let mut old_to_new = [0usize; 32];
+    for (n_idx, &o_idx) in new_to_old.iter().enumerate() {
+        old_to_new[o_idx] = n_idx;
+    }
+    let mut tokens = [0u32; 32];
+    let mut parents = [0u8; 32];
+    let mut depths = [0i32; 32];
+    let mut masks = [0u32; 32];
+    let mut children: [Vec<usize>; 32] = std::array::from_fn(|_| Vec::new());
+    tokens[0] = raw_tokens[0];
+    masks[0] = 1u32;
+    for new_u in 1..32 {
+        let old_u = new_to_old[new_u];
+        let new_p = old_to_new[raw_parents[old_u] as usize];
+        debug_assert!(new_p < new_u);
+        tokens[new_u] = raw_tokens[old_u];
+        parents[new_u] = new_p as u8;
+        depths[new_u] = depths[new_p] + 1;
+        masks[new_u] = masks[new_p] | (1u32 << new_u);
+        children[new_p].push(new_u);
+    }
+    DraftTree32 {
+        tokens,
+        parents,
+        depths,
+        masks,
+        children,
+    }
+}
+
+struct FrontierNode {
+    score: f64,
+    parent: usize,
+    depth: i32,
+    cand_idx: Option<usize>,
+    tid: u32,
+    suf_tail: Option<(Vec<u32>, usize, f64)>,
+    is_suffix: bool,
+}
+
+/// Wave-6 Unified Hybrid DFlash-2 + Suffix-Grafted + Depth-31 Tree Builder!
+/// - Expands DFlash-2's `[15, 16, 16]` lattice jointly with `SuffixDrafterV5` (`raw_sam`, `gen_sam`,
+///   `shadow_sam`) up to 32 nodes, grafting suffix continuations on high-reach nodes AND extending
+///   DFlash-2's 15-token horizon up to depth 31!
+/// - Dynamically picks `DraftTree32` vs `DraftTree16` using empirical `TreeCostTracker` (`t16_us` vs
+///   `t32_us`) so `M=32` only fires when expected `tok/s` strictly beats `M=16`!
+/// - Applies canonical trunk-first reordering so trunk acceptance does ZERO GPU compaction work!
+/// - 100% mathematically lossless under exact greedy (`T=0`) and exact `ZE` (`T>0`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_hybrid_tree(
+    anchor: u32,
+    dr: &DraftBlockResult,
+    history: &[u32],
+    mut suffix_drafter: Option<&mut SuffixDrafterV5>,
+    abs_pos: usize,
+    temperature: f32,
+    seed: u64,
+    ranking: (f64, f64, f64),
+    cost: &TreeCostTracker,
+    can_use_32: bool,
+) -> HybridTree {
+    let greedy = temperature <= 1e-5;
+    let (beta, power, mix) = ranking;
+    let max_nodes = if can_use_32 && cost.policy != Tree32Policy::Off {
+        32usize
+    } else {
+        16usize
+    };
+
+    let mut tokens = [0u32; 32];
+    let mut parents = [0u8; 32];
+    let mut depths = [0i32; 32];
+    let mut children: [Vec<usize>; 32] = std::array::from_fn(|_| Vec::new());
+    let mut log_reach = [f64::NEG_INFINITY; 32];
+    let mut is_suffix = [false; 32];
+
+    tokens[0] = anchor;
+    parents[0] = 0;
+    depths[0] = 0;
+    log_reach[0] = 0.0;
+
+    let mut frontier: Vec<FrontierNode> = Vec::with_capacity(384);
+
+    let push_dflash_children = |u: usize,
+                                depth: i32,
+                                c_u: usize,
+                                u_log_reach: f64,
+                                frontier: &mut Vec<FrontierNode>| {
+        let e = depth as usize;
+        if e >= DFLASH_NUM_SLOTS {
+            return;
+        }
+        let p = if e == 0 { 0 } else { c_u };
+        let row = &dr.scores[e][p];
+        let temp_eff = if greedy { 1.0f64 } else { temperature as f64 };
+        let inv_t = 1.0 / temp_eff;
+        let mut mx = f64::NEG_INFINITY;
+        for &s in row {
+            let v = (s as f64) * inv_t;
+            if v > mx {
+                mx = v;
+            }
+        }
+        let mut q = [0.0f64; DFLASH_TOP_K];
+        let mut qsum = 0.0f64;
+        for c in 0..DFLASH_TOP_K {
+            let v = ((row[c] as f64) * inv_t - mx).exp();
+            q[c] = v;
+            qsum += v;
+        }
+        let inv_qsum = 1.0 / qsum.max(1e-12);
+        for c in 0..DFLASH_TOP_K {
+            q[c] *= inv_qsum;
+        }
+
+        let mut log_w = [f64::NEG_INFINITY; DFLASH_TOP_K];
+        if !greedy {
+            let mut wmax = f64::NEG_INFINITY;
+            for c in 0..DFLASH_TOP_K {
+                if q[c] > 1e-7 {
+                    let u_val = exp_race_u(seed, abs_pos + e, dr.cand_ids[e][c]);
+                    let lw = if power == 1.0 {
+                        (beta / q[c]) * u_val.ln()
+                    } else {
+                        -beta * (-u_val.ln() / q[c]).powf(power)
+                    };
+                    log_w[c] = lw;
+                    if lw > wmax {
+                        wmax = lw;
+                    }
+                }
+            }
+            let mut wsum = 0.0f64;
+            for c in 0..DFLASH_TOP_K {
+                if log_w[c].is_finite() {
+                    wsum += (log_w[c] - wmax).exp();
+                }
+            }
+            let lse = wmax + wsum.max(1e-30).ln();
+            for c in 0..DFLASH_TOP_K {
+                if log_w[c].is_finite() {
+                    log_w[c] -= lse;
+                    if mix > 0.0 {
+                        log_w[c] = log_w[c] * (1.0 - mix) + q[c].ln() * mix;
+                    }
+                }
+            }
+        } else {
+            for c in 0..DFLASH_TOP_K {
+                if q[c] > 1e-9 {
+                    log_w[c] = q[c].ln();
+                }
+            }
+        }
+
+        for c in 0..DFLASH_TOP_K {
+            if log_w[c].is_finite() {
+                frontier.push(FrontierNode {
+                    score: u_log_reach + log_w[c],
+                    parent: u,
+                    depth: depth + 1,
+                    cand_idx: Some(c),
+                    tid: dr.cand_ids[e][c],
+                    suf_tail: None,
+                    is_suffix: false,
+                });
+            }
+        }
+    };
+
+    let try_graft_suffix = |u: usize,
+                                u_depth: i32,
+                                u_log_reach: f64,
+                                tokens: &[u32; 32],
+                                parents: &[u8; 32],
+                                frontier: &mut Vec<FrontierNode>,
+                                sd_opt: &mut Option<&mut SuffixDrafterV5>| {
+        let Some(sd) = sd_opt.as_deref_mut() else {
+            return;
+        };
+        let min_reach = if u_depth == DFLASH_NUM_SLOTS as i32 {
+            -2.8
+        } else {
+            -1.2
+        };
+        if u_log_reach < min_reach || u_depth >= (max_nodes as i32 - 1) {
+            return;
+        }
+        let min_match = if u_depth == DFLASH_NUM_SLOTS as i32 {
+            4usize
+        } else {
+            7usize
+        };
+        // Reconstruct path tokens[0 -> ... -> u] on stack (zero heap alloc!)
+        let mut rev = [0u32; 32];
+        let mut rlen = 0usize;
+        let mut p = u;
+        loop {
+            rev[rlen] = tokens[p];
+            rlen += 1;
+            if p == 0 {
+                break;
+            }
+            p = parents[p] as usize;
+        }
+        rev[..rlen].reverse();
+        let max_ext = (max_nodes - 1).saturating_sub(u_depth as usize);
+        if max_ext < 3 {
+            return;
+        }
+        if let Some((mlen, cont)) = sd.query_continuation(history, &rev[..rlen], min_match, max_ext) {
+            // Only graft high-confidence matches so we NEVER displace DFlash-2's neural trunk!
+            let lp_suf = if mlen >= 8 {
+                0.92f64.ln()
+            } else if mlen >= 6 {
+                0.82f64.ln()
+            } else {
+                0.72f64.ln()
+            };
+            let next_tid = cont[0];
+            let cand_score = u_log_reach + lp_suf;
+            let tail = if cont.len() > 1 {
+                Some((cont, 1usize, lp_suf))
+            } else {
+                None
+            };
+            // Merge with existing DFlash-2 frontier entry if both predict the same token!
+            if let Some(existing) = frontier
+                .iter_mut()
+                .find(|f| f.parent == u && f.tid == next_tid)
+            {
+                if existing.suf_tail.is_none() {
+                    existing.suf_tail = tail;
+                }
+                existing.is_suffix = true;
+            } else {
+                frontier.push(FrontierNode {
+                    score: cand_score,
+                    parent: u,
+                    depth: u_depth + 1,
+                    cand_idx: None,
+                    tid: next_tid,
+                    suf_tail: tail,
+                    is_suffix: true,
+                });
+            }
+        }
+    };
+
+    push_dflash_children(0, 0, 0, 0.0, &mut frontier);
+
+    let mut suf_queries = 0usize;
+    for node in 1..max_nodes {
+        let mut best_idx = None;
+        let mut best_sc = f64::NEG_INFINITY;
+        for (idx, f) in frontier.iter().enumerate() {
+            if f.score <= best_sc {
+                continue;
+            }
+            if children[f.parent].iter().any(|&ch| tokens[ch] == f.tid) {
+                continue;
+            }
+            best_sc = f.score;
+            best_idx = Some(idx);
+        }
+        let Some(bi) = best_idx else {
+            // Fallback: extend last node with top-0 candidate if frontier ran dry
+            let par = node - 1;
+            let d = (depths[par] + 1).min(DFLASH_NUM_SLOTS as i32);
+            let e = (d - 1) as usize;
+            let mut tid = dr.cand_ids[e][0];
+            if children[par].iter().any(|&ch| tokens[ch] == tid) {
+                for c in 1..DFLASH_TOP_K {
+                    let t2 = dr.cand_ids[e][c];
+                    if !children[par].iter().any(|&ch| tokens[ch] == t2) {
+                        tid = t2;
+                        break;
+                    }
+                }
+            }
+            tokens[node] = tid;
+            parents[node] = par as u8;
+            depths[node] = d;
+            children[par].push(node);
+            log_reach[node] = -20.0;
+            continue;
+        };
+        let picked = frontier.swap_remove(bi);
+        tokens[node] = picked.tid;
+        parents[node] = picked.parent as u8;
+        depths[node] = picked.depth;
+        children[picked.parent].push(node);
+        log_reach[node] = picked.score;
+        is_suffix[node] = picked.is_suffix;
+
+        if node + 1 < max_nodes {
+            if let Some(c_idx) = picked.cand_idx {
+                push_dflash_children(node, picked.depth, c_idx, picked.score, &mut frontier);
+            }
+            if let Some((cont, next_i, lp_suf)) = picked.suf_tail {
+                if next_i < cont.len() && picked.depth + 1 < max_nodes as i32 {
+                    let ntid = cont[next_i];
+                    let nscore = picked.score + lp_suf;
+                    let ntail = if next_i + 1 < cont.len() {
+                        Some((cont, next_i + 1, lp_suf))
+                    } else {
+                        None
+                    };
+                    if let Some(existing) = frontier
+                        .iter_mut()
+                        .find(|f| f.parent == node && f.tid == ntid)
+                    {
+                        if existing.suf_tail.is_none() {
+                            existing.suf_tail = ntail;
+                        }
+                        existing.is_suffix = true;
+                    } else {
+                        frontier.push(FrontierNode {
+                            score: nscore,
+                            parent: node,
+                            depth: picked.depth + 1,
+                            cand_idx: None,
+                            tid: ntid,
+                            suf_tail: ntail,
+                            is_suffix: true,
+                        });
+                    }
+                }
+            } else if max_nodes > 16
+                && ((picked.depth == DFLASH_NUM_SLOTS as i32 && picked.score >= -2.8)
+                    || (node >= 12 && suf_queries < 6 && picked.score >= -1.0))
+            {
+                // Only extend/graft suffix at DFlash-2's depth-15 horizon (zero competition!)
+                // or on high-confidence nodes after core DFlash-2 trunk is already established!
+                suf_queries += 1;
+                try_graft_suffix(
+                    node,
+                    picked.depth,
+                    picked.score,
+                    &tokens,
+                    &parents,
+                    &mut frontier,
+                    &mut suffix_drafter,
+                );
+            }
+        }
+    }
+
+    let choose_32 = if !can_use_32 || max_nodes < 32 {
+        false
+    } else {
+        match cost.policy {
+            Tree32Policy::Off => false,
+            Tree32Policy::Always => true,
+            Tree32Policy::Auto => {
+                // Calibrated expected accepted tokens/ms of Tree32 vs Tree16:
+                // Non-suffix DFlash-2 tail branches (nodes 16..31) have lower empirical hit rate
+                // (~0.28x nominal reach) than depth-16..31 suffix extensions (~0.85x), so only
+                // pay M=32 when deep suffix extensions or truly high-mass branches justify it!
+                let mut a16 = 1.0f64;
+                for u in 1..16 {
+                    let r = log_reach[u].exp().clamp(0.0, 1.0);
+                    a16 += r * if is_suffix[u] { 0.88 } else { 0.80 };
+                }
+                let mut gain32 = 0.0f64;
+                let mut deep_ext_nodes = 0usize;
+                let tail_discount = if greedy { 0.12 } else { 0.16 };
+                for u in 16..32 {
+                    let is_deep_suf = depths[u] > DFLASH_NUM_SLOTS as i32 && is_suffix[u];
+                    if is_deep_suf {
+                        deep_ext_nodes += 1;
+                    }
+                    let r = if is_deep_suf {
+                        (log_reach[u] * 0.5).exp().clamp(0.0, 1.0)
+                    } else {
+                        log_reach[u].exp().clamp(0.0, 1.0)
+                    };
+                    gain32 += r * if is_suffix[u] { 0.85 } else { tail_discount };
+                }
+                let overhead = (cost.t32_us / cost.t16_us.max(1.0) - 1.0).max(0.08);
+                let req_margin = if deep_ext_nodes >= 3 { 1.0 } else { 1.40 };
+                gain32 > a16 * overhead * req_margin
+            }
+        }
+    };
+
+    if choose_32 {
+        HybridTree::Tree32(canonicalize_tree32(&tokens, &parents, &children, &log_reach))
+    } else {
+        let mut t16 = [0u32; 16];
+        let mut p16 = [0u8; 16];
+        let mut r16 = [f64::NEG_INFINITY; 16];
+        let mut c16: [Vec<usize>; 16] = std::array::from_fn(|_| Vec::new());
+        t16.copy_from_slice(&tokens[..16]);
+        p16.copy_from_slice(&parents[..16]);
+        r16.copy_from_slice(&log_reach[..16]);
+        for u in 1..16 {
+            c16[p16[u] as usize].push(u);
+        }
+        HybridTree::Tree16(canonicalize_tree16(&t16, &p16, &c16, &r16))
     }
 }
 
@@ -433,6 +1002,94 @@ pub fn verify_ze_tree16(
 
     // Reconstruct path from root 0 -> best_u
     let mut rev_path = Vec::with_capacity(DFLASH_BLOCK_SIZE);
+    let mut cur = best_u;
+    loop {
+        rev_path.push(cur);
+        if cur == 0 {
+            break;
+        }
+        cur = tree.parents[cur] as usize;
+    }
+    rev_path.reverse();
+    let acc_toks: Vec<u32> = rev_path[1..].iter().map(|&n| tree.tokens[n]).collect();
+    let bonus = z_draws[best_u].0;
+    (rev_path, acc_toks, bonus)
+}
+
+/// Verify a 32-node `DraftTree32` against Target top-64 logits `v_out[32]` under:
+/// - `monotone = false`: **100% distributionally exact Zero Entropy Speculation (ZE)** at any `T >= 0`!
+/// - `monotone = true`: **Certifiable Monotone ZE (MZE)**!
+/// Returns `(accepted_node_indices_starting_with_0, accepted_draft_tokens, bonus_token)`.
+pub fn verify_ze_tree32(
+    tree: &DraftTree32,
+    v_out: &[Vec<(u32, f32)>],
+    abs_pos: usize,
+    params: &SampleParams,
+    monotone: bool,
+) -> (Vec<usize>, Vec<u32>, u32) {
+    let greedy = params.temperature <= 1e-5;
+    if !monotone || greedy {
+        let mut path = Vec::with_capacity(32);
+        let mut acc_toks = Vec::with_capacity(31);
+        path.push(0usize);
+        let mut cur = 0usize;
+        let mut depth = 0usize;
+        loop {
+            let p_dist = target_dist(&v_out[cur], params.temperature, params.top_k, params.top_p);
+            let z = if greedy {
+                p_dist[0].0
+            } else {
+                exp_race_draw(&p_dist, params.seed, abs_pos + depth).0
+            };
+            if let Some(&next_node) = tree.children[cur].iter().find(|&&ch| tree.tokens[ch] == z) {
+                path.push(next_node);
+                acc_toks.push(z);
+                cur = next_node;
+                depth += 1;
+            } else {
+                return (path, acc_toks, z);
+            }
+        }
+    }
+
+    let mut z_draws: [(u32, f32); 32] = [(0, 0.0); 32];
+    let mut cert_ok = [false; 32];
+    let mut cert_logp = [f64::NEG_INFINITY; 32];
+    cert_ok[0] = true;
+    cert_logp[0] = 0.0;
+
+    let mut best_u = 0usize;
+    let mut best_depth = 0i32;
+    let mut best_logp = 0.0f64;
+
+    for u in 0..32 {
+        if !cert_ok[u] {
+            continue;
+        }
+        let d = tree.depths[u] as usize;
+        let pd = target_dist(&v_out[u], params.temperature, params.top_k, params.top_p);
+        let (zu, pzu) = exp_race_draw(&pd, params.seed, abs_pos + d);
+        z_draws[u] = (zu, pzu);
+
+        if tree.depths[u] > best_depth
+            || (tree.depths[u] == best_depth && cert_logp[u] > best_logp)
+        {
+            best_u = u;
+            best_depth = tree.depths[u];
+            best_logp = cert_logp[u];
+        }
+
+        for &ch in &tree.children[u] {
+            let ctok = tree.tokens[ch];
+            let p_ch = pd.iter().find(|&&(id, _)| id == ctok).map(|x| x.1).unwrap_or(0.0);
+            if ctok == zu || p_ch >= pzu - 1e-7 {
+                cert_ok[ch] = true;
+                cert_logp[ch] = cert_logp[u] + (p_ch.max(1e-12) as f64).ln();
+            }
+        }
+    }
+
+    let mut rev_path = Vec::with_capacity(32);
     let mut cur = best_u;
     loop {
         rev_path.push(cur);

@@ -1,5 +1,7 @@
 /target
+/.cargo-cache
 **/*.mgx
+**/*.gguf
 **/*.bin
 **/*.safetensors
 **/*.log
