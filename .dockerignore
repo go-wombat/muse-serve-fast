@@ -1,0 +1,12 @@
+.git
+.cargo-cache
+target
+probes
+quant
+assets
+*.mgx
+*.gguf
+*.bin
+*.safetensors
+*.log
+.DS_Store

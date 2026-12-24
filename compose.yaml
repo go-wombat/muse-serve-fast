@@ -1,6 +1,6 @@
 services:
   muse:
-    image: ideo-dev:2
+    image: muse-serve-fast:latest
     pull_policy: never
     restart: unless-stopped
     user: "1000:1000"
@@ -13,27 +13,29 @@ services:
     ports:
       - "192.168.1.195:8891:8080"
     volumes:
-      - ./target/release/mgx:/mgx:ro
-      - /home/inlanger/models/muse-mgx/muse-glimmer-1.5-30b-int4.mgx:/models/target.mgx:ro
-      - /home/inlanger/models/muse-mgx/muse-glimmer-1.5-30b-dflash2-int4.mgx:/models/draft.mgx:ro
+      - /home/inlanger/models/muse-glimmer-1.5-30b:/models/nvfp4:ro
+      - /home/inlanger/models/muse-mgx:/models/int4:ro
     environment:
       HOME: /tmp
       RAYON_NUM_THREADS: "10"
       MGX_PP2_PREFILL: "1"
       MGX_PP2_MB: "128"
-    entrypoint: ["/mgx"]
     command:
       - serve
+      # Default: Native Blackwell W4A4 NVFP4 GGUF (2.19x lower KL, 3,775-4,140 tok/s prefill, ~310 tok/s decode)
+      # To switch to INT4 MGX (highest raw decode ~332-346 tok/s), swap the two paths below:
+      #   /models/int4/muse-glimmer-1.5-30b-int4.mgx
+      #   /models/int4/muse-glimmer-1.5-30b-dflash2-int4.mgx
       - --model
-      - /models/target.mgx
+      - /models/nvfp4/Muse-Glimmer-1.5-30B-NVFP4.gguf
       - --draft
-      - /models/draft.mgx
+      - /models/nvfp4/dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf
       - --model-name
       - muse-glimmer-1.5-30b
       - --topology
       - tp2
       - --ctx
-      - "32768"
+      - "65536"
       - --effort
       - high
       - --spec-mode
