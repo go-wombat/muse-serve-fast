@@ -428,9 +428,9 @@ fn run_single_job(
                 rt,
                 gate: parser.user_gate(),
             });
-            let gaad_has_forced = gaad
-                .as_ref()
-                .is_some_and(|g| g.active && !g.forced_chain_from(&g.state).is_empty());
+            let gaad_has_forced = gaad.as_ref().is_some_and(|g| {
+                g.active && g.schema.strict_compact && !g.forced_chain_from(&g.state).is_empty()
+            });
 
             // Wave-5D: Confidence-gated wide M=32 CUDA-graphed linear burst-edit verify!
             if burst_edit

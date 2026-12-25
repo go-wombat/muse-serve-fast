@@ -84,7 +84,7 @@ impl CompiledSchema {
     /// - `{"type": "json_object"}`
     /// - Or a raw JSON Schema object directly (`{"type": "object"|"array", ...}`).
     pub fn from_response_format(rf: &Value) -> Option<Self> {
-        let strict_compact = std::env::var("MGX_GAAD_PRETTY").ok().as_deref() != Some("1");
+        let strict_compact = std::env::var("MGX_GAAD_COMPACT").ok().as_deref() == Some("1");
         if let Some(ty) = rf.get("type").and_then(Value::as_str) {
             match ty {
                 "json_schema" => {
@@ -523,6 +523,25 @@ impl GaaDState {
             sim.normalize(schema);
             match sim.stack.last() {
                 Some(Frame::Literal { bytes, pos }) => {
+                    if !schema.strict_compact {
+                        // In RFC-8259 whitespace-permissive mode, NEVER force past a boundary where
+                        // pretty-printed JSON whitespace (`\n  `, `: `) is legal — only emit the
+                        // unambiguous contiguous run (e.g. remaining key letters, `rue`, `alse`, `ull`).
+                        if *pos == 0 {
+                            break;
+                        }
+                        if matches!(bytes[*pos - 1], b':' | b',' | b'{' | b'[') {
+                            break;
+                        }
+                        let mut end = *pos;
+                        while end < bytes.len() && !matches!(bytes[end], b':' | b',' | b'{' | b'[') {
+                            end += 1;
+                        }
+                        if end > *pos {
+                            out.extend_from_slice(&bytes[*pos..end]);
+                        }
+                        break;
+                    }
                     let rem = &bytes[*pos..];
                     out.extend_from_slice(rem);
                     sim.stack.pop();
@@ -542,6 +561,9 @@ impl GaaDState {
                             out.extend_from_slice(&target[prefix.len()..]);
                             out.push(b'"');
                             sim.stack.pop();
+                            if !schema.strict_compact {
+                                break;
+                            }
                         } else {
                             // Common byte prefix across all remaining enum options
                             let plen = prefix.len();
@@ -593,11 +615,11 @@ impl GaaDState {
                     if !schema.strict_compact && is_ws(b) && *pos == 0 {
                         return true;
                     }
-                    // Allow optional space after ':' or ',' when !strict_compact
+                    // Allow optional space after '{', '[', ':', ',' or before ':' when !strict_compact
                     if !schema.strict_compact
                         && is_ws(b)
-                        && *pos > 0
-                        && matches!(bytes[*pos - 1], b':' | b',' | b'{' | b'[')
+                        && ((*pos > 0 && matches!(bytes[*pos - 1], b':' | b',' | b'{' | b'['))
+                            || (*pos < bytes.len() && bytes[*pos] == b':'))
                     {
                         return true;
                     }
@@ -1152,21 +1174,39 @@ mod tests {
                 }
             }
         });
-        let schema = CompiledSchema::from_response_format(&rf).unwrap();
-        let mut st = GaaDState::root(&schema);
-        assert_eq!(st.forced_bytes(&schema), b"{\"company\":\"");
+        let compact = CompiledSchema::from_schema(
+            rf.get("json_schema").unwrap().get("schema").unwrap(),
+            true,
+        );
+        let mut st = GaaDState::root(&compact);
+        assert_eq!(st.forced_bytes(&compact), b"{\"company\":\"");
 
         let sample = "{\"company\":\"ДніпроЕнерго\",\"category\":\"billing\",\"revenue\":412.5,\"items\":[{\"city\":\"Львів\",\"cost\":2150000}]}";
         for &b in sample.as_bytes() {
-            assert!(st.advance_byte(&schema, b), "failed at byte {b:?}");
+            assert!(st.advance_byte(&compact, b), "failed at byte {b:?}");
         }
         assert!(st.is_done());
 
-        // Test enum unique suffix forcing after `"b`
-        let mut st2 = GaaDState::root(&schema);
+        // Test enum unique suffix forcing after `"b` in compact mode
+        let mut st2 = GaaDState::root(&compact);
         for &b in b"{\"company\":\"X\",\"category\":\"b" {
-            assert!(st2.advance_byte(&schema, b));
+            assert!(st2.advance_byte(&compact, b));
         }
-        assert_eq!(st2.forced_bytes(&schema), b"illing\",\"revenue\":");
+        assert_eq!(st2.forced_bytes(&compact), b"illing\",\"revenue\":");
+
+        // Test default RFC-8259 whitespace-permissive (pretty JSON) mode + safe enum forcing!
+        let pretty = CompiledSchema::from_response_format(&rf).unwrap();
+        assert!(!pretty.strict_compact);
+        let pretty_sample = "{\n  \"company\": \"ДніпроЕнерго\",\n  \"category\": \"billing\",\n  \"revenue\": 412.5,\n  \"items\": [\n    {\n      \"city\": \"Львів\",\n      \"cost\": 2150000\n    }\n  ]\n}\n";
+        let mut stp = GaaDState::root(&pretty);
+        for &b in pretty_sample.as_bytes() {
+            assert!(stp.advance_byte(&pretty, b), "pretty failed at byte {b:?}");
+        }
+        assert!(stp.is_done());
+        let mut stp2 = GaaDState::root(&pretty);
+        for &b in b"{\n  \"company\": \"X\",\n  \"category\": \"b" {
+            assert!(stp2.advance_byte(&pretty, b));
+        }
+        assert_eq!(stp2.forced_bytes(&pretty), b"illing\"");
     }
 }

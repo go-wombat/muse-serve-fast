@@ -466,9 +466,9 @@ pub fn run_eval_multi(
                     rt,
                     gate: parser.user_gate(),
                 });
-                let gaad_has_forced = gaad
-                    .as_ref()
-                    .is_some_and(|g| g.active && !g.forced_chain_from(&g.state).is_empty());
+                let gaad_has_forced = gaad.as_ref().is_some_and(|g| {
+                    g.active && g.schema.strict_compact && !g.forced_chain_from(&g.state).is_empty()
+                });
 
                 if burst_edit
                     && !gaad_has_forced

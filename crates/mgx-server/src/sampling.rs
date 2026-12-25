@@ -541,7 +541,7 @@ pub fn build_hybrid_tree(
         let Some(next_st) = ctx.rt.try_advance_from(st, ntid) else {
             return;
         };
-        let lp_forced = -0.015f64;
+        let lp_forced = if ctx.rt.schema.strict_compact { -0.02f64 } else { -0.08f64 };
         let fscore = u_log_reach + lp_forced;
         let tail = if fchain.len() > 1 {
             Some((fchain, 1usize, lp_forced))
@@ -943,10 +943,17 @@ pub fn build_hybrid_tree(
             Tree32Policy::Off => false,
             Tree32Policy::Always => true,
             Tree32Policy::Auto => {
+                let strict_gaad = gaad_ctx.is_some_and(|c| c.rt.schema.strict_compact);
                 let mut a16 = 1.0f64;
                 for u in 1..16 {
                     let r = log_reach[u].exp().clamp(0.0, 1.0);
-                    let mult = if is_forced[u] { 0.98 } else if is_suffix[u] { 0.88 } else { 0.80 };
+                    let mult = if is_forced[u] && strict_gaad {
+                        0.98
+                    } else if is_suffix[u] {
+                        0.88
+                    } else {
+                        0.80
+                    };
                     a16 += r * mult;
                 }
                 let mut gain32 = 0.0f64;
@@ -954,7 +961,7 @@ pub fn build_hybrid_tree(
                 let tail_discount = if greedy { 0.12 } else { 0.16 };
                 for u in 16..32 {
                     let is_deep_suf = depths[u] > DFLASH_NUM_SLOTS as i32 && is_suffix[u];
-                    if is_deep_suf || is_forced[u] {
+                    if is_deep_suf || (strict_gaad && is_forced[u]) {
                         deep_ext_nodes += 1;
                     }
                     let r = if is_deep_suf {
@@ -962,7 +969,13 @@ pub fn build_hybrid_tree(
                     } else {
                         log_reach[u].exp().clamp(0.0, 1.0)
                     };
-                    let mult = if is_forced[u] { 0.96 } else if is_suffix[u] { 0.85 } else { tail_discount };
+                    let mult = if is_forced[u] && strict_gaad {
+                        0.96
+                    } else if is_suffix[u] {
+                        0.85
+                    } else {
+                        tail_discount
+                    };
                     gain32 += r * mult;
                 }
                 let overhead = (cost.t32_us / cost.t16_us.max(1.0) - 1.0).max(0.08);

@@ -15,17 +15,23 @@ services:
     volumes:
       - /home/inlanger/models/muse-glimmer-1.5-30b:/models/nvfp4:ro
       - /home/inlanger/models/muse-mgx:/models/int4:ro
+      - /home/inlanger/models/muse-gsq-rco:/models/iq3:ro
     environment:
       HOME: /tmp
       RAYON_NUM_THREADS: "10"
+      # MGX_PP2_PREFILL=1: 3,775 tok/s prefill (25.4 GB total VRAM)
+      # MGX_PP2_PREFILL=0: 2,608 tok/s prefill, 333 tok/s decode (18.2 GB total VRAM, -7.24 GB!)
       MGX_PP2_PREFILL: "1"
       MGX_PP2_MB: "128"
     command:
       - serve
-      # Default: Native Blackwell W4A4 NVFP4 GGUF (2.19x lower KL, 3,775-4,140 tok/s prefill, ~310 tok/s decode)
-      # To switch to INT4 MGX (highest raw decode ~332-346 tok/s), swap the two paths below:
+      # Mode 1 (Default): Blackwell W4A4 NVFP4 GGUF (2.19x lower KL, 3,775 tok/s prefill, 318-349 tok/s MZE decode)
+      # Mode 2 (Max decode 350-359 tok/s): swap to INT4 MGX:
       #   /models/int4/muse-glimmer-1.5-30b-int4.mgx
       #   /models/int4/muse-glimmer-1.5-30b-dflash2-int4.mgx
+      # Mode 3 (Ultra-compact 12.4 GB TP2 or 12.8 GB 1-GPU with --topology single, set MGX_PP2_PREFILL=0):
+      #   /models/iq3/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf
+      #   /models/nvfp4/dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf
       - --model
       - /models/nvfp4/Muse-Glimmer-1.5-30B-NVFP4.gguf
       - --draft
@@ -37,9 +43,9 @@ services:
       - --ctx
       - "65536"
       - --effort
-      - high
+      - medium
       - --spec-mode
-      - ze
+      - mze
       - --burst-edit
       - --host
       - 0.0.0.0
