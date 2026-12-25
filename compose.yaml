@@ -19,13 +19,13 @@ services:
     environment:
       HOME: /tmp
       RAYON_NUM_THREADS: "10"
-      # MGX_PP2_PREFILL=1: 3,775 tok/s prefill (25.4 GB total VRAM)
-      # MGX_PP2_PREFILL=0: 2,608 tok/s prefill, 333 tok/s decode (18.2 GB total VRAM, -7.24 GB!)
+      # MGX_PP2_PREFILL=1: 3,800-4,150 tok/s prefill, 357-364 tok/s MZE decode (24.0 GB total VRAM, -1.47 GB!)
+      # MGX_PP2_PREFILL=0: 3,046-3,191 tok/s prefill, 335 tok/s MZE decode (16.7 GB total VRAM, -8.7 GB vs baseline!)
       MGX_PP2_PREFILL: "1"
       MGX_PP2_MB: "128"
     command:
       - serve
-      # Mode 1 (Default): Blackwell W4A4 NVFP4 GGUF (2.19x lower KL, 3,775 tok/s prefill, 318-349 tok/s MZE decode)
+      # Mode 1 (Default): Blackwell W4A4 NVFP4 GGUF (exact NVFP4, 3,980 tok/s pp=512, 357-364 tok/s MZE decode, 24.0 GB VRAM)
       # Mode 2 (Max decode 350-359 tok/s): swap to INT4 MGX:
       #   /models/int4/muse-glimmer-1.5-30b-int4.mgx
       #   /models/int4/muse-glimmer-1.5-30b-dflash2-int4.mgx
