@@ -760,6 +760,264 @@ extern "C" __global__ void attn_gqa16_tc_prefill2(
     }
 }
 
+// Wave-8: 4-Token-Per-CTA Split-KV + Tree-Mask SM86 FP16 Tensor Core GQA-16 FlashAttention!
+// Processes 4 tokens (4 warps x 16 Q heads = 64 Q heads) per CTA sharing K/V tiles in SMEM:
+// 4x fewer KV reads than stage1 for M=16/32/64 verify & tree, 2x fewer than prefill2 for M=64..512!
+// Grid: (n_kv, ceil(M / 4), n_splits), Block: 128 (4 warps)
+extern "C" __global__ void attn_gqa16_tc_tree4(
+    const uint16_t* __restrict__ q,          // [M, n_q, 128] BF16
+    const void* __restrict__ k_cache,
+    const void* __restrict__ v_cache,
+    const half* __restrict__ k_scale,
+    const half* __restrict__ v_scale,
+    float* __restrict__ part_o,              // [M, n_q, n_splits, 128]
+    float* __restrict__ part_ml,             // [M, n_q, n_splits, 2]
+    const int32_t* __restrict__ pos_ptr,
+    const int32_t* __restrict__ tree_pos_off,// optional [M] depths (nullptr => linear)
+    const uint32_t* __restrict__ tree_mask,  // optional [M] ancestor bitmasks (nullptr => causal)
+    int M,
+    int n_q,
+    int n_kv,
+    int ring_cap,
+    int swa_window,
+    int is_sliding,
+    float scale
+) {
+    int kvh = blockIdx.x;
+    // Longest-tiles-first scheduling: later tokens have larger k_end = base_pos + t + 1.
+    int blk_m = (gridDim.y - 1) - blockIdx.y;
+    int t_base = blk_m * 4;
+    int s = blockIdx.z;
+    int n_splits = gridDim.z;
+    int q_base = kvh * 16;
+
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int gid = lane >> 2;
+    int tid = lane & 3;
+
+    int base_pos = pos_ptr[0];
+    int t_last = min(t_base + 3, M - 1);
+    int cta_k_start = 0;
+    if (is_sliding) {
+        int min_depth = tree_pos_off ? tree_pos_off[t_base] : t_base;
+        if (tree_pos_off) {
+            #pragma unroll
+            for (int j = 1; j < 4; j++) {
+                int tj = min(t_base + j, M - 1);
+                min_depth = min(min_depth, tree_pos_off[tj]);
+            }
+        }
+        cta_k_start = max(0, base_pos + min_depth - swa_window + 1);
+    }
+    int cta_k_end = base_pos + t_last + 1;
+    int cta_k_len = cta_k_end - cta_k_start;
+
+    int per_split = (cta_k_len + n_splits - 1) / n_splits;
+    int lo = cta_k_start + s * per_split;
+    int hi = min(cta_k_end, lo + per_split);
+
+    int tt = t_base + wid;
+    bool has_t = (tt < M);
+
+    if (lo >= hi) {
+        if (has_t) {
+            for (int qh = 0; qh < 16; qh++) {
+                int h = q_base + qh;
+                size_t ml_off = (((size_t)tt * n_q + h) * n_splits + s) * 2;
+                size_t o_off = (((size_t)tt * n_q + h) * n_splits + s) * 128;
+                if (lane == 0) {
+                    part_ml[ml_off] = -1e30f;
+                    part_ml[ml_off + 1] = 0.0f;
+                }
+                #pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    part_o[o_off + j * 32 + lane] = 0.0f;
+                }
+            }
+        }
+        return;
+    }
+
+    int tt_safe = has_t ? tt : t_last;
+    int my_depth = tree_pos_off ? tree_pos_off[tt_safe] : tt_safe;
+    int my_cur_pos = base_pos + my_depth;
+    int my_k_start = is_sliding ? max(0, my_cur_pos - swa_window + 1) : 0;
+    int my_k_end = base_pos + tt_safe + 1;
+    uint32_t my_tmask = tree_mask ? tree_mask[tt_safe] : 0xFFFFFFFFu;
+
+    __shared__ __align__(16) half s_K[32][136];
+    __shared__ __align__(16) half s_V[32][136];
+    __shared__ float s_ksc[32];
+
+    int ring_start = is_sliding ? lo % ring_cap : 0;
+    auto issue = [&](int p0, bool key) {
+        const half* src = static_cast<const half*>(key ? k_cache : v_cache);
+        #pragma unroll
+        for (int wave = 0; wave < 4; ++wave) {
+            int tl = wave * 8 + (threadIdx.x >> 4);
+            int d0 = (threadIdx.x & 15) * 8;
+            int slot = ring_start + (p0 - lo) + tl;
+            if (slot >= ring_cap) slot -= ring_cap;
+            int off = (slot * n_kv + kvh) * 128 + d0;
+            half* dst = key ? s_K[tl] : s_V[tl];
+            cp_async_16_ca(dst + d0, src + off, p0 + tl < hi);
+        }
+        cp_async_commit();
+    };
+
+    GlobalKvTile<2> tile;
+    if (is_sliding) issue(lo, true);
+    else tile.fetch(lo, hi, n_kv, kvh, k_cache, v_cache, k_scale, v_scale);
+
+    uint32_t qa[8][4];
+    #pragma unroll
+    for (int ks = 0; ks < 8; ++ks) {
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            int idx = ((size_t)tt_safe * n_q + q_base + gid + 8 * (u & 1)) * 128
+                      + ks * 16 + 8 * (u >> 1) + 2 * tid;
+            half2 h = __floats2half2_rn(bf16_to_f32(q[idx]), bf16_to_f32(q[idx + 1]));
+            qa[ks][u] = *reinterpret_cast<uint32_t*>(&h);
+        }
+    }
+    float o[16][4] = {};
+    float rm[2] = {-1e30f, -1e30f};
+    float rl[2] = {};
+    int my_hi = min(hi, my_k_end);
+
+    for (int p0 = lo; p0 < hi; p0 += 32) {
+        if (is_sliding) {
+            issue(p0, false);
+            cp_async_wait<1>();
+        } else {
+            tile.decode(s_K, s_V, s_ksc);
+            if (p0 + 32 < hi) tile.fetch(p0 + 32, hi, n_kv, kvh, k_cache, v_cache, k_scale, v_scale);
+        }
+        __syncthreads();
+
+        float score[4][4] = {};
+        #pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                uint32_t b0, b1;
+                uint32_t sm = __cvta_generic_to_shared(&s_K[c * 8 + (lane & 7)][ks * 16 + (lane & 8)]);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
+                             : "=r"(b0), "=r"(b1) : "r"(sm) : "memory");
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                    : "+f"(score[c][0]), "+f"(score[c][1]), "+f"(score[c][2]), "+f"(score[c][3])
+                    : "r"(qa[ks][0]), "r"(qa[ks][1]), "r"(qa[ks][2]), "r"(qa[ks][3]), "r"(b0), "r"(b1)
+                );
+            }
+        }
+        __syncthreads();
+        if (is_sliding) {
+            if (p0 + 32 < hi) issue(p0 + 32, true);
+            else cp_async_commit();
+        }
+
+        bool need_mask = (p0 < my_k_start) || (p0 + 32 > my_hi) || (tree_mask && p0 + 32 > base_pos);
+        uint32_t pa[2][4];
+        #pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            float s_loc[4][2];
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    int col = 8 * c + 2 * tid + j;
+                    float sc = is_sliding ? scale : scale * s_ksc[col];
+                    s_loc[c][j] = score[c][2 * u + j] * sc;
+                }
+            }
+            if (need_mask) {
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    #pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        int key = p0 + 8 * c + 2 * tid + j;
+                        bool ok = (key >= my_k_start) && (key < my_hi);
+                        if (ok && tree_mask && key >= base_pos) {
+                            int jj = key - base_pos;
+                            ok = (jj < 32) && (((my_tmask >> jj) & 1u) != 0u);
+                        }
+                        if (!ok) s_loc[c][j] = -1e30f;
+                    }
+                }
+            }
+            float mx[2];
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                float v = fmaxf(fmaxf(s_loc[0][j], s_loc[2][j]), fmaxf(s_loc[1][j], s_loc[3][j]));
+                v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
+                mx[j] = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
+            }
+            float nm = fmaxf(rm[u], fmaxf(mx[0], mx[1]));
+            float alpha = rm[u] > -1e29f ? __expf(rm[u] - nm) : 0.f;
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                #pragma unroll
+                for (int j = 0; j < 2; ++j)
+                    s_loc[c][j] = s_loc[c][j] > -1e29f ? __expf(s_loc[c][j] - nm) : 0.f;
+                half2 h = __floats2half2_rn(s_loc[c][0], s_loc[c][1]);
+                pa[c >> 1][2 * (c & 1) + u] = *reinterpret_cast<uint32_t*>(&h);
+            }
+            float sum[2];
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                float v = (s_loc[0][j] + s_loc[2][j]) + (s_loc[1][j] + s_loc[3][j]);
+                v += __shfl_xor_sync(0xffffffffu, v, 2);
+                sum[j] = v + __shfl_xor_sync(0xffffffffu, v, 1);
+            }
+            rl[u] = rl[u] * alpha + (sum[0] + sum[1]);
+            rm[u] = nm;
+            #pragma unroll
+            for (int n = 0; n < 16; ++n) {
+                o[n][2 * u] *= alpha;
+                o[n][2 * u + 1] *= alpha;
+            }
+        }
+
+        if (is_sliding) cp_async_wait<1>();
+        __syncthreads();
+        #pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            #pragma unroll
+            for (int n = 0; n < 16; ++n) {
+                uint32_t b0, b1;
+                uint32_t sm = __cvta_generic_to_shared(&s_V[ks * 16 + (lane & 15)][n * 8]);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
+                             : "=r"(b0), "=r"(b1) : "r"(sm) : "memory");
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                    : "+f"(o[n][0]), "+f"(o[n][1]), "+f"(o[n][2]), "+f"(o[n][3])
+                    : "r"(pa[ks][0]), "r"(pa[ks][1]), "r"(pa[ks][2]), "r"(pa[ks][3]), "r"(b0), "r"(b1)
+                );
+            }
+        }
+        __syncthreads();
+    }
+    if (is_sliding) cp_async_wait<0>();
+    if (!has_t) return;
+    #pragma unroll
+    for (int u = 0; u < 2; ++u) {
+        size_t base_ml = ((size_t)tt * n_q + (q_base + gid + 8 * u)) * n_splits + s;
+        if (tid == 0) {
+            part_ml[base_ml * 2] = rm[u];
+            part_ml[base_ml * 2 + 1] = rl[u];
+        }
+        #pragma unroll
+        for (int n = 0; n < 16; ++n) {
+            part_o[base_ml * 128 + 8 * n + 2 * tid] = o[n][2 * u];
+            part_o[base_ml * 128 + 8 * n + 2 * tid + 1] = o[n][2 * u + 1];
+        }
+    }
+}
+
 // Compact Verify-16 Tree accepted path KV entries in-place:
 // For i = 1..path_len-1, copies slot (base_pos + path[i]) -> (base_pos + i).
 // Safe in-place because topological tree order guarantees path[i] >= i!

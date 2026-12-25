@@ -153,21 +153,23 @@ extern "C" __global__ void q2_prep_x_gsum32(
 }
 
 // Stage 1: Basalt Q2 INT8 Tensor Core Screening (m16n8k32.u8.s8)!
-// Reads the 210 MB/GPU Q2 proxy ONCE for all M <= 16 tokens simultaneously!
+// Reads the 210 MB/GPU Q2 proxy ONCE for all M <= BM tokens simultaneously (BM=16 or BM=32)!
 // 4 warps split-K across nw4 = 104 (26 chunks/warp exact) -> 0 weight smem, 0 bank conflicts!
 // Outputs top-2 candidate (score, local_row_id) per CTA per token -> gridDim.x * 2 candidates!
 // Grid: (328, 1, 1), Block: 128 (4 warps)
-extern "C" __global__ void __launch_bounds__(128, 6) lm_head_q2_screen_i8_mma(
+template <int BM>
+__device__ __forceinline__ void lm_head_q2_screen_i8_mma_impl(
     const uint4* __restrict__ q2_data,    // [N_tiles, 104, 32] uint4
     const half2* __restrict__ q2_scale,   // [N_tiles, 104, 32] half2
-    const int8_t* __restrict__ xq,        // [M, K] i8 (L2-resident: 106 KB!)
-    const float* __restrict__ x_gsum32,   // [M, K/32] f32 (L2-resident: 13 KB!)
+    const int8_t* __restrict__ xq,        // [M, K] i8 (L2-resident!)
+    const float* __restrict__ x_gsum32,   // [M, K/32] f32 (L2-resident!)
     float* __restrict__ cand_val,         // [M, gridDim.x * 2] f32
     int32_t* __restrict__ cand_id,        // [M, gridDim.x * 2] i32 (local row id in 0..N-1)
     int M,
     int N,
     int K
 ) {
+    constexpr int NM8 = BM / 8; // 2 for BM=16, 4 for BM=32
     int wid = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int gid = lane >> 2; // 0..7
@@ -177,15 +179,13 @@ extern "C" __global__ void __launch_bounds__(128, 6) lm_head_q2_screen_i8_mma(
     int ng32 = K >> 5;   // 208
     int n_tiles = (N + 31) >> 5;
     int n_ctas = gridDim.x;
-    bool two_m = (M > 8);
 
-    // Per-CTA top-2 per token in shared memory + 4-warp split-K reduction buffer
-    // sm_red: [4 warps][16 tokens][32 rows] = 8192 B (8 KB!)
-    __shared__ float sm_red[4][16][32];
-    __shared__ float sm_tv[16][2];
-    __shared__ int32_t sm_ti[16][2];
+    // sm_red: [4 warps][BM tokens][32 rows] = 8 KB (BM=16) or 16 KB (BM=32)
+    __shared__ float sm_red[4][BM][32];
+    __shared__ float sm_tv[BM][2];
+    __shared__ int32_t sm_ti[BM][2];
 
-    if (threadIdx.x < 32) {
+    if (threadIdx.x < BM * 2) {
         int tok = threadIdx.x >> 1;
         int slot = threadIdx.x & 1;
         sm_tv[tok][slot] = -1e30f;
@@ -193,51 +193,41 @@ extern "C" __global__ void __launch_bounds__(128, 6) lm_head_q2_screen_i8_mma(
     }
     __syncthreads();
 
-    // Preload xq pointer base
     const int32_t* xq32 = reinterpret_cast<const int32_t*>(xq);
     int k_i32 = K >> 2;
 
     for (int tile = blockIdx.x; tile < n_tiles; tile += n_ctas) {
-        // Accumulators for 2 row-halves (mi=0: rows 0..15, mi=1: rows 16..31) x 2 token-halves (mj=0: 0..7, mj=1: 8..15)
-        float acc[2][2][4];
+        float acc[2][NM8][4];
         #pragma unroll
         for (int mi = 0; mi < 2; mi++)
             #pragma unroll
-            for (int mj = 0; mj < 2; mj++)
+            for (int mj = 0; mj < NM8; mj++)
                 #pragma unroll
                 for (int r = 0; r < 4; r++) acc[mi][mj][r] = 0.0f;
 
-        // 4 warps split-K across nw4 = 104 -> 26 chunks/warp
         for (int w4 = wid; w4 < nw4; w4 += 4) {
             size_t idx = ((size_t)tile * nw4 + w4) * 32 + lane;
             uint4 wd = __ldg(&q2_data[idx]);
             float2 sc = __half22float2(__ldg(&q2_scale[idx]));
 
-            // Process both 32-elem sub-groups h=0 (wd.x, wd.y, sc.x) and h=1 (wd.z, wd.w, sc.y)
             #pragma unroll
             for (int h = 0; h < 2; h++) {
                 uint32_t w_lo = (h == 0) ? wd.x : wd.z;
                 uint32_t w_hi = (h == 0) ? wd.y : wd.w;
                 float sg_lane = (h == 0) ? sc.x : sc.y;
                 int g32 = w4 * 2 + h;
-                int k_off = g32 * 8; // 32 bytes = 8 int32s
+                int k_off = g32 * 8;
 
-                // Load B fragments (xq) for tokens 0..7 (and 8..15 if M > 8)
-                int b0_0 = (gid < M) ? xq32[(size_t)gid * k_i32 + k_off + tid] : 0;
-                int b1_0 = (gid < M) ? xq32[(size_t)gid * k_i32 + k_off + 4 + tid] : 0;
-                int b0_1 = 0, b1_1 = 0;
-                if (two_m) {
-                    int m8 = gid + 8;
-                    b0_1 = (m8 < M) ? xq32[(size_t)m8 * k_i32 + k_off + tid] : 0;
-                    b1_1 = (m8 < M) ? xq32[(size_t)m8 * k_i32 + k_off + 4 + tid] : 0;
-                }
-
-                float xs0 = (2 * tid < M) ? x_gsum32[(size_t)(2 * tid) * ng32 + g32] : 0.0f;
-                float xs1 = (2 * tid + 1 < M) ? x_gsum32[(size_t)(2 * tid + 1) * ng32 + g32] : 0.0f;
-                float xs2 = 0.0f, xs3 = 0.0f;
-                if (two_m) {
-                    xs2 = (8 + 2 * tid < M) ? x_gsum32[(size_t)(8 + 2 * tid) * ng32 + g32] : 0.0f;
-                    xs3 = (8 + 2 * tid + 1 < M) ? x_gsum32[(size_t)(8 + 2 * tid + 1) * ng32 + g32] : 0.0f;
+                int b0[NM8], b1[NM8];
+                float xs_even[NM8], xs_odd[NM8];
+                #pragma unroll
+                for (int mj = 0; mj < NM8; mj++) {
+                    int gm = mj * 8 + gid;
+                    b0[mj] = (gm < M) ? xq32[(size_t)gm * k_i32 + k_off + tid] : 0;
+                    b1[mj] = (gm < M) ? xq32[(size_t)gm * k_i32 + k_off + 4 + tid] : 0;
+                    int tm0 = mj * 8 + 2 * tid;
+                    xs_even[mj] = (tm0 < M) ? x_gsum32[(size_t)tm0 * ng32 + g32] : 0.0f;
+                    xs_odd[mj]  = (tm0 + 1 < M) ? x_gsum32[(size_t)(tm0 + 1) * ng32 + g32] : 0.0f;
                 }
 
                 #pragma unroll
@@ -251,61 +241,47 @@ extern "C" __global__ void __launch_bounds__(128, 6) lm_head_q2_screen_i8_mma(
                     float sg0 = __shfl_sync(0xffffffffu, sg_lane, r0);
                     float sg8 = __shfl_sync(0xffffffffu, sg_lane, r8);
 
-                    int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
-                    asm volatile(
-                        "mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 "
-                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
-                        : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
-                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0_0), "r"(b1_0)
-                    );
-                    acc[mi][0][0] = __fmaf_rn(sg0, __fmaf_rn(-1.5f, xs0, (float)d0), acc[mi][0][0]);
-                    acc[mi][0][1] = __fmaf_rn(sg0, __fmaf_rn(-1.5f, xs1, (float)d1), acc[mi][0][1]);
-                    acc[mi][0][2] = __fmaf_rn(sg8, __fmaf_rn(-1.5f, xs0, (float)d2), acc[mi][0][2]);
-                    acc[mi][0][3] = __fmaf_rn(sg8, __fmaf_rn(-1.5f, xs1, (float)d3), acc[mi][0][3]);
-
-                    if (two_m) {
-                        int e0 = 0, e1 = 0, e2 = 0, e3 = 0;
+                    #pragma unroll
+                    for (int mj = 0; mj < NM8; mj++) {
+                        if (mj > 0 && mj * 8 >= M) continue;
+                        int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
                         asm volatile(
                             "mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 "
                             "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
-                            : "+r"(e0), "+r"(e1), "+r"(e2), "+r"(e3)
-                            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0_1), "r"(b1_1)
+                            : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+                            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0[mj]), "r"(b1[mj])
                         );
-                        acc[mi][1][0] = __fmaf_rn(sg0, __fmaf_rn(-1.5f, xs2, (float)e0), acc[mi][1][0]);
-                        acc[mi][1][1] = __fmaf_rn(sg0, __fmaf_rn(-1.5f, xs3, (float)e1), acc[mi][1][1]);
-                        acc[mi][1][2] = __fmaf_rn(sg8, __fmaf_rn(-1.5f, xs2, (float)e2), acc[mi][1][2]);
-                        acc[mi][1][3] = __fmaf_rn(sg8, __fmaf_rn(-1.5f, xs3, (float)e3), acc[mi][1][3]);
+                        acc[mi][mj][0] = __fmaf_rn(sg0, __fmaf_rn(-1.5f, xs_even[mj], (float)d0), acc[mi][mj][0]);
+                        acc[mi][mj][1] = __fmaf_rn(sg0, __fmaf_rn(-1.5f, xs_odd[mj],  (float)d1), acc[mi][mj][1]);
+                        acc[mi][mj][2] = __fmaf_rn(sg8, __fmaf_rn(-1.5f, xs_even[mj], (float)d2), acc[mi][mj][2]);
+                        acc[mi][mj][3] = __fmaf_rn(sg8, __fmaf_rn(-1.5f, xs_odd[mj],  (float)d3), acc[mi][mj][3]);
                     }
                 }
             }
         }
 
-        // Write partial split-K sums into sm_red[wid][tok][row]
         #pragma unroll
         for (int mi = 0; mi < 2; mi++) {
             int r0 = mi * 16 + gid;
             int r8 = r0 + 8;
-            sm_red[wid][2 * tid][r0]     = acc[mi][0][0];
-            sm_red[wid][2 * tid + 1][r0] = acc[mi][0][1];
-            sm_red[wid][2 * tid][r8]     = acc[mi][0][2];
-            sm_red[wid][2 * tid + 1][r8] = acc[mi][0][3];
-            if (two_m) {
-                sm_red[wid][8 + 2 * tid][r0]     = acc[mi][1][0];
-                sm_red[wid][8 + 2 * tid + 1][r0] = acc[mi][1][1];
-                sm_red[wid][8 + 2 * tid][r8]     = acc[mi][1][2];
-                sm_red[wid][8 + 2 * tid + 1][r8] = acc[mi][1][3];
+            #pragma unroll
+            for (int mj = 0; mj < NM8; mj++) {
+                if (mj > 0 && mj * 8 >= M) continue;
+                int tm0 = mj * 8 + 2 * tid;
+                sm_red[wid][tm0][r0]     = acc[mi][mj][0];
+                sm_red[wid][tm0 + 1][r0] = acc[mi][mj][1];
+                sm_red[wid][tm0][r8]     = acc[mi][mj][2];
+                sm_red[wid][tm0 + 1][r8] = acc[mi][mj][3];
             }
         }
         __syncthreads();
 
-        // Reduce 4 warps and update CTA top-2 for each token (4 warps x 4 tokens = 16 tokens!)
         for (int tok = wid; tok < M; tok += 4) {
             int grow = tile * 32 + lane;
             float val = (grow < N)
                 ? (sm_red[0][tok][lane] + sm_red[1][tok][lane] + sm_red[2][tok][lane] + sm_red[3][tok][lane])
                 : -1e30f;
 
-            // Find best #1 in this 32-row tile
             float b1 = val;
             int i1 = grow;
             int l1 = lane;
@@ -316,7 +292,6 @@ extern "C" __global__ void __launch_bounds__(128, 6) lm_head_q2_screen_i8_mma(
                 int ol = __shfl_xor_sync(0xffffffffu, l1, off);
                 if (ov > b1) { b1 = ov; i1 = oi; l1 = ol; }
             }
-            // Find best #2 in this 32-row tile
             float val2 = (lane == l1) ? -1e30f : val;
             float b2 = val2;
             int i2 = grow;
@@ -328,7 +303,6 @@ extern "C" __global__ void __launch_bounds__(128, 6) lm_head_q2_screen_i8_mma(
             }
 
             if (lane == 0) {
-                // Merge (b1, i1) and (b2, i2) into sm_tv[tok][0..1]
                 float t0 = sm_tv[tok][0], t1 = sm_tv[tok][1];
                 int32_t id0 = sm_ti[tok][0], id1 = sm_ti[tok][1];
                 if (b1 > t0) { t1 = t0; id1 = id0; t0 = b1; id0 = i1; }
@@ -342,8 +316,7 @@ extern "C" __global__ void __launch_bounds__(128, 6) lm_head_q2_screen_i8_mma(
         __syncthreads();
     }
 
-    // Store CTA's top-2 per token
-    if (threadIdx.x < 32) {
+    if (threadIdx.x < BM * 2) {
         int tok = threadIdx.x >> 1;
         int slot = threadIdx.x & 1;
         if (tok < M) {
@@ -351,6 +324,30 @@ extern "C" __global__ void __launch_bounds__(128, 6) lm_head_q2_screen_i8_mma(
             cand_id[(size_t)tok * (n_ctas * 2) + blockIdx.x * 2 + slot] = sm_ti[tok][slot];
         }
     }
+}
+
+extern "C" __global__ void __launch_bounds__(128, 6) lm_head_q2_screen_i8_mma(
+    const uint4* __restrict__ q2_data,
+    const half2* __restrict__ q2_scale,
+    const int8_t* __restrict__ xq,
+    const float* __restrict__ x_gsum32,
+    float* __restrict__ cand_val,
+    int32_t* __restrict__ cand_id,
+    int M, int N, int K
+) {
+    lm_head_q2_screen_i8_mma_impl<16>(q2_data, q2_scale, xq, x_gsum32, cand_val, cand_id, M, N, K);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 4) lm_head_q2_screen_i8_mma_bm32(
+    const uint4* __restrict__ q2_data,
+    const half2* __restrict__ q2_scale,
+    const int8_t* __restrict__ xq,
+    const float* __restrict__ x_gsum32,
+    float* __restrict__ cand_val,
+    int32_t* __restrict__ cand_id,
+    int M, int N, int K
+) {
+    lm_head_q2_screen_i8_mma_impl<32>(q2_data, q2_scale, xq, x_gsum32, cand_val, cand_id, M, N, K);
 }
 
 // Stage 2: Sharded Top-128 Selection + 100% EXACT FRAC_Q4_G256 Rescore!
