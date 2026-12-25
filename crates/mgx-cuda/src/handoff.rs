@@ -37,10 +37,10 @@ pub const OFF_BUF_G0_TO_G1: usize = 0;
 pub const OFF_BUF_G1_TO_G0: usize = 2 * SLOT_BYTES;
 // Q8_0 scale plane inside each slot starts after `MAX_EXCHANGE_TOKENS * HIDDEN_DIM` bytes
 pub const SLOT_SC_OFFSET: usize = MAX_EXCHANGE_TOKENS * HIDDEN_DIM;
-// Shared DFlash activation broadcast (16 MLP rows or 15 lm_head rows), plus scales and group sums.
+// Shared DFlash activation broadcast (16 MLP rows or 15 lm_head rows, BF16/NVFP4/INT8), plus scales and group sums.
 pub const OFF_DF_XQ_G0_TO_G1: usize = OFF_BUF_G1_TO_G0 + 2 * SLOT_BYTES;
-pub const DF_NVFP4_SF_OFFSET: usize = 65536; // inside OFF_DF_XQ_G0_TO_G1 (16*6656=106496 B): u8=0..53248, sf=65536..72192
-pub const OFF_DF_XSC_G0_TO_G1: usize = OFF_DF_XQ_G0_TO_G1 + 16 * HIDDEN_DIM;
+pub const DF_NVFP4_SF_OFFSET: usize = 65536; // inside OFF_DF_XQ_G0_TO_G1: u8=0..53248, sf=65536..72192
+pub const OFF_DF_XSC_G0_TO_G1: usize = OFF_DF_XQ_G0_TO_G1 + 16 * HIDDEN_DIM * 2;
 pub const OFF_DF_XGS_G0_TO_G1: usize = OFF_DF_XSC_G0_TO_G1 + 256;
 pub const PAYLOAD_TOTAL_BYTES: usize = OFF_DF_XGS_G0_TO_G1 + 2048 + 4096;
 

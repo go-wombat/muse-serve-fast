@@ -1,8 +1,15 @@
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use mgx_core::chat::{render_chat_prompt, ChatMessage, ReasoningEffort, StreamSegmentParser, TOK_EOS, TOK_EOT};
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use mgx_core::{GgufFile, MgxFile};
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use mgx_server::backend::{Topology, DFLASH_BLOCK_SIZE, DFLASH_NUM_SLOTS, DFLASH_TOP_K};
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use mgx_server::sampling::{
     build_ze_tree16, exp_race_draw, sample_from_dist, sample_residual, target_dist,
     verify_ze_tree16, SampleParams, SpecGovernor, SpecMode, XorShift64,
@@ -10,8 +17,10 @@ use mgx_server::sampling::{
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use mgx_server::server::{serve, ServeConfig};
 use std::path::PathBuf;
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use std::time::Instant;
-use tokenizers::Tokenizer;
+#[cfg(any(feature = "cuda", feature = "metal"))]
+use tokenizers::{DecodeOptions, EncodeOptions, Tokenizer};
 
 #[derive(Parser)]
 #[command(name = "mgx", about = "Native Rust + CUDA SM86 / Metal 4.1 NAX engine for Muse-Glimmer-1.5-30B")]
@@ -157,7 +166,7 @@ enum Cmd {
         effort: String,
         #[arg(long)]
         no_think: bool,
-        #[arg(long, default_value_t = 1024)]
+        #[arg(long, default_value_t = 1536)]
         max_tokens: usize,
         #[arg(long, default_value_t = 32768)]
         ctx: usize,
@@ -173,6 +182,9 @@ enum Cmd {
         spec_mode: String,
         #[arg(long)]
         burst_edit: bool,
+        /// Enable Pure-Rust JSON-Schema Grammar-as-a-Drafter (GaaD) on to=user JSON output
+        #[arg(long)]
+        gaad: bool,
     },
     /// Inspect GGUF metadata, tensor types, and NVFP4 block layout (pure Rust)
     InspectGguf {
@@ -231,7 +243,7 @@ fn load_engine_and_tokenizer(
     let mgx = MgxFile::open(model)?;
     let tok = if need_tok {
         Some(
-            Tokenizer::from_bytes(
+            tokenizers::from_bytes(
                 mgx.tokenizer_json()
                     .ok_or_else(|| anyhow::anyhow!("missing tokenizer_json in mgx"))?
                     .as_bytes(),
@@ -289,7 +301,7 @@ fn run(cli: Cli) -> Result<()> {
                 has_vision: eng.supports_vision(),
                 webui_dir,
             };
-            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+            let rt = tokio::runtime::Builder::new_multi_thread().enable_io().build()?;
             rt.block_on(serve(cfg, eng, tok))
         }
         Cmd::Verify {
@@ -338,15 +350,16 @@ fn run(cli: Cli) -> Result<()> {
             let dt = t0.elapsed().as_secs_f64();
             let top = &out[out.len() - 1];
             println!("Prefill {} tokens in {:.1} ms ({:.1} tok/s)", ids.len(), dt * 1e3, ids.len() as f64 / dt);
+            let dec_opts = DecodeOptions::keep_specials();
             println!("Golden W4A8 top-5:");
             for i in 0..5 {
-                let s = tok.decode(&[ref_ids[i]], false).unwrap_or_default();
+                let s = tok.decode(&[ref_ids[i]], &dec_opts).unwrap_or_default();
                 println!("  #{i}: id={:<6} {:?} logit={:.4}", ref_ids[i], s, ref_vals[i]);
             }
             println!("mgx ({:?}) top-5:", topo);
             for i in 0..5 {
                 let (id, val) = top[i];
-                let s = tok.decode(&[id], false).unwrap_or_default();
+                let s = tok.decode(&[id], &dec_opts).unwrap_or_default();
                 println!("  #{i}: id={:<6} {:?} logit={:.4}", id, s, val);
             }
             let diff0 = (top[0].1 - ref_vals[0]).abs();
@@ -366,7 +379,7 @@ fn run(cli: Cli) -> Result<()> {
             let td = td0.elapsed().as_secs_f64();
             println!(
                 "16-tok decode: {:?} ({:.1} tok/s)",
-                tok.decode(&gen_ids, false).unwrap_or_default(),
+                tok.decode(&gen_ids, &dec_opts).unwrap_or_default(),
                 (gen_ids.len() - 1) as f64 / td.max(1e-6)
             );
             anyhow::ensure!(top[0].0 == ref_ids[0], "Top-1 token mismatch!");
@@ -403,12 +416,13 @@ fn run(cli: Cli) -> Result<()> {
 
             let pre = eng.prefill_with_dflash(&prompt_ids)?;
             let anchor = pre[pre.len() - 1][0].0;
+            let dec_opts = DecodeOptions::keep_specials();
             println!(
                 "Anchor: mgx={} ({:?}) vs golden={} ({:?})",
                 anchor,
-                tok.decode(&[anchor], false).unwrap_or_default(),
+                tok.decode(&[anchor], &dec_opts).unwrap_or_default(),
                 ref_anchor,
-                tok.decode(&[ref_anchor], false).unwrap_or_default()
+                tok.decode(&[ref_anchor], &dec_opts).unwrap_or_default()
             );
 
             let zeros = [0.0f32; DFLASH_NUM_SLOTS];
@@ -420,8 +434,8 @@ fn run(cli: Cli) -> Result<()> {
             }
             let draft_ms = td0.elapsed().as_secs_f64() * 1e3 / 10.0;
 
-            println!("Golden draft: {:?}", tok.decode(&ref_draft, false).unwrap_or_default());
-            println!("mgx    draft: {:?}", tok.decode(&last_res.draft_ids, false).unwrap_or_default());
+            println!("Golden draft: {:?}", tok.decode(&ref_draft, &dec_opts).unwrap_or_default());
+            println!("mgx    draft: {:?}", tok.decode(&last_res.draft_ids, &dec_opts).unwrap_or_default());
             println!("Draft latency (GPU0 graph={}): {:.2} ms/step", !no_graphs, draft_ms);
 
             let block_start = eng.pos;
@@ -708,9 +722,10 @@ fn run(cli: Cli) -> Result<()> {
                 no_think,
             );
             let ids: Vec<u32> = tok
-                .encode(rendered, false)
-                .map_err(|e| anyhow::anyhow!("encode: {e}"))?
-                .get_ids()
+                .encode(rendered.as_str(), &EncodeOptions::no_specials())
+                .wait()
+                .map_err(|e| anyhow::anyhow!("encode: {e}"))?[0]
+                .ids()
                 .to_vec();
 
             let smode = SpecMode::from_str_opt(&spec_mode).unwrap_or(SpecMode::TreeZe);
@@ -736,11 +751,12 @@ fn run(cli: Cli) -> Result<()> {
                 sample_from_dist(&p0, rng.next_f32())
             };
             let mut parser = StreamSegmentParser::new(no_think);
+            let dec_opts = DecodeOptions::keep_specials();
             let mut emit = |tid: u32| -> bool {
                 if tid == TOK_EOS || tid == TOK_EOT {
                     return true;
                 }
-                let piece = tok.decode(&[tid], false).unwrap_or_default();
+                let piece = tok.decode(&[tid], &dec_opts).unwrap_or_default();
                 let d = parser.push(tid, &piece);
                 if !d.reasoning.is_empty() {
                     eprint!("{}", d.reasoning);
@@ -820,6 +836,7 @@ fn run(cli: Cli) -> Result<()> {
                             block_start,
                             &sp,
                             smode == SpecMode::TreeMze,
+                            None,
                         );
                         let tc = Instant::now();
                         eng.commit_verified_tree_dflash(block_start, &acc_path)?;
@@ -953,6 +970,7 @@ fn run(cli: Cli) -> Result<()> {
             seed,
             spec_mode,
             burst_edit,
+            gaad,
         } => {
             let topo = Topology::from_str_opt(&topology).unwrap_or(Topology::Tp2);
             let (mut eng, tok_opt) = load_engine_and_tokenizer(&model, draft.as_deref(), topo, ctx, true)?;
@@ -970,6 +988,7 @@ fn run(cli: Cli) -> Result<()> {
                 seed,
                 smode,
                 burst_edit,
+                gaad,
                 max_tokens,
             )
         }

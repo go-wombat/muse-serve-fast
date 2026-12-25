@@ -144,9 +144,19 @@ pub fn ggml_type_info(t: u32) -> (&'static str, Option<(usize, usize)>) {
         13 => ("Q5_K", Some((256, 176))),
         14 => ("Q6_K", Some((256, 210))),
         15 => ("Q8_K", Some((256, 292))),
+        16 => ("IQ2_XXS", Some((256, 66))),
+        17 => ("IQ2_XS", Some((256, 74))),
+        18 => ("IQ3_XXS", Some((256, 98))),
+        19 => ("IQ1_S", Some((256, 50))),
+        20 => ("IQ4_NL", Some((32, 18))),
+        21 => ("IQ3_S", Some((256, 110))),
+        22 => ("IQ2_S", Some((256, 82))),
+        23 => ("IQ4_XS", Some((256, 136))),
+        29 => ("IQ1_M", Some((256, 56))),
         30 => ("BF16", Some((1, 2))),
         39 => ("MXFP4", Some((32, 17))),
         40 => ("NVFP4", Some((64, 36))), // 64 elems = 4 sub-blocks of 16: 4x UE4M3 scales + 32B E2M1 = 36B (verified via offset!)
+        42 => ("Q2_0", Some((64, 18))),  // 64 elems = 2B f16 scale + 16B packed 2-bit quants = 18B
         _ => ("UNKNOWN", None),
     }
 }
@@ -436,6 +446,13 @@ impl GgufFile {
         }
     }
 
+    pub fn is_nvfp4_model(&self) -> bool {
+        self.tensors
+            .get("blk.0.ffn_gate.weight")
+            .map(|t| t.ggml_type == 40)
+            .unwrap_or(false)
+    }
+
     pub fn tensor_f32_scalar(&self, name: &str) -> Result<f32> {
         let (meta, raw) = self.tensor(name)?;
         if meta.ggml_type != 0 || raw.len() < 4 {
@@ -653,7 +670,7 @@ impl GgufFile {
             }
         });
         let bytes = serde_json::to_vec(&tok_json)?;
-        tokenizers::Tokenizer::from_bytes(&bytes).map_err(|e| anyhow::anyhow!("GGUF tokenizer build: {e}"))
+        tokenizers::from_bytes(&bytes).map_err(|e| anyhow::anyhow!("GGUF tokenizer build: {e}"))
     }
 
     /// Compare NVFP4 GGUF layout, scales, norms, and embeddings against reference `.mgx` file.
@@ -875,9 +892,10 @@ impl GgufFile {
 
         // 4. Verify pure-Rust GGUF tokenizer matches MGX embedded tokenizer bit-for-bit on EN/ES/UK/RU!
         if let Some(tj) = mgx.tokenizer_json() {
-            let t_mgx = tokenizers::Tokenizer::from_bytes(tj.as_bytes())
+            let t_mgx = tokenizers::from_bytes(tj.as_bytes())
                 .map_err(|e| anyhow::anyhow!("mgx tok: {e}"))?;
             let t_gguf = self.build_tokenizer()?;
+            let enc_opts = tokenizers::EncodeOptions::no_specials();
             let samples = [
                 "<|begin_of_text|><|start|>user<|message|>Extract JSON facts: Madrid, 2026-03-14, €1,250.50.<|eot|><|start|>assistant",
                 "Привет! Извлеки факты из текста в JSON: Киев, 15 марта 2026, сумма 42000 грн.",
@@ -886,8 +904,8 @@ impl GgufFile {
             ];
             let mut all_ok = true;
             for (idx, s) in samples.iter().enumerate() {
-                let a = t_mgx.encode(*s, false).map_err(|e| anyhow::anyhow!("{e}"))?.get_ids().to_vec();
-                let b = t_gguf.encode(*s, false).map_err(|e| anyhow::anyhow!("{e}"))?.get_ids().to_vec();
+                let a = t_mgx.encode(*s, &enc_opts).wait().map_err(|e| anyhow::anyhow!("{e}"))?[0].ids().to_vec();
+                let b = t_gguf.encode(*s, &enc_opts).wait().map_err(|e| anyhow::anyhow!("{e}"))?[0].ids().to_vec();
                 if a != b {
                     println!("TOKENIZER MISMATCH sample #{idx}: mgx={} ids vs gguf={} ids", a.len(), b.len());
                     all_ok = false;

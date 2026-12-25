@@ -11,7 +11,8 @@ cuda = ["dep:cudarc"]
 mgx-core = { path = "../mgx-core" }
 anyhow = "1"
 bytemuck = { version = "1", features = ["derive"] }
-half = { version = "2", features = ["bytemuck"] }
+foldhash = "0.2"
+half = { version = "2.7", features = ["bytemuck", "use-intrinsics"] }
 libc = "0.2"
 rayon = "1"
 serde = { version = "1", features = ["derive"] }

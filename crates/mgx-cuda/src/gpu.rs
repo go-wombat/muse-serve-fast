@@ -354,6 +354,19 @@ impl Gpu {
         }
     }
 
+    /// Set preferred L1/SMEM carveout percentage (0..=100) for static-SMEM kernels so Blackwell
+    /// (`sm_120`, 128 KB unified L1/SMEM) fits 3-5 CTAs/SM instead of capping at default 48 KB!
+    pub fn set_smem_carveout(&self, k: Kernel, pct: i32) {
+        self.bind();
+        unsafe {
+            let _ = cu::cuFuncSetAttribute(
+                k.0,
+                cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                pct,
+            );
+        }
+    }
+
     pub fn alloc(&self, bytes: usize) -> Result<Buf> {
         self.bind();
         let mut p = 0;
@@ -889,6 +902,52 @@ impl Gpu {
         if st != cb::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
             bail!(
                 "cublasGemmEx(bf16, gpu={}, rows={rows}, inp={inp}, out={out}, ldy={ldy}): {st:?}",
+                self.ordinal
+            );
+        }
+        Ok(())
+    }
+
+    /// y[rows][ldy] (bf16) = x[rows][inp] (bf16) @ w[out][inp]^T (bf16), f32 accumulate.
+    pub fn gemm_bf16_out(
+        &self,
+        x: u64,
+        w: u64,
+        y: u64,
+        rows: usize,
+        inp: usize,
+        out: usize,
+        ldy: usize,
+    ) -> Result<()> {
+        self.force_bind();
+        let h = self.blas()?;
+        let (alpha, beta) = (1.0f32, 0.0f32);
+        let st = unsafe {
+            cb::cublasGemmEx(
+                h,
+                cb::cublasOperation_t::CUBLAS_OP_T,
+                cb::cublasOperation_t::CUBLAS_OP_N,
+                out as i32,
+                rows as i32,
+                inp as i32,
+                (&alpha as *const f32).cast(),
+                w as *const c_void,
+                cb::cudaDataType_t::CUDA_R_16BF,
+                inp as i32,
+                x as *const c_void,
+                cb::cudaDataType_t::CUDA_R_16BF,
+                inp as i32,
+                (&beta as *const f32).cast(),
+                y as *mut c_void,
+                cb::cudaDataType_t::CUDA_R_16BF,
+                ldy as i32,
+                cb::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                cb::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+            )
+        };
+        if st != cb::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+            bail!(
+                "cublasGemmEx(bf16_out, gpu={}, rows={rows}, inp={inp}, out={out}, ldy={ldy}): {st:?}",
                 self.ordinal
             );
         }

@@ -717,7 +717,7 @@ pub fn parse_atem_calls(
 /// - `reasoning` (`to=self`)
 /// - `content` (`to=user` / `to=commentary`)
 /// - `tool_calls` (`to=<tool_name>` with `<atem:function_calls>`)
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct StreamSegmentParser {
     in_header: bool,
     header_buf: String,
@@ -783,6 +783,24 @@ impl StreamSegmentParser {
         }
     }
 
+    pub fn in_user_content(&self) -> bool {
+        !self.in_header && self.current_recipient == "user"
+    }
+
+    pub fn is_reasoning(&self) -> bool {
+        !self.in_header && self.current_recipient == "self"
+    }
+
+    /// Lightweight snapshot of just the `to=user<|message|>` boundary detector for speculative
+    /// tree verification (zero allocation when already in user content, ~24B otherwise).
+    pub fn user_gate(&self) -> UserContentGate {
+        UserContentGate {
+            in_header: self.in_header,
+            header_buf: self.header_buf.clone(),
+            in_user: self.in_user_content(),
+        }
+    }
+
     pub fn push(&mut self, token_id: u32, piece: &str) -> ParsedDelta {
         let mut delta = ParsedDelta::default();
         if token_id == TOK_EOT || token_id == TOK_EOS {
@@ -828,6 +846,34 @@ impl StreamSegmentParser {
             delta.content.push_str(piece);
         }
         delta
+    }
+}
+
+/// Minimal copyable state tracking the exact token transition into `to=user<|message|>`.
+#[derive(Debug, Clone, Default)]
+pub struct UserContentGate {
+    pub in_header: bool,
+    pub header_buf: String,
+    pub in_user: bool,
+}
+
+impl UserContentGate {
+    pub fn push(&mut self, token_id: u32, piece: &str) {
+        if token_id == TOK_START || token_id == TOK_EOM {
+            self.in_header = true;
+            self.header_buf.clear();
+            self.in_user = false;
+        } else if token_id == TOK_MESSAGE {
+            self.in_header = false;
+            if let Some(pos) = self.header_buf.rfind("to=") {
+                self.in_user = self.header_buf[pos + 3..].trim() == "user";
+            } else {
+                self.in_user = true;
+            }
+            self.header_buf.clear();
+        } else if self.in_header {
+            self.header_buf.push_str(piece);
+        }
     }
 }
 

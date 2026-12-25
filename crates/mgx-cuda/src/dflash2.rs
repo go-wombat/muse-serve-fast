@@ -117,6 +117,20 @@ pub fn selector_markov_walk(
     (draft_ids, q_probs)
 }
 
+use foldhash::{HashMap, HashMapExt};
+
+pub(crate) const GGML_LM_TYPES: &[(u32, &str)] = &[
+    (8, "q8_0"),
+    (11, "q3_k"),
+    (12, "q4_k"),
+    (13, "q5_k"),
+    (14, "q6_k"),
+    (18, "iq3_xxs"),
+    (20, "iq4_nl"),
+    (21, "iq3_s"),
+    (23, "iq4_xs"),
+];
+
 struct DFlashKernels {
     quant_bf16_to_i8_g256: Kernel,
     rmsnorm_quant_i8_g256: Kernel,
@@ -159,6 +173,8 @@ struct DFlashKernels {
     dflash_conv_prepare_quant_nvfp4: Kernel,
     dflash_conv_finish_add_rmsnorm_nvfp4: Kernel,
     dflash_attn_merge_quant_nvfp4: Kernel,
+    tp2_publish_bf16_wc: Kernel,
+    ggml_lm_m16: HashMap<u32, Kernel>,
 }
 
 impl DFlashKernels {
@@ -204,6 +220,16 @@ impl DFlashKernels {
             dflash_conv_prepare_quant_nvfp4: gpu.kernel("dflash_conv_prepare_quant_nvfp4")?,
             dflash_conv_finish_add_rmsnorm_nvfp4: gpu.kernel("dflash_conv_finish_add_rmsnorm_nvfp4")?,
             dflash_attn_merge_quant_nvfp4: gpu.kernel("dflash_attn_merge_quant_nvfp4")?,
+            tp2_publish_bf16_wc: gpu.kernel("tp2_publish_bf16_wc")?,
+            ggml_lm_m16: {
+                let mut m = HashMap::new();
+                for &(tid, sfx) in GGML_LM_TYPES {
+                    let k = gpu.kernel(&format!("lm_head_ggml_m16_topk_{sfx}"))?;
+                    gpu.set_smem_carveout(k, 75);
+                    m.insert(tid, k);
+                }
+                m
+            },
         })
     }
 }
@@ -224,6 +250,8 @@ struct DFlashG1Kernels {
     gemm_nvfp4_mma_m16_bn64_q8: Kernel,
     swiglu_quant_nvfp4: Kernel,
     lm_head_nvfp4_mma_bn64_topk: Kernel,
+    tp2_pull_bf16_to_vram: Kernel,
+    ggml_lm_m16: HashMap<u32, Kernel>,
 }
 
 impl DFlashG1Kernels {
@@ -243,6 +271,16 @@ impl DFlashG1Kernels {
             gemm_nvfp4_mma_m16_bn64_q8: gpu.kernel("gemm_nvfp4_mma_m16_bn64_q8")?,
             swiglu_quant_nvfp4: gpu.kernel("swiglu_quant_nvfp4")?,
             lm_head_nvfp4_mma_bn64_topk: gpu.kernel("lm_head_nvfp4_mma_bn64_topk")?,
+            tp2_pull_bf16_to_vram: gpu.kernel("tp2_pull_bf16_to_vram")?,
+            ggml_lm_m16: {
+                let mut m = HashMap::new();
+                for &(tid, sfx) in GGML_LM_TYPES {
+                    let k = gpu.kernel(&format!("lm_head_ggml_m16_topk_{sfx}"))?;
+                    gpu.set_smem_carveout(k, 75);
+                    m.insert(tid, k);
+                }
+                m
+            },
         })
     }
 }
@@ -1712,6 +1750,45 @@ impl DFlash2Engine {
         out_v: u64,
         out_i: u64,
     ) -> Result<()> {
+        if let QuantMatrix::Gguf(gm) = lm_head_lo {
+            let seg = &gm.segs[0];
+            let kern = *self.k.ggml_lm_m16.get(&seg.ggml_type)
+                .ok_or_else(|| anyhow::anyhow!("unsupported DFlash GGML lm_head type {}", seg.ggml_type))?;
+            let lm_ctas = gpu.lm_head_ctas();
+            let h = self.cfg.hidden_size;
+            gpu.launch(
+                kern,
+                (lm_ctas as u32, 1, 1),
+                128,
+                0,
+                &[
+                    Arg::P(seg.data.ptr),
+                    Arg::P(self.x_norm.ptr + (h * 2) as u64),
+                    Arg::P(self.tk_part_v.ptr),
+                    Arg::P(self.tk_part_i.ptr),
+                    Arg::I(DFLASH_NUM_SLOTS as i32),
+                    Arg::I(seg.n as i32),
+                    Arg::I(seg.k as i32),
+                    Arg::I(0),
+                    Arg::F(1.0f32),
+                    Arg::F(0.0f32),
+                ],
+            )?;
+            return gpu.launch(
+                self.k.topk64_stage2,
+                (DFLASH_NUM_SLOTS as u32, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.tk_part_v.ptr),
+                    Arg::P(self.tk_part_i.ptr),
+                    Arg::P(out_v),
+                    Arg::P(out_i),
+                    Arg::I((lm_ctas * 4) as i32),
+                    Arg::I(DFLASH_TOP_K as i32),
+                ],
+            );
+        }
         if let QuantMatrix::Nvfp4(nv) = lm_head_lo {
             let lm_ctas = gpu.lm_head_ctas();
             gpu.launch(
@@ -1923,6 +2000,48 @@ impl DFlash2Engine {
                 )?;
                 gpu1.write_value(ex.flag_g1_to_g0(slot), flag_val)?;
             }
+            if let QuantMatrix::Gguf(gm) = lm_head_hi {
+                gpu1.wait_value(ex.flag_g0_to_g1(SYNC_SLOT_DF_XQ), flag_val)?;
+                let total_elems = DFLASH_NUM_SLOTS * h;
+                let n8 = (total_elems / 8) as u32;
+                gpu1.launch(
+                    k1.tp2_pull_bf16_to_vram,
+                    (n8.div_ceil(256), 1, 1),
+                    256,
+                    0,
+                    &[Arg::P(ex.df_xq_g0_to_g1()), Arg::P(sub_out.ptr), Arg::I(total_elems as i32)],
+                )?;
+                let seg = &gm.segs[0];
+                let kern = *k1.ggml_lm_m16.get(&seg.ggml_type)
+                    .ok_or_else(|| anyhow::anyhow!("unsupported GPU1 DFlash GGML lm_head type {}", seg.ggml_type))?;
+                let pv = self.g1_tk_part_v.as_ref().unwrap();
+                let pi = self.g1_tk_part_i.as_ref().unwrap();
+                let lm_ctas = gpu1.lm_head_ctas();
+                gpu1.launch(
+                    kern,
+                    (lm_ctas as u32, 1, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(seg.data.ptr), Arg::P(sub_out.ptr),
+                        Arg::P(pv.ptr), Arg::P(pi.ptr),
+                        Arg::I(DFLASH_NUM_SLOTS as i32), Arg::I(seg.n as i32), Arg::I(seg.k as i32),
+                        Arg::I(vocab_offset as i32), Arg::F(1.0f32), Arg::F(0.0f32),
+                    ],
+                )?;
+                gpu1.launch(
+                    k1.topk64_stage2,
+                    (DFLASH_NUM_SLOTS as u32, 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(pv.ptr), Arg::P(pi.ptr),
+                        Arg::P(ex.df_topk_val_g1()), Arg::P(ex.df_topk_id_g1()),
+                        Arg::I((lm_ctas * 4) as i32), Arg::I(DFLASH_TOP_K as i32),
+                    ],
+                )?;
+                return gpu1.write_value(ex.flag_g1_to_g0(SYNC_SLOT_DF_TOPK), flag_val);
+            }
             pull_nv(DFLASH_NUM_SLOTS, SYNC_SLOT_DF_XQ)?;
             let lm_nv = lm_head_hi.as_nvfp4();
             let pv = self.g1_tk_part_v.as_ref().unwrap();
@@ -1955,7 +2074,7 @@ impl DFlash2Engine {
             return gpu1.write_value(ex.flag_g1_to_g0(SYNC_SLOT_DF_TOPK), flag_val);
         }
 
-        let lm_head_hi = lm_head_hi.as_fq4();
+        let lm_head_hi_is_gguf = lm_head_hi.is_gguf();
         let xq1 = self.g1_xq.as_ref().unwrap();
         let xsc1 = self.g1_x_scale.as_ref().unwrap();
         let xgs1 = self.g1_x_gsum.as_ref().unwrap();
@@ -2030,6 +2149,49 @@ impl DFlash2Engine {
             gpu1.write_value(ex.flag_g1_to_g0(slot), flag_val)?;
         }
 
+        if lm_head_hi_is_gguf {
+            gpu1.wait_value(ex.flag_g0_to_g1(SYNC_SLOT_DF_XQ), flag_val)?;
+            let total_elems = DFLASH_NUM_SLOTS * h;
+            let n8 = (total_elems / 8) as u32;
+            gpu1.launch(
+                k1.tp2_pull_bf16_to_vram,
+                (n8.div_ceil(256), 1, 1),
+                256,
+                0,
+                &[Arg::P(ex.df_xq_g0_to_g1()), Arg::P(sub_out.ptr), Arg::I(total_elems as i32)],
+            )?;
+            let seg = &lm_head_hi.as_gguf().segs[0];
+            let kern = *k1.ggml_lm_m16.get(&seg.ggml_type)
+                .ok_or_else(|| anyhow::anyhow!("unsupported GPU1 DFlash GGML lm_head type {}", seg.ggml_type))?;
+            let pv = self.g1_tk_part_v.as_ref().unwrap();
+            let pi = self.g1_tk_part_i.as_ref().unwrap();
+            let lm_ctas = gpu1.lm_head_ctas();
+            gpu1.launch(
+                kern,
+                (lm_ctas as u32, 1, 1),
+                128,
+                0,
+                &[
+                    Arg::P(seg.data.ptr), Arg::P(sub_out.ptr),
+                    Arg::P(pv.ptr), Arg::P(pi.ptr),
+                    Arg::I(DFLASH_NUM_SLOTS as i32), Arg::I(seg.n as i32), Arg::I(seg.k as i32),
+                    Arg::I(vocab_offset as i32), Arg::F(1.0f32), Arg::F(0.0f32),
+                ],
+            )?;
+            gpu1.launch(
+                k1.topk64_stage2,
+                (DFLASH_NUM_SLOTS as u32, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(pv.ptr), Arg::P(pi.ptr),
+                    Arg::P(ex.df_topk_val_g1()), Arg::P(ex.df_topk_id_g1()),
+                    Arg::I((lm_ctas * 4) as i32), Arg::I(DFLASH_TOP_K as i32),
+                ],
+            )?;
+            return gpu1.write_value(ex.flag_g1_to_g0(SYNC_SLOT_DF_TOPK), flag_val);
+        }
+        let lm_head_hi = lm_head_hi.as_fq4();
         pull(DFLASH_NUM_SLOTS, SYNC_SLOT_DF_XQ)?;
         if let Some(q2) = q2_hi {
             let gs32 = self.g1_q2_gsum32.as_ref().unwrap();
@@ -2275,6 +2437,7 @@ impl DFlash2Engine {
                         ],
                     )?;
                 }
+                Some(QuantMatrix::Gguf(_)) => anyhow::bail!("DFlash attn_kproj_q Gguf unsupported"),
                 None => {
                     gpu0.gemm_bf16(
                         self.x_norm.ptr,
@@ -2444,6 +2607,7 @@ impl DFlash2Engine {
                         ],
                     )?;
                 }
+                Some(QuantMatrix::Gguf(_)) => anyhow::bail!("DFlash mlp_kproj_q Gguf unsupported"),
                 None => {
                     gpu0.gemm_bf16(
                         self.x_norm.ptr,
@@ -2585,9 +2749,26 @@ impl DFlash2Engine {
             }
         }
 
-        // 6. 2-GPU Split Q2/FQ4/NVFP4 lm_head + CandidateSelector hidden_proj!
+        // 6. 2-GPU Split Q2/FQ4/NVFP4/GGML lm_head + CandidateSelector hidden_proj!
         if let Some(ex) = ex {
-            publish(ex, DFLASH_NUM_SLOTS, SYNC_SLOT_DF_XQ)?;
+            if lm_head_lo.is_gguf() {
+                let total_elems = DFLASH_NUM_SLOTS * h;
+                let n8 = (total_elems / 8) as u32;
+                gpu0.launch(
+                    self.k.tp2_publish_bf16_wc,
+                    (n8.div_ceil(256), 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(self.x_norm.ptr + (h * 2) as u64),
+                        Arg::P(ex.df_xq_g0_to_g1()),
+                        Arg::I(total_elems as i32),
+                    ],
+                )?;
+                gpu0.write_value(ex.flag_g0_to_g1(SYNC_SLOT_DF_XQ), flag_val)?;
+            } else {
+                publish(ex, DFLASH_NUM_SLOTS, SYNC_SLOT_DF_XQ)?;
+            }
 
             // Run GPU0 half + sel_hproj while GPU1 runs lm_head_hi in parallel!
             self.enqueue_g0_head_half(gpu0, lm_head_lo, q2_lo, self.tk_v0.ptr, self.tk_i0.ptr)?;

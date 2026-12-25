@@ -6,21 +6,24 @@ use anyhow::Result;
 use mgx_core::chat::{render_chat_prompt, ChatMessage, ReasoningEffort, StreamSegmentParser, TOK_EOS, TOK_EOT};
 use std::sync::Arc;
 use std::time::Instant;
-use tokenizers::Tokenizer;
+use tokenizers::{DecodeOptions, EncodeOptions, Tokenizer};
 
 use crate::backend::{MgxEngine, DFLASH_BLOCK_SIZE, DFLASH_NUM_SLOTS};
+use crate::gaad::{GaaDRuntime, VocabBytes};
 use crate::sampling::{
-    build_hybrid_tree, exp_race_draw, sample_from_dist, target_dist, verify_linear_ze,
-    verify_ze_tree16, verify_ze_tree32, AdaptiveZe, HybridTree, SampleParams, SpecGovernor,
-    SpecMode, TreeCostTracker, XorShift64,
+    build_hybrid_tree, exp_race_draw, sample_from_dist, target_dist_gaad, verify_linear_ze,
+    verify_ze_tree16, verify_ze_tree32, AdaptiveZe, GaaDStepCtx, HybridTree, SampleParams,
+    SpecGovernor, SpecMode, TreeCostTracker, XorShift64,
 };
 use crate::suffix::{linear_draft_tree16, SuffixDrafterV5};
+use serde_json::{json, Value};
 
 pub struct MultiTask {
     pub id: &'static str,
     pub lang: &'static str,
     pub prompt: String,
     pub required_facts: Vec<&'static str>,
+    pub response_format: Value,
 }
 
 fn repeat_context(intro: &str, filler: &str, reps: usize, tail: &str) -> String {
@@ -52,6 +55,7 @@ pub fn build_multilingual_tasks() -> Vec<MultiTask> {
                 "the inspector wrote: \"inverter firmware mismatch halted automated grid sync\"."
             ).to_string(),
             required_facts: vec!["Northwind", "412.5", "INC-4821", "Rotterdam", "185000", "INC-5104", "Denver", "94200"],
+            response_format: json!({"type":"json_schema","json_schema":{"name":"en_facts","strict":true,"schema":{"type":"object","properties":{"company":{"type":"string"},"quarter":{"type":"string"},"revenue_usd_m":{"type":"number"},"incidents":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"city":{"type":"string"},"date":{"type":"string"},"impact_usd":{"type":"number"},"quote":{"type":"string"}},"required":["id","city","date","impact_usd","quote"]}}},"required":["company","quarter","revenue_usd_m","incidents"]}}}),
         },
         MultiTask {
             id: "en_classify_json",
@@ -67,6 +71,7 @@ pub fn build_multilingual_tasks() -> Vec<MultiTask> {
                 "5) [T-905] Please update the billing contact email on account AC-319 to finance@helios.example before next month's cycle."
             ).to_string(),
             required_facts: vec!["T-901", "shipping", "T-902", "security", "T-903", "billing", "T-904", "outage", "T-905"],
+            response_format: json!({"type":"json_schema","json_schema":{"name":"en_classify","strict":true,"schema":{"type":"array","items":{"type":"object","properties":{"ticket_id":{"type":"string"},"category":{"type":"string","enum":["billing","outage","security","shipping"]},"priority":{"type":"string","enum":["low","medium","high"]},"quote":{"type":"string"}},"required":["ticket_id","category","priority","quote"]}}}}),
         },
         MultiTask {
             id: "en_long_doc_json",
@@ -86,6 +91,7 @@ pub fn build_multilingual_tasks() -> Vec<MultiTask> {
                 ),
             ),
             required_facts: vec!["Helena Vance", "CTR-2026-8840", "51500", "Frankfurt-West", "148.6", "Dublin-North", "41%"],
+            response_format: json!({"type":"json_schema","json_schema":{"name":"en_long_doc","strict":true,"schema":{"type":"object","properties":{"auditor":{"type":"string"},"contract_ref":{"type":"string"},"total_penalty_usd":{"type":"number"},"anomalies":{"type":"array","items":{"type":"object","properties":{"entry":{"type":"string"},"facility":{"type":"string"},"metric":{"type":"string"},"value":{"type":"string"}},"required":["entry","facility","metric","value"]}}},"required":["auditor","contract_ref","total_penalty_usd","anomalies"]}}}),
         },
 
         // ==================== SPANISH (ES) ====================
@@ -104,6 +110,7 @@ pub fn build_multilingual_tasks() -> Vec<MultiTask> {
                 "el informe municipal señaló: \"almacenamiento térmico conectado directamente al puerto industrial\"."
             ).to_string(),
             required_facts: vec!["Solaria", "Zaragoza", "286.4", "PRJ-ES-301", "1420000", "PRJ-ES-418", "Bilbao", "890000"],
+            response_format: json!({"type":"json_schema","json_schema":{"name":"es_facts","strict":true,"schema":{"type":"object","properties":{"empresa":{"type":"string"},"ciudad_sede":{"type":"string"},"ingresos_eur_m":{"type":"number"},"proyectos":{"type":"array","items":{"type":"object","properties":{"codigo":{"type":"string"},"ubicacion":{"type":"string"},"fecha":{"type":"string"},"inversion_eur":{"type":"number"},"cita":{"type":"string"}},"required":["codigo","ubicacion","fecha","inversion_eur","cita"]}}},"required":["empresa","ciudad_sede","ingresos_eur_m","proyectos"]}}}),
         },
         MultiTask {
             id: "es_classify_json",
@@ -119,6 +126,7 @@ pub fn build_multilingual_tasks() -> Vec<MultiTask> {
                 "5) [ES-105] Quisiera solicitar una copia en PDF de la factura de octubre para contabilidad."
             ).to_string(),
             required_facts: vec!["ES-101", "envio", "ES-102", "seguridad", "ES-103", "facturacion", "ES-104", "averia", "ES-105"],
+            response_format: json!({"type":"json_schema","json_schema":{"name":"es_classify","strict":true,"schema":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"categoria":{"type":"string","enum":["facturacion","envio","averia","seguridad"]},"urgencia":{"type":"string","enum":["baja","media","alta"]},"cita":{"type":"string"}},"required":["id","categoria","urgencia","cita"]}}}}),
         },
         MultiTask {
             id: "es_long_doc_json",
@@ -138,6 +146,7 @@ pub fn build_multilingual_tasks() -> Vec<MultiTask> {
                 ),
             ),
             required_facts: vec!["Carmen Morales", "EXP-2026-712", "43000", "Tarragona", "27400", "Alicante", "15600"],
+            response_format: json!({"type":"json_schema","json_schema":{"name":"es_long_doc","strict":true,"schema":{"type":"object","properties":{"responsable":{"type":"string"},"expediente":{"type":"string"},"coste_total_eur":{"type":"number"},"incidencias":{"type":"array","items":{"type":"object","properties":{"registro":{"type":"string"},"planta":{"type":"string"},"detalle":{"type":"string"},"coste_eur":{"type":"number"}},"required":["registro","planta","detalle","coste_eur"]}}},"required":["responsable","expediente","coste_total_eur","incidencias"]}}}),
         },
 
         // ==================== UKRAINIAN (UK) ====================
@@ -155,6 +164,7 @@ pub fn build_multilingual_tasks() -> Vec<MultiTask> {
                 "у протоколі вказано: \"підключено систему телеметрії високовольтної підстанції\"."
             ).to_string(),
             required_facts: vec!["645.8", "UKR-701", "Львів", "2150000", "UKR-845", "Одеса", "1380000"],
+            response_format: json!({"type":"json_schema","json_schema":{"name":"uk_facts","strict":true,"schema":{"type":"object","properties":{"organization":{"type":"string"},"report_date":{"type":"string"},"budget_uah_m":{"type":"number"},"events":{"type":"array","items":{"type":"object","properties":{"code":{"type":"string"},"city":{"type":"string"},"date":{"type":"string"},"amount_uah":{"type":"number"},"quote":{"type":"string"}},"required":["code","city","date","amount_uah","quote"]}}},"required":["organization","report_date","budget_uah_m","events"]}}}),
         },
         MultiTask {
             id: "uk_classify_json",
@@ -170,6 +180,7 @@ pub fn build_multilingual_tasks() -> Vec<MultiTask> {
                 "5) [UA-205] Надішліть, будь ласка, акт звірки за вересень для офісу у Полтава."
             ).to_string(),
             required_facts: vec!["UA-201", "delivery", "Харків", "UA-202", "security", "UA-203", "billing", "UA-204", "outage", "UA-205"],
+            response_format: json!({"type":"json_schema","json_schema":{"name":"uk_classify","strict":true,"schema":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"category":{"type":"string","enum":["billing","delivery","outage","security"]},"urgency":{"type":"string","enum":["low","medium","high"]},"city":{"type":"string"},"quote":{"type":"string"}},"required":["id","category","urgency","city","quote"]}}}}),
         },
         MultiTask {
             id: "uk_long_doc_json",
@@ -189,6 +200,7 @@ pub fn build_multilingual_tasks() -> Vec<MultiTask> {
                 ),
             ),
             required_facts: vec!["Коваленко", "AUD-UA-904", "234000", "Тернопіль", "145000", "Черкаси", "89000"],
+            response_format: json!({"type":"json_schema","json_schema":{"name":"uk_long_doc","strict":true,"schema":{"type":"object","properties":{"auditor":{"type":"string"},"doc_id":{"type":"string"},"total_cost_uah":{"type":"number"},"issues":{"type":"array","items":{"type":"object","properties":{"entry":{"type":"string"},"site":{"type":"string"},"cost_uah":{"type":"number"},"summary":{"type":"string"}},"required":["entry","site","cost_uah","summary"]}}},"required":["auditor","doc_id","total_cost_uah","issues"]}}}),
         },
 
         // ==================== RUSSIAN (RU) ====================
@@ -206,6 +218,7 @@ pub fn build_multilingual_tasks() -> Vec<MultiTask> {
                 "в отчёте указано: \"холодильный терминал интегрирован с системой контроля маршрутов\"."
             ).to_string(),
             required_facts: vec!["918.2", "RU-612", "Казань", "4750000", "RU-789", "Самара", "3120000"],
+            response_format: json!({"type":"json_schema","json_schema":{"name":"ru_facts","strict":true,"schema":{"type":"object","properties":{"company":{"type":"string"},"report_date":{"type":"string"},"revenue_rub_m":{"type":"number"},"deals":{"type":"array","items":{"type":"object","properties":{"code":{"type":"string"},"city":{"type":"string"},"date":{"type":"string"},"amount_rub":{"type":"number"},"quote":{"type":"string"}},"required":["code","city","date","amount_rub","quote"]}}},"required":["company","report_date","revenue_rub_m","deals"]}}}),
         },
         MultiTask {
             id: "ru_classify_json",
@@ -221,6 +234,7 @@ pub fn build_multilingual_tasks() -> Vec<MultiTask> {
                 "5) [RU-305] Просьба прислать закрывающие документы по заказу ORD-7715 за прошлый месяц."
             ).to_string(),
             required_facts: vec!["RU-301", "delivery", "ORD-8812", "RU-302", "security", "RU-303", "billing", "ORD-4520", "RU-304", "outage", "RU-305"],
+            response_format: json!({"type":"json_schema","json_schema":{"name":"ru_classify","strict":true,"schema":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"category":{"type":"string","enum":["billing","delivery","outage","security"]},"severity":{"type":"string","enum":["low","medium","high"]},"order_id":{"type":"string"},"quote":{"type":"string"}},"required":["id","category","severity","order_id","quote"]}}}}),
         },
         MultiTask {
             id: "ru_long_doc_json",
@@ -240,6 +254,7 @@ pub fn build_multilingual_tasks() -> Vec<MultiTask> {
                 ),
             ),
             required_facts: vec!["Соколов", "AUD-RU-551", "495000", "Новосибирск", "310000", "Пермь", "185000"],
+            response_format: json!({"type":"json_schema","json_schema":{"name":"ru_long_doc","strict":true,"schema":{"type":"object","properties":{"auditor":{"type":"string"},"audit_id":{"type":"string"},"total_loss_rub":{"type":"number"},"incidents":{"type":"array","items":{"type":"object","properties":{"entry":{"type":"string"},"hub":{"type":"string"},"loss_rub":{"type":"number"},"reason":{"type":"string"}},"required":["entry","hub","loss_rub","reason"]}}},"required":["auditor","audit_id","total_loss_rub","incidents"]}}}),
         },
     ]
 }
@@ -294,6 +309,7 @@ pub fn run_eval_multi(
     seed: u64,
     spec_mode: SpecMode,
     burst_edit: bool,
+    use_gaad: bool,
     max_tokens: usize,
 ) -> Result<()> {
     let tasks = build_multilingual_tasks();
@@ -305,6 +321,7 @@ pub fn run_eval_multi(
     };
 
     let mut suffix_drafter = SuffixDrafterV5::new(tok.clone());
+    let vocab = use_gaad.then(|| Arc::new(VocabBytes::from_tokenizer(tok)));
     let mut total_prompt_toks = 0usize;
     let mut total_prefill_s = 0.0f64;
     let mut total_gen_toks = 0usize;
@@ -337,9 +354,10 @@ pub fn run_eval_multi(
             no_think,
         );
         let ids: Vec<u32> = tok
-            .encode(prompt.as_str(), false)
-            .map_err(|e| anyhow::anyhow!("encode: {e}"))?
-            .get_ids()
+            .encode(prompt.as_str(), &EncodeOptions::no_specials())
+            .wait()
+            .map_err(|e| anyhow::anyhow!("encode: {e}"))?[0]
+            .ids()
             .to_vec();
         let prompt_n = ids.len();
         suffix_drafter.on_prefill(prompt_n);
@@ -354,7 +372,18 @@ pub fn run_eval_multi(
         let prefill_s = tp0.elapsed().as_secs_f64();
 
         let mut rng = XorShift64::new(seed.wrapping_add(ti as u64 * 9973));
-        let p0 = target_dist(&first[first.len() - 1], temperature, top_k, top_p);
+        let mut gaad = if let Some(ref v) = vocab {
+            GaaDRuntime::from_response_format(&task.response_format, tok.clone(), v.clone(), no_think)
+        } else {
+            None
+        };
+        let p0 = target_dist_gaad(
+            &first[first.len() - 1],
+            temperature,
+            top_k,
+            top_p,
+            gaad.as_ref().and_then(|g| g.active.then_some((g, &g.state))),
+        );
         let mut anchor = if spec_mode != SpecMode::Linear && temperature > 1e-5 {
             exp_race_draw(&p0, seed, eng.pos).0
         } else {
@@ -363,17 +392,36 @@ pub fn run_eval_multi(
 
         let mut parser = StreamSegmentParser::new(no_think);
         let mut content_out = String::new();
-        let mut emit = |tid: u32| -> bool {
-            if tid == TOK_EOS || tid == TOK_EOT {
-                return true;
-            }
-            let piece = tok.decode(&[tid], false).unwrap_or_default();
-            let d = parser.push(tid, &piece);
-            if !d.content.is_empty() {
-                content_out.push_str(&d.content);
-            }
-            false
-        };
+        let mut decoder = tok.decode_stream(Vec::new(), DecodeOptions::keep_specials());
+        macro_rules! emit_tok {
+            ($tid:expr) => {{
+                let tid: u32 = $tid;
+                if tid == TOK_EOS || tid == TOK_EOT {
+                    true
+                } else {
+                    match decoder.step(&[tid]) {
+                        Ok(Some(piece)) => {
+                            let d = parser.push(tid, &piece);
+                            if let Some(ref mut g) = gaad {
+                                g.on_committed_token(tid, parser.in_user_content());
+                            }
+                            if !d.content.is_empty() {
+                                content_out.push_str(&d.content);
+                            }
+                        }
+                        Ok(None) => {
+                            if let Some(ref mut g) = gaad {
+                                if parser.in_user_content() {
+                                    g.on_committed_token(tid, true);
+                                }
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                    false
+                }
+            }};
+        }
 
         let mut n_gen = 0usize;
         let mut n_steps = 0usize;
@@ -387,13 +435,19 @@ pub fn run_eval_multi(
         let td0 = Instant::now();
         if !eng.has_dflash2() {
             while n_gen < max_tokens {
-                if emit(anchor) {
+                if emit_tok!(anchor) {
                     break;
                 }
                 n_gen += 1;
                 history.push(anchor);
                 let step = eng.forward(&[anchor])?;
-                let pd = target_dist(&step[0], temperature, top_k, top_p);
+                let pd = target_dist_gaad(
+                    &step[0],
+                    temperature,
+                    top_k,
+                    top_p,
+                    gaad.as_ref().and_then(|g| g.active.then_some((g, &g.state))),
+                );
                 anchor = sample_from_dist(&pd, rng.next_f32());
                 n_steps += 1;
             }
@@ -402,13 +456,22 @@ pub fn run_eval_multi(
             let mut adaptive = (spec_mode == SpecMode::TreeZe && temperature > 1e-5)
                 .then(AdaptiveZe::new);
             let mut cost_tracker = TreeCostTracker::new(eng.is_nvfp4());
-            let mut stopped = emit(anchor);
+            let mut stopped = emit_tok!(anchor);
             if !stopped {
                 n_gen += 1;
             }
             while !stopped && n_gen < max_tokens && eng.pos + DFLASH_BLOCK_SIZE < eng.max_ctx {
                 let round = Instant::now();
+                let gaad_step = gaad.as_ref().map(|rt| GaaDStepCtx {
+                    rt,
+                    gate: parser.user_gate(),
+                });
+                let gaad_has_forced = gaad
+                    .as_ref()
+                    .is_some_and(|g| g.active && !g.forced_chain_from(&g.state).is_empty());
+
                 if burst_edit
+                    && !gaad_has_forced
                     && (temperature <= 1e-5 || spec_mode != SpecMode::Linear)
                     && eng.pos + 32 < eng.max_ctx
                 {
@@ -426,6 +489,7 @@ pub fn run_eval_multi(
                             block_start,
                             &sp,
                             spec_mode == SpecMode::TreeMze,
+                            gaad_step.as_ref(),
                         );
                         let tc = Instant::now();
                         eng.commit_verified_dflash(block_start, acc_toks.len() + 1)?;
@@ -440,14 +504,14 @@ pub fn run_eval_multi(
                         suf_steps += 1;
                         w32_steps += 1;
                         for &tid in &acc_toks {
-                            if n_gen >= max_tokens || emit(tid) {
+                            if n_gen >= max_tokens || emit_tok!(tid) {
                                 stopped = true;
                                 break;
                             }
                             n_gen += 1;
                         }
                         if !stopped && n_gen < max_tokens {
-                            if emit(bonus_tok) {
+                            if emit_tok!(bonus_tok) {
                                 stopped = true;
                             } else {
                                 n_gen += 1;
@@ -460,7 +524,10 @@ pub fn run_eval_multi(
 
                 let mut used_suffix = false;
                 let mut draft_ids = [0u32; DFLASH_NUM_SLOTS];
-                if burst_edit && (temperature <= 1e-5 || spec_mode != SpecMode::Linear) {
+                if burst_edit
+                    && !gaad_has_forced
+                    && (temperature <= 1e-5 || spec_mode != SpecMode::Linear)
+                {
                     if let Some(m) = suffix_drafter.draft_high_conf(&history, anchor) {
                         draft_ids = m;
                         used_suffix = true;
@@ -468,6 +535,7 @@ pub fn run_eval_multi(
                 }
 
                 if !used_suffix
+                    && !gaad_has_forced
                     && !adaptive
                         .as_ref()
                         .map_or_else(|| gov.should_draft(), |p| p.should_draft())
@@ -480,7 +548,13 @@ pub fn run_eval_multi(
                     eng.commit_dflash_context(1, block_start)?;
                     ctx_ms += tc.elapsed().as_secs_f64() * 1e3;
                     history.push(anchor);
-                    let pd = target_dist(&step[0], temperature, top_k, top_p);
+                    let pd = target_dist_gaad(
+                        &step[0],
+                        temperature,
+                        top_k,
+                        top_p,
+                        gaad.as_ref().and_then(|g| g.active.then_some((g, &g.state))),
+                    );
                     let next_tok = if spec_mode != SpecMode::Linear && temperature > 1e-5 {
                         exp_race_draw(&pd, seed, block_start).0
                     } else {
@@ -490,7 +564,7 @@ pub fn run_eval_multi(
                     if let Some(p) = &mut adaptive {
                         p.observe_single(round.elapsed().as_micros() as f64);
                     }
-                    if emit(next_tok) {
+                    if emit_tok!(next_tok) {
                         stopped = true;
                     } else {
                         n_gen += 1;
@@ -532,6 +606,7 @@ pub fn run_eval_multi(
                         dr,
                         &history,
                         sd_arg,
+                        gaad_step.as_ref(),
                         block_start,
                         temperature,
                         seed,
@@ -552,6 +627,7 @@ pub fn run_eval_multi(
                             block_start,
                             &sp,
                             spec_mode == SpecMode::TreeMze,
+                            gaad_step.as_ref(),
                         );
                         (p, a, b, false)
                     }
@@ -566,6 +642,7 @@ pub fn run_eval_multi(
                             block_start,
                             &sp,
                             spec_mode == SpecMode::TreeMze,
+                            gaad_step.as_ref(),
                         );
                         (p, a, b, true)
                     }
@@ -590,14 +667,14 @@ pub fn run_eval_multi(
                 n_steps += 1;
 
                 for &tid in &acc_toks {
-                    if n_gen >= max_tokens || emit(tid) {
+                    if n_gen >= max_tokens || emit_tok!(tid) {
                         stopped = true;
                         break;
                     }
                     n_gen += 1;
                 }
                 if !stopped && n_gen < max_tokens {
-                    if emit(bonus_tok) {
+                    if emit_tok!(bonus_tok) {
                         stopped = true;
                     } else {
                         n_gen += 1;

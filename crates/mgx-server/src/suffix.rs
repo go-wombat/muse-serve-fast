@@ -11,9 +11,10 @@
 //!   and Depth-31 DFlash+Suffix chaining inside `DraftTree32`!
 //! - 100% mathematically lossless at BOTH `T=0` greedy and `T>0` (`ZE` / `MZE`).
 
-use std::collections::HashMap;
+use foldhash::{HashMap, HashMapExt};
+use smallvec::SmallVec;
 use std::sync::Arc;
-use tokenizers::Tokenizer;
+use tokenizers::{DecodeOptions, EncodeOptions, Tokenizer};
 
 use crate::backend::{DFLASH_BLOCK_SIZE, DFLASH_NUM_SLOTS};
 use crate::sampling::DraftTree16;
@@ -197,8 +198,8 @@ impl SuffixAutomaton {
         None
     }
 
-    fn emit_from(&self, cont_pos: usize, max_len: usize) -> Vec<u32> {
-        let mut out = Vec::with_capacity(max_len);
+    fn emit_from(&self, cont_pos: usize, max_len: usize) -> SmallVec<[u32; 32]> {
+        let mut out = SmallVec::with_capacity(max_len);
         let end = (cont_pos + max_len).min(self.tokens.len());
         for &tok in &self.tokens[cont_pos..end] {
             if tok == SHADOW_SENTINEL {
@@ -320,13 +321,16 @@ impl SuffixDrafterV5 {
             if self.shadow_built_for != plen {
                 self.shadow_built_for = plen;
                 self.shadow_sam.clear();
-                if let Ok(raw_text) = self.tok.decode(&history[slice_start..plen], false) {
+                if let Ok(raw_text) = self.tok.decode(&history[slice_start..plen], &DecodeOptions::keep_specials()) {
                     if raw_text.len() >= 48 {
+                        let enc_opts = EncodeOptions::no_specials();
                         let mut shadow_toks = Vec::with_capacity((plen - slice_start) * 3);
                         let enc = |s: &str| -> Vec<u32> {
                             self.tok
-                                .encode(s, false)
-                                .map(|e| e.get_ids().to_vec())
+                                .encode(s, &enc_opts)
+                                .wait()
+                                .ok()
+                                .and_then(|v| v.first().map(|e| e.ids().to_vec()))
                                 .unwrap_or_default()
                         };
                         shadow_toks.extend_from_slice(&enc(&json_escape_shadow(&raw_text)));
@@ -361,20 +365,20 @@ impl SuffixDrafterV5 {
         extra: &[u32],
         min_match: usize,
         max_len: usize,
-    ) -> Option<(usize, Vec<u32>)> {
+    ) -> Option<(usize, SmallVec<[u32; 32]>)> {
         if history.len() + extra.len() < min_match + 1 || max_len == 0 {
             return None;
         }
         self.ensure_sams(history);
 
-        let mut best: Option<(usize, Vec<u32>)> = None;
-        let consider = |best: &mut Option<(usize, Vec<u32>)>, sam: &SuffixAutomaton, prefer_recent: bool| {
+        let mut best: Option<(usize, SmallVec<[u32; 32]>)> = None;
+        let consider = |best: &mut Option<(usize, SmallVec<[u32; 32]>)>, sam: &SuffixAutomaton, prefer_recent: bool| {
             if let Some((mlen, cont_pos)) = sam.query_longest_chain(history, extra, min_match, prefer_recent) {
                 let out = sam.emit_from(cont_pos, max_len);
                 if out.len() >= 2 {
-                    let take = match best {
+                    let take = match best.as_ref() {
                         None => true,
-                        Some((bm, ref bv)) => mlen > *bm || (mlen == *bm && out.len() > bv.len()),
+                        Some((bm, bv)) => mlen > *bm || (mlen == *bm && out.len() > bv.len()),
                     };
                     if take {
                         *best = Some((mlen, out));
@@ -547,7 +551,8 @@ pub fn linear_draft_tree16(anchor: u32, draft_ids: &[u32; DFLASH_NUM_SLOTS]) -> 
     let mut parents = [0u8; DFLASH_BLOCK_SIZE];
     let mut depths = [0i32; DFLASH_BLOCK_SIZE];
     let mut masks = [0u16; DFLASH_BLOCK_SIZE];
-    let mut children: [Vec<usize>; DFLASH_BLOCK_SIZE] = std::array::from_fn(|_| Vec::new());
+    let mut children: [SmallVec<[usize; 4]>; DFLASH_BLOCK_SIZE] =
+        [const { SmallVec::new_const() }; DFLASH_BLOCK_SIZE];
 
     tokens[0] = anchor;
     parents[0] = 0;

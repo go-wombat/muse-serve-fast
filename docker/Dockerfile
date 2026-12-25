@@ -6,18 +6,19 @@
 #
 #   Override CUDA SM target (default: 120a for RTX 5060 Ti / Blackwell):
 #     docker build -f docker/Dockerfile --build-arg CUDA_ARCHS=120a -t muse-serve-fast:latest .
-ARG DEV_IMAGE=ideo-dev:2
+ARG DEV_IMAGE=muse-dev:latest
 
 FROM ${DEV_IMAGE} AS build
 ARG CUDA_ARCHS=120a
+ARG RUST_CPU=native
 ENV CUDA_ARCHS=${CUDA_ARCHS}
+ENV RUSTFLAGS="-C target-cpu=${RUST_CPU}"
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked -p mgx-server --features cuda \
-    && cp target/release/mgx /usr/local/bin/mgx \
-    && strip /usr/local/bin/mgx
+    && cp target/release/mgx /usr/local/bin/mgx
 
 FROM ubuntu:24.04 AS runtime
 ENV NVIDIA_VISIBLE_DEVICES=all \

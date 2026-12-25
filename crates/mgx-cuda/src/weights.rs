@@ -51,9 +51,43 @@ impl Nvfp4Matrix {
     }
 }
 
+pub fn ggml_sb256_bytes_rust(ggml_type: u32) -> usize {
+    let (_, info) = mgx_core::gguf::ggml_type_info(ggml_type);
+    let (blk_elems, blk_bytes) = info.expect("valid ggml_type");
+    (256 / blk_elems) * blk_bytes
+}
+
+pub struct GgufSegment {
+    pub data: Buf,
+    pub n: usize,
+    pub k: usize,
+    pub row_off: usize,
+    pub ggml_type: u32,
+}
+
+pub struct GgufMatrix {
+    pub segs: Vec<GgufSegment>,
+    pub n: usize,
+    pub k: usize,
+}
+
+impl GgufMatrix {
+    pub fn vram_bytes(&self) -> usize {
+        self.segs.iter().map(|s| s.data.bytes).sum()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeightKind {
+    Fq4,
+    Nvfp4,
+    Gguf,
+}
+
 pub enum QuantMatrix {
     Fq4(Fq4Matrix),
     Nvfp4(Nvfp4Matrix),
+    Gguf(GgufMatrix),
 }
 
 impl QuantMatrix {
@@ -62,6 +96,7 @@ impl QuantMatrix {
         match self {
             Self::Fq4(m) => m.n,
             Self::Nvfp4(m) => m.n,
+            Self::Gguf(m) => m.n,
         }
     }
 
@@ -70,6 +105,7 @@ impl QuantMatrix {
         match self {
             Self::Fq4(m) => m.k,
             Self::Nvfp4(m) => m.k,
+            Self::Gguf(m) => m.k,
         }
     }
 
@@ -78,6 +114,7 @@ impl QuantMatrix {
         match self {
             Self::Fq4(m) => m.vram_bytes(),
             Self::Nvfp4(m) => m.vram_bytes(),
+            Self::Gguf(m) => m.vram_bytes(),
         }
     }
 
@@ -87,10 +124,15 @@ impl QuantMatrix {
     }
 
     #[inline]
+    pub fn is_gguf(&self) -> bool {
+        matches!(self, Self::Gguf(_))
+    }
+
+    #[inline]
     pub fn as_fq4(&self) -> &Fq4Matrix {
         match self {
             Self::Fq4(m) => m,
-            Self::Nvfp4(_) => panic!("expected Fq4Matrix, got Nvfp4Matrix"),
+            _ => panic!("expected Fq4Matrix"),
         }
     }
 
@@ -98,7 +140,15 @@ impl QuantMatrix {
     pub fn as_nvfp4(&self) -> &Nvfp4Matrix {
         match self {
             Self::Nvfp4(m) => m,
-            Self::Fq4(_) => panic!("expected Nvfp4Matrix, got Fq4Matrix"),
+            _ => panic!("expected Nvfp4Matrix"),
+        }
+    }
+
+    #[inline]
+    pub fn as_gguf(&self) -> &GgufMatrix {
+        match self {
+            Self::Gguf(m) => m,
+            _ => panic!("expected GgufMatrix"),
         }
     }
 }
@@ -164,6 +214,7 @@ pub struct PeerLayerWeights {
 pub struct RankWeights {
     pub rank: usize,
     pub tp_size: usize,
+    pub kind: WeightKind,
     pub is_nvfp4: bool,
     pub layers: Vec<LayerWeights>,
     /// Wave-5B Hybrid PP=2 Prefill complement-half weights:
@@ -725,6 +776,7 @@ impl RankWeights {
         Ok(Self {
             rank,
             tp_size,
+            kind: WeightKind::Fq4,
             is_nvfp4: false,
             layers,
             pp_split,
@@ -737,9 +789,13 @@ impl RankWeights {
         })
     }
 
-    /// Load native Blackwell `sm_120a` NVFP4 weights directly from `Muse-Glimmer-1.5-30B-NVFP4.gguf`
-    /// with full TP=2 sharding AND Hybrid PP=2 prefill complement weights!
+    /// Load weights directly from a GGUF checkpoint:
+    /// - Auto-dispatches native Blackwell `sm_120a` NVFP4 (`Muse-Glimmer-1.5-30B-NVFP4.gguf`)
+    /// - Or native Blackwell `sm_120a` mixed-precision GGML (`ISTA-DASLab` GSQ-RCO `IQ3_XXS`/`IQ3_S`, Unsloth, standard GGUFs)!
     pub fn load_gguf(gpu: &Gpu, gf: &GgufFile, cfg: &MuseGlimmerConfig, rank: usize, tp_size: usize) -> Result<Self> {
+        if !gf.is_nvfp4_model() {
+            return Self::load_gguf_mixed(gpu, gf, cfg, rank, tp_size);
+        }
         let h = cfg.hidden_size;
         let q_full = cfg.num_attention_heads * cfg.head_dim;
         let kv_full = cfg.num_key_value_heads * cfg.head_dim;
@@ -861,12 +917,202 @@ impl RankWeights {
         Ok(Self {
             rank,
             tp_size,
+            kind: WeightKind::Nvfp4,
             is_nvfp4: true,
             layers,
             pp_split,
             pp_peer,
             final_norm,
             lm_head: QuantMatrix::Nvfp4(lm_head),
+            q2_head: None,
+            vocab_offset: rank * v_loc,
+            vram_bytes,
+        })
+    }
+
+    /// Native Blackwell `sm_120a` mixed-precision GGML loader (`Q4_0`, `Q8_0`, `Q2_K..Q6_K`,
+    /// `IQ1_S..IQ4_XS`, `IQ4_NL`, `Q2_0`) with automatic adjacent same-type segment fusion,
+    /// NeoX RoPE row-unpermutation on `attn_q`/`attn_k`, and both Single-GPU (`TP=1`) and `TP=2` (+ optional `PP=2`)!
+    fn load_gguf_mixed(gpu: &Gpu, gf: &GgufFile, cfg: &MuseGlimmerConfig, rank: usize, tp_size: usize) -> Result<Self> {
+        let h = cfg.hidden_size;
+        let q_full = cfg.num_attention_heads * cfg.head_dim;
+        let kv_full = cfg.num_key_value_heads * cfg.head_dim;
+        let i_full = cfg.intermediate_size;
+        let v_full = cfg.vocab_size;
+
+        assert!(q_full % tp_size == 0 && kv_full % tp_size == 0 && i_full % tp_size == 0 && v_full % tp_size == 0);
+        let q_loc = q_full / tp_size;
+        let kv_loc = kv_full / tp_size;
+        let i_loc = i_full / tp_size;
+        let v_loc = v_full / tp_size;
+
+        let slice_ggml = |name: &str,
+                          row_start: usize,
+                          row_count: usize,
+                          col_start: usize,
+                          col_count: usize,
+                          unpermute_hd: usize|
+         -> Result<(u32, Vec<u8>)> {
+            let (meta, raw) = gf.tensor(name)?;
+            if meta.dims.len() != 2 {
+                bail!("{name}: expected 2D tensor, got {:?}", meta.dims);
+            }
+            let full_k = meta.dims[0];
+            let full_n = meta.dims[1];
+            assert!(row_start + row_count <= full_n, "{name}: rows {}+{} > {full_n}", row_start, row_count);
+            assert!(col_start + col_count <= full_k, "{name}: cols {}+{} > {full_k}", col_start, col_count);
+            assert!(col_start % 256 == 0 && col_count % 256 == 0, "{name}: col slice must align to 256");
+            let (tname, info) = mgx_core::gguf::ggml_type_info(meta.ggml_type);
+            let Some((blk_elems, blk_bytes)) = info else {
+                bail!("{name}: unsupported ggml_type {} ({tname})", meta.ggml_type);
+            };
+            assert!(256 % blk_elems == 0, "{name}: blk_elems {blk_elems} must divide 256");
+            let sb256_bytes = (256 / blk_elems) * blk_bytes;
+            let full_sbs = full_k / 256;
+            let sb_start = col_start / 256;
+            let sb_count = col_count / 256;
+            let full_row_bytes = full_sbs * sb256_bytes;
+            let out_row_bytes = sb_count * sb256_bytes;
+            let mut out = vec![0u8; row_count * out_row_bytes];
+            out.par_chunks_mut(out_row_bytes).enumerate().for_each(|(r_rel, dst)| {
+                let r_neox = row_start + r_rel;
+                let r = if unpermute_hd > 0 {
+                    let half_d = unpermute_hd / 2;
+                    let hh = r_neox / unpermute_hd;
+                    let d = r_neox % unpermute_hd;
+                    hh * unpermute_hd + if d < half_d { 2 * d } else { 2 * (d - half_d) + 1 }
+                } else {
+                    r_neox
+                };
+                let src_off = r * full_row_bytes + sb_start * sb256_bytes;
+                dst.copy_from_slice(&raw[src_off..src_off + out_row_bytes]);
+            });
+            Ok((meta.ggml_type, out))
+        };
+
+        // Fuse adjacent segments sharing the exact same ggml_type to minimize kernel launches!
+        let build_fused = |parts: Vec<(usize, u32, Vec<u8>)>, k: usize| -> Result<GgufMatrix> {
+            let mut merged: Vec<(usize, usize, u32, Vec<u8>)> = Vec::new();
+            let mut total_n = 0usize;
+            for (n_part, qt, bytes) in parts {
+                if let Some(last) = merged.last_mut() {
+                    if last.2 == qt {
+                        last.1 += n_part;
+                        last.3.extend_from_slice(&bytes);
+                        total_n += n_part;
+                        continue;
+                    }
+                }
+                merged.push((total_n, n_part, qt, bytes));
+                total_n += n_part;
+            }
+            let mut segs = Vec::with_capacity(merged.len());
+            for (row_off, n_seg, qt, bytes) in merged {
+                let data = gpu.upload(&bytes)?;
+                segs.push(GgufSegment {
+                    data,
+                    n: n_seg,
+                    k,
+                    row_off,
+                    ggml_type: qt,
+                });
+            }
+            Ok(GgufMatrix { segs, n: total_n, k })
+        };
+
+        let load_qkvg = |l: usize, r: usize| -> Result<GgufMatrix> {
+            let lp = format!("blk.{l}");
+            let (tq, bq) = slice_ggml(&format!("{lp}.attn_q.weight"), r * q_loc, q_loc, 0, h, cfg.head_dim)?;
+            let (tk, bk) = slice_ggml(&format!("{lp}.attn_k.weight"), r * kv_loc, kv_loc, 0, h, cfg.head_dim)?;
+            let (tv, bv) = slice_ggml(&format!("{lp}.attn_v.weight"), r * kv_loc, kv_loc, 0, h, 0)?;
+            let (tg, bg) = slice_ggml(&format!("{lp}.attn_gate.weight"), r * q_loc, q_loc, 0, h, 0)?;
+            build_fused(vec![(q_loc, tq, bq), (kv_loc, tk, bk), (kv_loc, tv, bv), (q_loc, tg, bg)], h)
+        };
+        let load_o = |l: usize, r: usize| -> Result<GgufMatrix> {
+            let (to, bo) = slice_ggml(&format!("blk.{l}.attn_output.weight"), 0, h, r * q_loc, q_loc, 0)?;
+            build_fused(vec![(h, to, bo)], q_loc)
+        };
+        let load_gu = |l: usize, r: usize| -> Result<GgufMatrix> {
+            let lp = format!("blk.{l}");
+            let (tg, bg) = slice_ggml(&format!("{lp}.ffn_gate.weight"), r * i_loc, i_loc, 0, h, 0)?;
+            let (tu, bu) = slice_ggml(&format!("{lp}.ffn_up.weight"), r * i_loc, i_loc, 0, h, 0)?;
+            build_fused(vec![(i_loc, tg, bg), (i_loc, tu, bu)], h)
+        };
+        let load_dn = |l: usize, r: usize| -> Result<GgufMatrix> {
+            let (td, bd) = slice_ggml(&format!("blk.{l}.ffn_down.weight"), 0, h, r * i_loc, i_loc, 0)?;
+            build_fused(vec![(h, td, bd)], i_loc)
+        };
+
+        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+        let mut vram_bytes = 0usize;
+        for l in 0..cfg.num_hidden_layers {
+            let lp = format!("blk.{l}");
+            let input_norm = load_f32_buf_gguf(gpu, gf, &format!("{lp}.attn_norm.weight"))?;
+            let post_attn_norm = load_f32_buf_gguf(gpu, gf, &format!("{lp}.post_attention_norm.weight"))?;
+            let pre_ffn_norm = load_f32_buf_gguf(gpu, gf, &format!("{lp}.ffn_norm.weight"))?;
+            let post_ffn_norm = load_f32_buf_gguf(gpu, gf, &format!("{lp}.post_ffw_norm.weight"))?;
+
+            let qkvg = load_qkvg(l, rank)?;
+            let o_proj = load_o(l, rank)?;
+            let mlp_gu = load_gu(l, rank)?;
+            let mlp_dn = load_dn(l, rank)?;
+
+            vram_bytes += input_norm.bytes + post_attn_norm.bytes + pre_ffn_norm.bytes + post_ffn_norm.bytes
+                + qkvg.vram_bytes() + o_proj.vram_bytes() + mlp_gu.vram_bytes() + mlp_dn.vram_bytes();
+            layers.push(LayerWeights {
+                input_norm,
+                post_attn_norm,
+                pre_ffn_norm,
+                post_ffn_norm,
+                qkvg: QuantMatrix::Gguf(qkvg),
+                o_proj: QuantMatrix::Gguf(o_proj),
+                mlp_gu: QuantMatrix::Gguf(mlp_gu),
+                mlp_dn: QuantMatrix::Gguf(mlp_dn),
+            });
+        }
+
+        let pp_split = cfg.num_hidden_layers / 2;
+        let enable_pp2 = tp_size == 2
+            && std::env::var("MGX_PP2_PREFILL").ok().as_deref() != Some("0");
+        let mut pp_peer = Vec::new();
+        if enable_pp2 {
+            let peer_rank = 1 - rank;
+            let (l_start, l_end) = if rank == 0 {
+                (0, pp_split)
+            } else {
+                (pp_split, cfg.num_hidden_layers)
+            };
+            pp_peer.reserve(l_end - l_start);
+            for l in l_start..l_end {
+                let qkvg = load_qkvg(l, peer_rank)?;
+                let o_proj = load_o(l, peer_rank)?;
+                let mlp_gu = load_gu(l, peer_rank)?;
+                let mlp_dn = load_dn(l, peer_rank)?;
+                vram_bytes += qkvg.vram_bytes() + o_proj.vram_bytes() + mlp_gu.vram_bytes() + mlp_dn.vram_bytes();
+                pp_peer.push(PeerLayerWeights {
+                    qkvg: QuantMatrix::Gguf(qkvg),
+                    o_proj: QuantMatrix::Gguf(o_proj),
+                    mlp_gu: QuantMatrix::Gguf(mlp_gu),
+                    mlp_dn: QuantMatrix::Gguf(mlp_dn),
+                });
+            }
+        }
+
+        let final_norm = load_f32_buf_gguf(gpu, gf, "output_norm.weight")?;
+        let (tlm, blm) = slice_ggml("output.weight", rank * v_loc, v_loc, 0, h, 0)?;
+        let lm_head = build_fused(vec![(v_loc, tlm, blm)], h)?;
+        vram_bytes += final_norm.bytes + lm_head.vram_bytes();
+
+        Ok(Self {
+            rank,
+            tp_size,
+            kind: WeightKind::Gguf,
+            is_nvfp4: false,
+            layers,
+            pp_split,
+            pp_peer,
+            final_norm,
+            lm_head: QuantMatrix::Gguf(lm_head),
             q2_head: None,
             vocab_offset: rank * v_loc,
             vram_bytes,

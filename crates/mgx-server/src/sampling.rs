@@ -2,7 +2,75 @@
 //! rejection sampling for DFlash-2, and confidence-gated n-gram SuffixDrafter for burst edits.
 
 use crate::backend::{DraftBlockResult, DFLASH_BLOCK_SIZE, DFLASH_NUM_SLOTS, DFLASH_TOP_K};
+use crate::gaad::{GaaDRuntime, GaaDState};
 use crate::suffix::SuffixDrafterV5;
+use mgx_core::chat::{UserContentGate, TOK_EOM, TOK_MESSAGE, TOK_START};
+use smallvec::{smallvec, SmallVec};
+
+/// Stack-resident top-K target probability distribution (ZERO heap allocation on every step!).
+pub type DistVec = SmallVec<[(u32, f32); 64]>;
+
+/// Per-step GaaD context carrying the runtime + boundary detector (`to=self -> to=user<|message|>`).
+pub struct GaaDStepCtx<'a> {
+    pub rt: &'a GaaDRuntime,
+    pub gate: UserContentGate,
+}
+
+#[inline]
+fn gaad_advance_opt(
+    ctx: &GaaDStepCtx<'_>,
+    gate: &UserContentGate,
+    st: Option<&GaaDState>,
+    tid: u32,
+) -> (UserContentGate, Option<GaaDState>, bool) {
+    if let Some(s) = st {
+        match ctx.rt.try_advance_from(s, tid) {
+            Some(ns) => (gate.clone(), Some(ns), true),
+            None => (gate.clone(), None, false),
+        }
+    } else {
+        // Still in thinking / header (`!in_user`): fast path when not in header and not a control token!
+        if !gate.in_header && tid != TOK_START && tid != TOK_EOM && tid != TOK_MESSAGE {
+            return (gate.clone(), None, true);
+        }
+        let mut ng = gate.clone();
+        let piece = if ng.in_header && tid < 200000 {
+            let b = ctx.rt.token_bytes(tid);
+            String::from_utf8_lossy(b).into_owned()
+        } else {
+            String::new()
+        };
+        ng.push(tid, &piece);
+        if ng.in_user {
+            (ng, Some(GaaDState::root(&ctx.rt.schema)), true)
+        } else {
+            (ng, None, true)
+        }
+    }
+}
+
+/// Filter top-64 target logits through `GaaDState` when active (`Some(st)`), renormalizing over
+/// legal tokens and falling back deterministically if all top-64 violate the schema.
+pub fn target_dist_gaad(
+    top: &[(u32, f32)],
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+    gaad: Option<(&GaaDRuntime, &GaaDState)>,
+) -> DistVec {
+    let Some((rt, st)) = gaad else {
+        return target_dist(top, temperature, top_k, top_p);
+    };
+    let filtered: SmallVec<[(u32, f32); 64]> = top
+        .iter()
+        .copied()
+        .filter(|&(id, _)| rt.try_advance_from(st, id).is_some())
+        .collect();
+    if filtered.is_empty() {
+        return smallvec![(rt.fallback_token(st), 1.0)];
+    }
+    target_dist(&filtered, temperature, top_k, top_p)
+}
 
 /// Speculative verification mode for DFlash-2:
 /// - `Linear`: standard 15-token Markov chain + Leviathan rejection
@@ -41,7 +109,7 @@ pub struct DraftTree16 {
     pub parents: [u8; DFLASH_BLOCK_SIZE],
     pub depths: [i32; DFLASH_BLOCK_SIZE],
     pub masks: [u16; DFLASH_BLOCK_SIZE],
-    pub children: [Vec<usize>; DFLASH_BLOCK_SIZE],
+    pub children: [SmallVec<[usize; 4]>; DFLASH_BLOCK_SIZE],
 }
 
 /// 32-node topological speculative draft tree (`node 0 = anchor`, `nodes 1..31 = 31 draft nodes`).
@@ -53,7 +121,7 @@ pub struct DraftTree32 {
     pub parents: [u8; 32],
     pub depths: [i32; 32],
     pub masks: [u32; 32],
-    pub children: [Vec<usize>; 32],
+    pub children: [SmallVec<[usize; 4]>; 32],
 }
 
 #[derive(Debug, Clone)]
@@ -272,7 +340,7 @@ impl AdaptiveZe {
 fn canonicalize_tree16(
     raw_tokens: &[u32; 16],
     raw_parents: &[u8; 16],
-    raw_children: &[Vec<usize>; 16],
+    raw_children: &[SmallVec<[usize; 4]>; 16],
     raw_reach: &[f64; 16],
 ) -> DraftTree16 {
     let mut is_trunk = [false; 16];
@@ -306,7 +374,7 @@ fn canonicalize_tree16(
     let mut parents = [0u8; 16];
     let mut depths = [0i32; 16];
     let mut masks = [0u16; 16];
-    let mut children: [Vec<usize>; 16] = std::array::from_fn(|_| Vec::new());
+    let mut children: [SmallVec<[usize; 4]>; 16] = [const { SmallVec::new_const() }; 16];
     tokens[0] = raw_tokens[0];
     masks[0] = 1u16;
     for new_u in 1..16 {
@@ -332,7 +400,7 @@ fn canonicalize_tree16(
 fn canonicalize_tree32(
     raw_tokens: &[u32; 32],
     raw_parents: &[u8; 32],
-    raw_children: &[Vec<usize>; 32],
+    raw_children: &[SmallVec<[usize; 4]>; 32],
     raw_reach: &[f64; 32],
 ) -> DraftTree32 {
     let mut is_trunk = [false; 32];
@@ -366,7 +434,7 @@ fn canonicalize_tree32(
     let mut parents = [0u8; 32];
     let mut depths = [0i32; 32];
     let mut masks = [0u32; 32];
-    let mut children: [Vec<usize>; 32] = std::array::from_fn(|_| Vec::new());
+    let mut children: [SmallVec<[usize; 4]>; 32] = [const { SmallVec::new_const() }; 32];
     tokens[0] = raw_tokens[0];
     masks[0] = 1u32;
     for new_u in 1..32 {
@@ -394,24 +462,27 @@ struct FrontierNode {
     depth: i32,
     cand_idx: Option<usize>,
     tid: u32,
-    suf_tail: Option<(Vec<u32>, usize, f64)>,
+    suf_tail: Option<(SmallVec<[u32; 32]>, usize, f64)>,
     is_suffix: bool,
+    is_forced: bool,
+    gaad_state: Option<GaaDState>,
+    gate: Option<UserContentGate>,
 }
 
-/// Wave-6 Unified Hybrid DFlash-2 + Suffix-Grafted + Depth-31 Tree Builder!
-/// - Expands DFlash-2's `[15, 16, 16]` lattice jointly with `SuffixDrafterV5` (`raw_sam`, `gen_sam`,
-///   `shadow_sam`) up to 32 nodes, grafting suffix continuations on high-reach nodes AND extending
-///   DFlash-2's 15-token horizon up to depth 31!
-/// - Dynamically picks `DraftTree32` vs `DraftTree16` using empirical `TreeCostTracker` (`t16_us` vs
-///   `t32_us`) so `M=32` only fires when expected `tok/s` strictly beats `M=16`!
+/// Wave-7 Unified Hybrid DFlash-2 + Suffix-Grafted + GaaD JSON-Schema Co-Drafter + DICE Pruning!
+/// - Expands DFlash-2's `[15, 16, 16]` lattice jointly with `SuffixDrafterV5` AND `GaaDRuntime`
+///   (out-degree-1 forced JSON key/enum chains, strictly AFTER thinking finishes!).
+/// - Applies DICE draw-informed branch pruning (`arXiv:2611.27891`) + grammar-illegal candidate
+///   pruning BEFORE normalizing DFlash-2 probabilities so tree budget stays 100% on valid branches.
+/// - Dynamically picks `DraftTree32` vs `DraftTree16` using empirical `TreeCostTracker`.
 /// - Applies canonical trunk-first reordering so trunk acceptance does ZERO GPU compaction work!
-/// - 100% mathematically lossless under exact greedy (`T=0`) and exact `ZE` (`T>0`).
 #[allow(clippy::too_many_arguments)]
 pub fn build_hybrid_tree(
     anchor: u32,
     dr: &DraftBlockResult,
     history: &[u32],
     mut suffix_drafter: Option<&mut SuffixDrafterV5>,
+    gaad_ctx: Option<&GaaDStepCtx<'_>>,
     abs_pos: usize,
     temperature: f32,
     seed: u64,
@@ -430,21 +501,87 @@ pub fn build_hybrid_tree(
     let mut tokens = [0u32; 32];
     let mut parents = [0u8; 32];
     let mut depths = [0i32; 32];
-    let mut children: [Vec<usize>; 32] = std::array::from_fn(|_| Vec::new());
+    let mut children: [SmallVec<[usize; 4]>; 32] = [const { SmallVec::new_const() }; 32];
     let mut log_reach = [f64::NEG_INFINITY; 32];
     let mut is_suffix = [false; 32];
+    let mut is_forced = [false; 32];
+    let mut node_gaad: [Option<GaaDState>; 32] = std::array::from_fn(|_| None);
+    let mut node_gate: [Option<UserContentGate>; 32] = std::array::from_fn(|_| None);
 
     tokens[0] = anchor;
     parents[0] = 0;
     depths[0] = 0;
     log_reach[0] = 0.0;
+    if let Some(ctx) = gaad_ctx {
+        node_gate[0] = Some(ctx.gate.clone());
+        if ctx.rt.active {
+            node_gaad[0] = Some(ctx.rt.state.clone());
+        }
+    }
 
     let mut frontier: Vec<FrontierNode> = Vec::with_capacity(384);
+
+    let push_forced_gaad = |u: usize,
+                            u_depth: i32,
+                            u_log_reach: f64,
+                            u_gaad: Option<&GaaDState>,
+                            u_gate: Option<&UserContentGate>,
+                            frontier: &mut Vec<FrontierNode>| {
+        let (Some(ctx), Some(st)) = (gaad_ctx, u_gaad) else {
+            return;
+        };
+        if u_depth + 1 >= max_nodes as i32 {
+            return;
+        }
+        let fchain = ctx.rt.forced_chain_from(st);
+        if fchain.is_empty() {
+            return;
+        }
+        let ntid = fchain[0];
+        let Some(next_st) = ctx.rt.try_advance_from(st, ntid) else {
+            return;
+        };
+        let lp_forced = -0.015f64;
+        let fscore = u_log_reach + lp_forced;
+        let tail = if fchain.len() > 1 {
+            Some((fchain, 1usize, lp_forced))
+        } else {
+            None
+        };
+        if let Some(existing) = frontier
+            .iter_mut()
+            .find(|f| f.parent == u && f.tid == ntid)
+        {
+            if fscore > existing.score {
+                existing.score = fscore;
+            }
+            if existing.suf_tail.is_none() {
+                existing.suf_tail = tail;
+            }
+            existing.is_forced = true;
+            existing.is_suffix = true;
+        } else {
+            frontier.push(FrontierNode {
+                score: fscore,
+                parent: u,
+                depth: u_depth + 1,
+                cand_idx: None,
+                tid: ntid,
+                suf_tail: tail,
+                is_suffix: true,
+                is_forced: true,
+                gaad_state: Some(next_st),
+                gate: u_gate.cloned(),
+            });
+        }
+    };
 
     let push_dflash_children = |u: usize,
                                 depth: i32,
                                 c_u: usize,
                                 u_log_reach: f64,
+                                u_gaad: Option<&GaaDState>,
+                                u_gate: Option<&UserContentGate>,
                                 frontier: &mut Vec<FrontierNode>| {
         let e = depth as usize;
         if e >= DFLASH_NUM_SLOTS {
@@ -454,16 +591,38 @@ pub fn build_hybrid_tree(
         let row = &dr.scores[e][p];
         let temp_eff = if greedy { 1.0f64 } else { temperature as f64 };
         let inv_t = 1.0 / temp_eff;
+        let mut allowed = [true; DFLASH_TOP_K];
+        let mut next_states: [Option<GaaDState>; DFLASH_TOP_K] = std::array::from_fn(|_| None);
+        let mut next_gates: [Option<UserContentGate>; DFLASH_TOP_K] = std::array::from_fn(|_| None);
+        if let Some(ctx) = gaad_ctx {
+            let g0 = u_gate.unwrap_or(&ctx.gate);
+            for c in 0..DFLASH_TOP_K {
+                let (ng, ns, ok) = gaad_advance_opt(ctx, g0, u_gaad, dr.cand_ids[e][c]);
+                allowed[c] = ok;
+                next_states[c] = ns;
+                next_gates[c] = Some(ng);
+            }
+        }
+
         let mut mx = f64::NEG_INFINITY;
-        for &s in row {
-            let v = (s as f64) * inv_t;
+        for c in 0..DFLASH_TOP_K {
+            if !allowed[c] {
+                continue;
+            }
+            let v = (row[c] as f64) * inv_t;
             if v > mx {
                 mx = v;
             }
         }
+        if !mx.is_finite() {
+            return;
+        }
         let mut q = [0.0f64; DFLASH_TOP_K];
         let mut qsum = 0.0f64;
         for c in 0..DFLASH_TOP_K {
+            if !allowed[c] {
+                continue;
+            }
             let v = ((row[c] as f64) * inv_t - mx).exp();
             q[c] = v;
             qsum += v;
@@ -497,12 +656,26 @@ pub fn build_hybrid_tree(
                 }
             }
             let lse = wmax + wsum.max(1e-30).ln();
+            let mut best_c = 0usize;
+            let mut best_lw = f64::NEG_INFINITY;
             for c in 0..DFLASH_TOP_K {
                 if log_w[c].is_finite() {
                     log_w[c] -= lse;
                     if mix > 0.0 {
                         log_w[c] = log_w[c] * (1.0 - mix) + q[c].ln() * mix;
                     }
+                    if log_w[c] > best_lw {
+                        best_lw = log_w[c];
+                        best_c = c;
+                    }
+                }
+            }
+            // DICE draw-informed pruning (arXiv:2611.27891): prune branches whose draw-conditioned
+            // win weight falls below 1.5% (always preserving best_c) to keep tree slots on live paths.
+            const DICE_LOG_MIN: f64 = -4.2; // ln(0.015)
+            for c in 0..DFLASH_TOP_K {
+                if c != best_c && log_w[c] < DICE_LOG_MIN {
+                    log_w[c] = f64::NEG_INFINITY;
                 }
             }
         } else {
@@ -523,18 +696,23 @@ pub fn build_hybrid_tree(
                     tid: dr.cand_ids[e][c],
                     suf_tail: None,
                     is_suffix: false,
+                    is_forced: false,
+                    gaad_state: next_states[c].take(),
+                    gate: next_gates[c].take(),
                 });
             }
         }
     };
 
     let try_graft_suffix = |u: usize,
-                                u_depth: i32,
-                                u_log_reach: f64,
-                                tokens: &[u32; 32],
-                                parents: &[u8; 32],
-                                frontier: &mut Vec<FrontierNode>,
-                                sd_opt: &mut Option<&mut SuffixDrafterV5>| {
+                            u_depth: i32,
+                            u_log_reach: f64,
+                            u_gaad: Option<&GaaDState>,
+                            u_gate: Option<&UserContentGate>,
+                            tokens: &[u32; 32],
+                            parents: &[u8; 32],
+                            frontier: &mut Vec<FrontierNode>,
+                            sd_opt: &mut Option<&mut SuffixDrafterV5>| {
         let Some(sd) = sd_opt.as_deref_mut() else {
             return;
         };
@@ -551,7 +729,6 @@ pub fn build_hybrid_tree(
         } else {
             7usize
         };
-        // Reconstruct path tokens[0 -> ... -> u] on stack (zero heap alloc!)
         let mut rev = [0u32; 32];
         let mut rlen = 0usize;
         let mut p = u;
@@ -569,7 +746,17 @@ pub fn build_hybrid_tree(
             return;
         }
         if let Some((mlen, cont)) = sd.query_continuation(history, &rev[..rlen], min_match, max_ext) {
-            // Only graft high-confidence matches so we NEVER displace DFlash-2's neural trunk!
+            let next_tid = cont[0];
+            let (ng, ns, ok) = if let Some(ctx) = gaad_ctx {
+                let g0 = u_gate.unwrap_or(&ctx.gate);
+                let (g1, s1, ok) = gaad_advance_opt(ctx, g0, u_gaad, next_tid);
+                (Some(g1), s1, ok)
+            } else {
+                (None, None, true)
+            };
+            if !ok {
+                return;
+            }
             let lp_suf = if mlen >= 8 {
                 0.92f64.ln()
             } else if mlen >= 6 {
@@ -577,14 +764,12 @@ pub fn build_hybrid_tree(
             } else {
                 0.72f64.ln()
             };
-            let next_tid = cont[0];
             let cand_score = u_log_reach + lp_suf;
             let tail = if cont.len() > 1 {
                 Some((cont, 1usize, lp_suf))
             } else {
                 None
             };
-            // Merge with existing DFlash-2 frontier entry if both predict the same token!
             if let Some(existing) = frontier
                 .iter_mut()
                 .find(|f| f.parent == u && f.tid == next_tid)
@@ -602,12 +787,16 @@ pub fn build_hybrid_tree(
                     tid: next_tid,
                     suf_tail: tail,
                     is_suffix: true,
+                    is_forced: false,
+                    gaad_state: ns,
+                    gate: ng,
                 });
             }
         }
     };
 
-    push_dflash_children(0, 0, 0, 0.0, &mut frontier);
+    push_dflash_children(0, 0, 0, 0.0, node_gaad[0].as_ref(), node_gate[0].as_ref(), &mut frontier);
+    push_forced_gaad(0, 0, 0.0, node_gaad[0].as_ref(), node_gate[0].as_ref(), &mut frontier);
 
     let mut suf_queries = 0usize;
     for node in 1..max_nodes {
@@ -624,12 +813,13 @@ pub fn build_hybrid_tree(
             best_idx = Some(idx);
         }
         let Some(bi) = best_idx else {
-            // Fallback: extend last node with top-0 candidate if frontier ran dry
             let par = node - 1;
             let d = (depths[par] + 1).min(DFLASH_NUM_SLOTS as i32);
             let e = (d - 1) as usize;
             let mut tid = dr.cand_ids[e][0];
-            if children[par].iter().any(|&ch| tokens[ch] == tid) {
+            if let (Some(ctx), Some(st)) = (gaad_ctx, node_gaad[par].as_ref()) {
+                tid = ctx.rt.fallback_token(st);
+            } else if children[par].iter().any(|&ch| tokens[ch] == tid) {
                 for c in 1..DFLASH_TOP_K {
                     let t2 = dr.cand_ids[e][c];
                     if !children[par].iter().any(|&ch| tokens[ch] == t2) {
@@ -652,56 +842,96 @@ pub fn build_hybrid_tree(
         children[picked.parent].push(node);
         log_reach[node] = picked.score;
         is_suffix[node] = picked.is_suffix;
+        is_forced[node] = picked.is_forced;
+        node_gaad[node] = picked.gaad_state;
+        node_gate[node] = picked.gate;
 
         if node + 1 < max_nodes {
             if let Some(c_idx) = picked.cand_idx {
-                push_dflash_children(node, picked.depth, c_idx, picked.score, &mut frontier);
+                push_dflash_children(
+                    node,
+                    picked.depth,
+                    c_idx,
+                    picked.score,
+                    node_gaad[node].as_ref(),
+                    node_gate[node].as_ref(),
+                    &mut frontier,
+                );
             }
             if let Some((cont, next_i, lp_suf)) = picked.suf_tail {
                 if next_i < cont.len() && picked.depth + 1 < max_nodes as i32 {
                     let ntid = cont[next_i];
-                    let nscore = picked.score + lp_suf;
-                    let ntail = if next_i + 1 < cont.len() {
-                        Some((cont, next_i + 1, lp_suf))
+                    let (ng, ns, ok) = if let Some(ctx) = gaad_ctx {
+                        let g0 = node_gate[node].as_ref().unwrap_or(&ctx.gate);
+                        let (g1, s1, ok) = gaad_advance_opt(ctx, g0, node_gaad[node].as_ref(), ntid);
+                        (Some(g1), s1, ok)
                     } else {
-                        None
+                        (None, None, true)
                     };
-                    if let Some(existing) = frontier
-                        .iter_mut()
-                        .find(|f| f.parent == node && f.tid == ntid)
-                    {
-                        if existing.suf_tail.is_none() {
-                            existing.suf_tail = ntail;
+                    if ok {
+                        let nscore = picked.score + lp_suf;
+                        let ntail = if next_i + 1 < cont.len() {
+                            Some((cont, next_i + 1, lp_suf))
+                        } else {
+                            None
+                        };
+                        if let Some(existing) = frontier
+                            .iter_mut()
+                            .find(|f| f.parent == node && f.tid == ntid)
+                        {
+                            if picked.is_forced && nscore > existing.score {
+                                existing.score = nscore;
+                            }
+                            if existing.suf_tail.is_none() {
+                                existing.suf_tail = ntail;
+                            }
+                            existing.is_suffix = true;
+                            existing.is_forced |= picked.is_forced;
+                        } else {
+                            frontier.push(FrontierNode {
+                                score: nscore,
+                                parent: node,
+                                depth: picked.depth + 1,
+                                cand_idx: None,
+                                tid: ntid,
+                                suf_tail: ntail,
+                                is_suffix: true,
+                                is_forced: picked.is_forced,
+                                gaad_state: ns,
+                                gate: ng,
+                            });
                         }
-                        existing.is_suffix = true;
-                    } else {
-                        frontier.push(FrontierNode {
-                            score: nscore,
-                            parent: node,
-                            depth: picked.depth + 1,
-                            cand_idx: None,
-                            tid: ntid,
-                            suf_tail: ntail,
-                            is_suffix: true,
-                        });
                     }
                 }
-            } else if max_nodes > 16
-                && ((picked.depth == DFLASH_NUM_SLOTS as i32 && picked.score >= -2.8)
-                    || (node >= 12 && suf_queries < 6 && picked.score >= -1.0))
-            {
-                // Only extend/graft suffix at DFlash-2's depth-15 horizon (zero competition!)
-                // or on high-confidence nodes after core DFlash-2 trunk is already established!
-                suf_queries += 1;
-                try_graft_suffix(
-                    node,
-                    picked.depth,
-                    picked.score,
-                    &tokens,
-                    &parents,
-                    &mut frontier,
-                    &mut suffix_drafter,
-                );
+            } else {
+                // Inject deterministic GaaD forced JSON key/enum continuation from any schema node!
+                if node_gaad[node].is_some() && picked.score >= -2.4 {
+                    push_forced_gaad(
+                        node,
+                        picked.depth,
+                        picked.score,
+                        node_gaad[node].as_ref(),
+                        node_gate[node].as_ref(),
+                        &mut frontier,
+                    );
+                }
+                if max_nodes > 16
+                    && ((picked.depth == DFLASH_NUM_SLOTS as i32 && picked.score >= -2.8)
+                        || (node >= 12 && suf_queries < 6 && picked.score >= -1.0))
+                {
+                    suf_queries += 1;
+                    try_graft_suffix(
+                        node,
+                        picked.depth,
+                        picked.score,
+                        node_gaad[node].as_ref(),
+                        node_gate[node].as_ref(),
+                        &tokens,
+                        &parents,
+                        &mut frontier,
+                        &mut suffix_drafter,
+                    );
+                }
             }
         }
     }
@@ -713,21 +943,18 @@ pub fn build_hybrid_tree(
             Tree32Policy::Off => false,
             Tree32Policy::Always => true,
             Tree32Policy::Auto => {
-                // Calibrated expected accepted tokens/ms of Tree32 vs Tree16:
-                // Non-suffix DFlash-2 tail branches (nodes 16..31) have lower empirical hit rate
-                // (~0.28x nominal reach) than depth-16..31 suffix extensions (~0.85x), so only
-                // pay M=32 when deep suffix extensions or truly high-mass branches justify it!
                 let mut a16 = 1.0f64;
                 for u in 1..16 {
                     let r = log_reach[u].exp().clamp(0.0, 1.0);
-                    a16 += r * if is_suffix[u] { 0.88 } else { 0.80 };
+                    let mult = if is_forced[u] { 0.98 } else if is_suffix[u] { 0.88 } else { 0.80 };
+                    a16 += r * mult;
                 }
                 let mut gain32 = 0.0f64;
                 let mut deep_ext_nodes = 0usize;
                 let tail_discount = if greedy { 0.12 } else { 0.16 };
                 for u in 16..32 {
                     let is_deep_suf = depths[u] > DFLASH_NUM_SLOTS as i32 && is_suffix[u];
-                    if is_deep_suf {
+                    if is_deep_suf || is_forced[u] {
                         deep_ext_nodes += 1;
                     }
                     let r = if is_deep_suf {
@@ -735,7 +962,8 @@ pub fn build_hybrid_tree(
                     } else {
                         log_reach[u].exp().clamp(0.0, 1.0)
                     };
-                    gain32 += r * if is_suffix[u] { 0.85 } else { tail_discount };
+                    let mult = if is_forced[u] { 0.96 } else if is_suffix[u] { 0.85 } else { tail_discount };
+                    gain32 += r * mult;
                 }
                 let overhead = (cost.t32_us / cost.t16_us.max(1.0) - 1.0).max(0.08);
                 let req_margin = if deep_ext_nodes >= 3 { 1.0 } else { 1.40 };
@@ -750,7 +978,7 @@ pub fn build_hybrid_tree(
         let mut t16 = [0u32; 16];
         let mut p16 = [0u8; 16];
         let mut r16 = [f64::NEG_INFINITY; 16];
-        let mut c16: [Vec<usize>; 16] = std::array::from_fn(|_| Vec::new());
+        let mut c16: [SmallVec<[usize; 4]>; 16] = [const { SmallVec::new_const() }; 16];
         t16.copy_from_slice(&tokens[..16]);
         p16.copy_from_slice(&parents[..16]);
         r16.copy_from_slice(&log_reach[..16]);
@@ -774,7 +1002,8 @@ fn ranked_tree16(
     let mut parents = [0u8; DFLASH_BLOCK_SIZE];
     let mut depths = [0i32; DFLASH_BLOCK_SIZE];
     let mut masks = [0u16; DFLASH_BLOCK_SIZE];
-    let mut children: [Vec<usize>; DFLASH_BLOCK_SIZE] = std::array::from_fn(|_| Vec::new());
+    let mut children: [SmallVec<[usize; 4]>; DFLASH_BLOCK_SIZE] =
+        [const { SmallVec::new_const() }; DFLASH_BLOCK_SIZE];
 
     tokens[0] = anchor;
     parents[0] = 0;
@@ -931,22 +1160,38 @@ pub fn verify_ze_tree16(
     abs_pos: usize,
     params: &SampleParams,
     monotone: bool,
-) -> (Vec<usize>, Vec<u32>, u32) {
+    gaad_ctx: Option<&GaaDStepCtx<'_>>,
+) -> (SmallVec<[usize; 32]>, SmallVec<[u32; 32]>, u32) {
     let greedy = params.temperature <= 1e-5;
     if !monotone || greedy {
-        let mut path = Vec::with_capacity(DFLASH_BLOCK_SIZE);
-        let mut acc_toks = Vec::with_capacity(DFLASH_NUM_SLOTS);
+        let mut path = SmallVec::new();
+        let mut acc_toks = SmallVec::new();
         path.push(0usize);
         let mut cur = 0usize;
         let mut depth = 0usize;
+        let mut cur_gate = gaad_ctx.map(|c| c.gate.clone());
+        let mut cur_st = gaad_ctx.and_then(|c| c.rt.active.then(|| c.rt.state.clone()));
         loop {
-            let p_dist = target_dist(&v_out[cur], params.temperature, params.top_k, params.top_p);
+            let gaad_arg = gaad_ctx.and_then(|c| cur_st.as_ref().map(|s| (c.rt, s)));
+            let p_dist = target_dist_gaad(
+                &v_out[cur],
+                params.temperature,
+                params.top_k,
+                params.top_p,
+                gaad_arg,
+            );
             let z = if greedy {
                 p_dist[0].0
             } else {
                 exp_race_draw(&p_dist, params.seed, abs_pos + depth).0
             };
             if let Some(&next_node) = tree.children[cur].iter().find(|&&ch| tree.tokens[ch] == z) {
+                if let Some(ctx) = gaad_ctx {
+                    let g = cur_gate.as_ref().unwrap();
+                    let (ng, ns, _) = gaad_advance_opt(ctx, g, cur_st.as_ref(), z);
+                    cur_gate = Some(ng);
+                    cur_st = ns;
+                }
                 path.push(next_node);
                 acc_toks.push(z);
                 cur = next_node;
@@ -957,15 +1202,19 @@ pub fn verify_ze_tree16(
         }
     }
 
-    // Monotone Zero Entropy Speculation (MZE):
-    // Find longest certifiable path 0 -> ... -> u where every step v satisfies p(tok[v]) >= p(z_u),
-    // breaking ties by highest cumulative log target probability, then emit z_u as bonus token!
-    let mut p_dists: [Option<Vec<(u32, f32)>>; DFLASH_BLOCK_SIZE] = std::array::from_fn(|_| None);
     let mut z_draws: [(u32, f32); DFLASH_BLOCK_SIZE] = [(0, 0.0); DFLASH_BLOCK_SIZE];
     let mut cert_ok = [false; DFLASH_BLOCK_SIZE];
     let mut cert_logp = [f64::NEG_INFINITY; DFLASH_BLOCK_SIZE];
+    let mut node_gate: [Option<UserContentGate>; DFLASH_BLOCK_SIZE] = std::array::from_fn(|_| None);
+    let mut node_st: [Option<GaaDState>; DFLASH_BLOCK_SIZE] = std::array::from_fn(|_| None);
     cert_ok[0] = true;
     cert_logp[0] = 0.0;
+    if let Some(ctx) = gaad_ctx {
+        node_gate[0] = Some(ctx.gate.clone());
+        if ctx.rt.active {
+            node_st[0] = Some(ctx.rt.state.clone());
+        }
+    }
 
     let mut best_u = 0usize;
     let mut best_depth = 0i32;
@@ -976,7 +1225,8 @@ pub fn verify_ze_tree16(
             continue;
         }
         let d = tree.depths[u] as usize;
-        let pd = target_dist(&v_out[u], params.temperature, params.top_k, params.top_p);
+        let gaad_arg = gaad_ctx.and_then(|c| node_st[u].as_ref().map(|s| (c.rt, s)));
+        let pd = target_dist_gaad(&v_out[u], params.temperature, params.top_k, params.top_p, gaad_arg);
         let (zu, pzu) = exp_race_draw(&pd, params.seed, abs_pos + d);
         z_draws[u] = (zu, pzu);
 
@@ -991,17 +1241,27 @@ pub fn verify_ze_tree16(
         for &ch in &tree.children[u] {
             let ctok = tree.tokens[ch];
             let p_ch = pd.iter().find(|&&(id, _)| id == ctok).map(|x| x.1).unwrap_or(0.0);
-            // Monotone certificate: either exact target draw OR strictly/equally as likely under target!
             if ctok == zu || p_ch >= pzu - 1e-7 {
+                if let Some(ctx) = gaad_ctx {
+                    let (ng, ns, ok) = gaad_advance_opt(
+                        ctx,
+                        node_gate[u].as_ref().unwrap(),
+                        node_st[u].as_ref(),
+                        ctok,
+                    );
+                    if !ok {
+                        continue;
+                    }
+                    node_gate[ch] = Some(ng);
+                    node_st[ch] = ns;
+                }
                 cert_ok[ch] = true;
                 cert_logp[ch] = cert_logp[u] + (p_ch.max(1e-12) as f64).ln();
             }
         }
-        p_dists[u] = Some(pd);
     }
 
-    // Reconstruct path from root 0 -> best_u
-    let mut rev_path = Vec::with_capacity(DFLASH_BLOCK_SIZE);
+    let mut rev_path = SmallVec::<[usize; 32]>::new();
     let mut cur = best_u;
     loop {
         rev_path.push(cur);
@@ -1011,37 +1271,49 @@ pub fn verify_ze_tree16(
         cur = tree.parents[cur] as usize;
     }
     rev_path.reverse();
-    let acc_toks: Vec<u32> = rev_path[1..].iter().map(|&n| tree.tokens[n]).collect();
+    let acc_toks: SmallVec<[u32; 32]> = rev_path[1..].iter().map(|&n| tree.tokens[n]).collect();
     let bonus = z_draws[best_u].0;
     (rev_path, acc_toks, bonus)
 }
 
-/// Verify a 32-node `DraftTree32` against Target top-64 logits `v_out[32]` under:
-/// - `monotone = false`: **100% distributionally exact Zero Entropy Speculation (ZE)** at any `T >= 0`!
-/// - `monotone = true`: **Certifiable Monotone ZE (MZE)**!
-/// Returns `(accepted_node_indices_starting_with_0, accepted_draft_tokens, bonus_token)`.
 pub fn verify_ze_tree32(
     tree: &DraftTree32,
     v_out: &[Vec<(u32, f32)>],
     abs_pos: usize,
     params: &SampleParams,
     monotone: bool,
-) -> (Vec<usize>, Vec<u32>, u32) {
+    gaad_ctx: Option<&GaaDStepCtx<'_>>,
+) -> (SmallVec<[usize; 32]>, SmallVec<[u32; 32]>, u32) {
     let greedy = params.temperature <= 1e-5;
     if !monotone || greedy {
-        let mut path = Vec::with_capacity(32);
-        let mut acc_toks = Vec::with_capacity(31);
+        let mut path = SmallVec::new();
+        let mut acc_toks = SmallVec::new();
         path.push(0usize);
         let mut cur = 0usize;
         let mut depth = 0usize;
+        let mut cur_gate = gaad_ctx.map(|c| c.gate.clone());
+        let mut cur_st = gaad_ctx.and_then(|c| c.rt.active.then(|| c.rt.state.clone()));
         loop {
-            let p_dist = target_dist(&v_out[cur], params.temperature, params.top_k, params.top_p);
+            let gaad_arg = gaad_ctx.and_then(|c| cur_st.as_ref().map(|s| (c.rt, s)));
+            let p_dist = target_dist_gaad(
+                &v_out[cur],
+                params.temperature,
+                params.top_k,
+                params.top_p,
+                gaad_arg,
+            );
             let z = if greedy {
                 p_dist[0].0
             } else {
                 exp_race_draw(&p_dist, params.seed, abs_pos + depth).0
             };
             if let Some(&next_node) = tree.children[cur].iter().find(|&&ch| tree.tokens[ch] == z) {
+                if let Some(ctx) = gaad_ctx {
+                    let g = cur_gate.as_ref().unwrap();
+                    let (ng, ns, _) = gaad_advance_opt(ctx, g, cur_st.as_ref(), z);
+                    cur_gate = Some(ng);
+                    cur_st = ns;
+                }
                 path.push(next_node);
                 acc_toks.push(z);
                 cur = next_node;
@@ -1055,8 +1327,16 @@ pub fn verify_ze_tree32(
     let mut z_draws: [(u32, f32); 32] = [(0, 0.0); 32];
     let mut cert_ok = [false; 32];
     let mut cert_logp = [f64::NEG_INFINITY; 32];
+    let mut node_gate: [Option<UserContentGate>; 32] = std::array::from_fn(|_| None);
+    let mut node_st: [Option<GaaDState>; 32] = std::array::from_fn(|_| None);
     cert_ok[0] = true;
     cert_logp[0] = 0.0;
+    if let Some(ctx) = gaad_ctx {
+        node_gate[0] = Some(ctx.gate.clone());
+        if ctx.rt.active {
+            node_st[0] = Some(ctx.rt.state.clone());
+        }
+    }
 
     let mut best_u = 0usize;
     let mut best_depth = 0i32;
@@ -1067,7 +1347,8 @@ pub fn verify_ze_tree32(
             continue;
         }
         let d = tree.depths[u] as usize;
-        let pd = target_dist(&v_out[u], params.temperature, params.top_k, params.top_p);
+        let gaad_arg = gaad_ctx.and_then(|c| node_st[u].as_ref().map(|s| (c.rt, s)));
+        let pd = target_dist_gaad(&v_out[u], params.temperature, params.top_k, params.top_p, gaad_arg);
         let (zu, pzu) = exp_race_draw(&pd, params.seed, abs_pos + d);
         z_draws[u] = (zu, pzu);
 
@@ -1083,13 +1364,26 @@ pub fn verify_ze_tree32(
             let ctok = tree.tokens[ch];
             let p_ch = pd.iter().find(|&&(id, _)| id == ctok).map(|x| x.1).unwrap_or(0.0);
             if ctok == zu || p_ch >= pzu - 1e-7 {
+                if let Some(ctx) = gaad_ctx {
+                    let (ng, ns, ok) = gaad_advance_opt(
+                        ctx,
+                        node_gate[u].as_ref().unwrap(),
+                        node_st[u].as_ref(),
+                        ctok,
+                    );
+                    if !ok {
+                        continue;
+                    }
+                    node_gate[ch] = Some(ng);
+                    node_st[ch] = ns;
+                }
                 cert_ok[ch] = true;
                 cert_logp[ch] = cert_logp[u] + (p_ch.max(1e-12) as f64).ln();
             }
         }
     }
 
-    let mut rev_path = Vec::with_capacity(32);
+    let mut rev_path = SmallVec::<[usize; 32]>::new();
     let mut cur = best_u;
     loop {
         rev_path.push(cur);
@@ -1099,30 +1393,29 @@ pub fn verify_ze_tree32(
         cur = tree.parents[cur] as usize;
     }
     rev_path.reverse();
-    let acc_toks: Vec<u32> = rev_path[1..].iter().map(|&n| tree.tokens[n]).collect();
+    let acc_toks: SmallVec<[u32; 32]> = rev_path[1..].iter().map(|&n| tree.tokens[n]).collect();
     let bonus = z_draws[best_u].0;
     (rev_path, acc_toks, bonus)
 }
 
-/// Wave-5D: Verify an arbitrary-length linear draft (`draft_ids`, e.g. 31 tokens from `SuffixDrafterV5::draft_wide`)
-/// against Target top-64 logits `v_out[draft_ids.len() + 1]` under:
-/// - `monotone = false`: **100% distributionally exact Zero Entropy Speculation (ZE)** at any `T >= 0`!
-/// - `monotone = true`: **Certifiable Monotone ZE (MZE)** (`p(draft[j]) >= p(z_j)`)!
-/// Returns `(accepted_draft_tokens, bonus_token)`.
 pub fn verify_linear_ze(
     draft_ids: &[u32],
     v_out: &[Vec<(u32, f32)>],
     abs_pos: usize,
     params: &SampleParams,
     monotone: bool,
-) -> (Vec<u32>, u32) {
+    gaad_ctx: Option<&GaaDStepCtx<'_>>,
+) -> (SmallVec<[u32; 32]>, u32) {
     let n = draft_ids.len();
     debug_assert_eq!(v_out.len(), n + 1);
     let greedy = params.temperature <= 1e-5;
-    let mut acc_toks = Vec::with_capacity(n);
+    let mut acc_toks = SmallVec::new();
+    let mut cur_gate = gaad_ctx.map(|c| c.gate.clone());
+    let mut cur_st = gaad_ctx.and_then(|c| c.rt.active.then(|| c.rt.state.clone()));
 
     for j in 0..n {
-        let pd = target_dist(&v_out[j], params.temperature, params.top_k, params.top_p);
+        let gaad_arg = gaad_ctx.and_then(|c| cur_st.as_ref().map(|s| (c.rt, s)));
+        let pd = target_dist_gaad(&v_out[j], params.temperature, params.top_k, params.top_p, gaad_arg);
         let (zj, pzj) = if greedy {
             pd[0]
         } else {
@@ -1138,13 +1431,27 @@ pub fn verify_linear_ze(
             false
         };
         if ok {
+            if let Some(ctx) = gaad_ctx {
+                let (ng, ns, legal) = gaad_advance_opt(
+                    ctx,
+                    cur_gate.as_ref().unwrap(),
+                    cur_st.as_ref(),
+                    dt,
+                );
+                if !legal {
+                    return (acc_toks, zj);
+                }
+                cur_gate = Some(ng);
+                cur_st = ns;
+            }
             acc_toks.push(dt);
         } else {
             return (acc_toks, zj);
         }
     }
 
-    let pd_last = target_dist(&v_out[n], params.temperature, params.top_k, params.top_p);
+    let gaad_arg = gaad_ctx.and_then(|c| cur_st.as_ref().map(|s| (c.rt, s)));
+    let pd_last = target_dist_gaad(&v_out[n], params.temperature, params.top_k, params.top_p, gaad_arg);
     let bonus = if greedy {
         pd_last[0].0
     } else {
@@ -1252,19 +1559,19 @@ impl Default for SampleParams {
     }
 }
 
-/// Convert top-64 target logits into a normalized `(token_id, prob)` distribution.
-pub fn target_dist(top: &[(u32, f32)], temperature: f32, top_k: usize, top_p: f32) -> Vec<(u32, f32)> {
+/// Convert top-64 target logits into a normalized `(token_id, prob)` distribution (stack-allocated!).
+pub fn target_dist(top: &[(u32, f32)], temperature: f32, top_k: usize, top_p: f32) -> DistVec {
     if top.is_empty() {
-        return Vec::new();
+        return DistVec::new();
     }
     if temperature <= 1e-5 {
-        return vec![(top[0].0, 1.0)];
+        return smallvec![(top[0].0, 1.0)];
     }
     let k = top_k.clamp(1, top.len());
     let slice = &top[..k];
     let inv_t = 1.0 / temperature;
     let max_l = slice[0].1;
-    let mut probs: Vec<(u32, f32)> = slice
+    let mut probs: DistVec = slice
         .iter()
         .map(|&(id, l)| (id, ((l - max_l) * inv_t).exp()))
         .collect();

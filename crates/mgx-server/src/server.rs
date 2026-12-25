@@ -27,13 +27,14 @@ use crate::backend::{MgxEngine, DFLASH_BLOCK_SIZE, DFLASH_NUM_SLOTS, DFLASH_TOP_
 use rust_embed::RustEmbed;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokenizers::Tokenizer;
+use tokenizers::{DecodeOptions, EncodeOptions, Tokenizer};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::gaad::{GaaDRuntime, VocabBytes};
 use crate::sampling::{
     build_hybrid_tree, exp_race_draw, sample_from_dist, sample_residual, target_dist,
-    verify_linear_ze, verify_ze_tree16, verify_ze_tree32, HybridTree, SampleParams, SpecGovernor,
-    SpecMode, TreeCostTracker, XorShift64,
+    target_dist_gaad, verify_linear_ze, verify_ze_tree16, verify_ze_tree32, GaaDStepCtx,
+    HybridTree, SampleParams, SpecGovernor, SpecMode, TreeCostTracker, XorShift64,
 };
 use crate::suffix::{linear_draft_tree16, SuffixDrafterV5};
 
@@ -96,6 +97,7 @@ struct GenJob {
     max_tokens: usize,
     force_user_recipient: bool,
     tool_schemas: ToolParamSchemas,
+    response_format: Option<Value>,
     params: SampleParams,
     stop: Vec<String>,
     tx: mpsc::UnboundedSender<StreamEvent>,
@@ -125,6 +127,7 @@ fn req_id(prefix: &str) -> String {
 fn spawn_engine_worker(
     mut eng: MgxEngine,
     tok: Arc<Tokenizer>,
+    vocab: Arc<VocabBytes>,
     burst_edit: bool,
     spec_mode: SpecMode,
     stats: Arc<Mutex<LiveStats>>,
@@ -137,6 +140,7 @@ fn spawn_engine_worker(
             let res = run_single_job(
                 &mut eng,
                 &tok,
+                &vocab,
                 burst_edit,
                 spec_mode,
                 &mut cached_tokens,
@@ -158,7 +162,8 @@ fn spawn_engine_worker(
 #[allow(clippy::too_many_arguments)]
 fn run_single_job(
     eng: &mut MgxEngine,
-    tok: &Tokenizer,
+    tok: &Arc<Tokenizer>,
+    vocab: &Arc<VocabBytes>,
     burst_edit: bool,
     spec_mode: SpecMode,
     cached_tokens: &mut Vec<u32>,
@@ -273,11 +278,15 @@ fn run_single_job(
     }
 
     let mut rng = XorShift64::new(job.params.seed);
-    let p0 = target_dist(
+    let mut gaad = job.response_format.as_ref().and_then(|rf| {
+        GaaDRuntime::from_response_format(rf, tok.clone(), vocab.clone(), job.force_user_recipient)
+    });
+    let p0 = target_dist_gaad(
         &first[first.len() - 1],
         job.params.temperature,
         job.params.top_k,
         job.params.top_p,
+        gaad.as_ref().and_then(|g| g.active.then_some((g, &g.state))),
     );
     let mut anchor = if spec_mode != SpecMode::Linear && job.params.temperature > 1e-5 {
         exp_race_draw(&p0, job.params.seed, eng.pos).0
@@ -292,68 +301,91 @@ fn run_single_job(
     let mut n_steps = 0usize;
     let mut tool_call_count = 0usize;
     let mut finish_reason: &'static str = "length";
-    let mut decoder = tok.decode_stream(false);
+    let mut decoder = tok.decode_stream(Vec::new(), DecodeOptions::keep_specials());
 
-    let mut check_stop_and_emit = |tid: u32| -> bool {
-        let is_end = tid == TOK_EOS || tid == TOK_EOT;
-        let piece = if is_end {
-            String::new()
-        } else {
-            match decoder.step(tid) {
-                Ok(Some(text)) => text,
-                Ok(None) => return false,
-                Err(e) => {
-                    let _ = job.tx.send(StreamEvent::Error(e.to_string()));
-                    return true;
+    macro_rules! check_stop_and_emit {
+        ($tid:expr) => {{
+            let tid: u32 = $tid;
+            let is_end = tid == TOK_EOS || tid == TOK_EOT;
+            let mut should_stop = false;
+            let piece_opt = if is_end {
+                Some(String::new())
+            } else {
+                match decoder.step(&[tid]) {
+                    Ok(Some(text)) => Some(text),
+                    Ok(None) => None,
+                    Err(e) => {
+                        let _ = job.tx.send(StreamEvent::Error(e.to_string()));
+                        should_stop = true;
+                        None
+                    }
+                }
+            };
+            if let Some(piece) = piece_opt {
+                let d = parser.push(tid, &piece);
+                if let Some(ref mut g) = gaad {
+                    g.on_committed_token(tid, parser.in_user_content());
+                }
+                if !d.content.is_empty() {
+                    acc_content.push_str(&d.content);
+                }
+                if !d.reasoning.is_empty() || !d.content.is_empty() {
+                    if job
+                        .tx
+                        .send(StreamEvent::Delta {
+                            reasoning: d.reasoning,
+                            content: d.content,
+                        })
+                        .is_err()
+                    {
+                        finish_reason = "cancelled";
+                        should_stop = true;
+                    }
+                }
+                if !should_stop {
+                    for tc in d.tool_calls {
+                        let idx = tool_call_count;
+                        tool_call_count += 1;
+                        if job
+                            .tx
+                            .send(StreamEvent::ToolCall {
+                                index: idx,
+                                id: tc.id,
+                                name: tc.name,
+                                arguments: tc.arguments,
+                            })
+                            .is_err()
+                        {
+                            finish_reason = "cancelled";
+                            should_stop = true;
+                            break;
+                        }
+                    }
+                }
+                if !should_stop && is_end {
+                    finish_reason = if tool_call_count > 0 { "tool_calls" } else { "stop" };
+                    should_stop = true;
+                }
+                if !should_stop {
+                    for s in &job.stop {
+                        if !s.is_empty() && acc_content.ends_with(s) {
+                            finish_reason = if tool_call_count > 0 { "tool_calls" } else { "stop" };
+                            should_stop = true;
+                            break;
+                        }
+                    }
+                }
+            } else if !should_stop {
+                // Multi-byte UTF-8 partial token still advances byte-level GaaD state cleanly!
+                if let Some(ref mut g) = gaad {
+                    if parser.in_user_content() {
+                        g.on_committed_token(tid, true);
+                    }
                 }
             }
-        };
-        let d = parser.push(tid, &piece);
-        if !d.content.is_empty() {
-            acc_content.push_str(&d.content);
-        }
-        if !d.reasoning.is_empty() || !d.content.is_empty() {
-            if job
-                .tx
-                .send(StreamEvent::Delta {
-                    reasoning: d.reasoning,
-                    content: d.content,
-                })
-                .is_err()
-            {
-                finish_reason = "cancelled";
-                return true;
-            }
-        }
-        for tc in d.tool_calls {
-            let idx = tool_call_count;
-            tool_call_count += 1;
-            if job
-                .tx
-                .send(StreamEvent::ToolCall {
-                    index: idx,
-                    id: tc.id,
-                    name: tc.name,
-                    arguments: tc.arguments,
-                })
-                .is_err()
-            {
-                finish_reason = "cancelled";
-                return true;
-            }
-        }
-        if is_end {
-            finish_reason = if tool_call_count > 0 { "tool_calls" } else { "stop" };
-            return true;
-        }
-        for s in &job.stop {
-            if !s.is_empty() && acc_content.ends_with(s) {
-                finish_reason = if tool_call_count > 0 { "tool_calls" } else { "stop" };
-                return true;
-            }
-        }
-        false
-    };
+            should_stop
+        }};
+    }
 
     if let Ok(mut st) = stats.lock() {
         st.state = "decode";
@@ -365,18 +397,19 @@ fn run_single_job(
 
     if !eng.has_dflash2() {
         while completion_tokens < max_tok {
-            if check_stop_and_emit(anchor) {
+            if check_stop_and_emit!(anchor) {
                 break;
             }
             completion_tokens += 1;
             n_steps += 1;
             let step = eng.forward(&[anchor])?;
             cached_tokens.push(anchor);
-            let pd = target_dist(
+            let pd = target_dist_gaad(
                 &step[0],
                 job.params.temperature,
                 job.params.top_k,
                 job.params.top_p,
+                gaad.as_ref().and_then(|g| g.active.then_some((g, &g.state))),
             );
             anchor = sample_from_dist(&pd, rng.next_f32());
         }
@@ -385,15 +418,23 @@ fn run_single_job(
         let mut adaptive = (spec_mode == SpecMode::TreeZe && job.params.temperature > 1e-5)
             .then(crate::sampling::AdaptiveZe::new);
         let mut cost_tracker = TreeCostTracker::new(eng.is_nvfp4());
-        let mut stopped = check_stop_and_emit(anchor);
+        let mut stopped = check_stop_and_emit!(anchor);
         if !stopped {
             completion_tokens += 1;
         }
         while !stopped && completion_tokens < max_tok && eng.pos + DFLASH_BLOCK_SIZE < eng.max_ctx {
             let round = Instant::now();
+            let gaad_step = gaad.as_ref().map(|rt| GaaDStepCtx {
+                rt,
+                gate: parser.user_gate(),
+            });
+            let gaad_has_forced = gaad
+                .as_ref()
+                .is_some_and(|g| g.active && !g.forced_chain_from(&g.state).is_empty());
+
             // Wave-5D: Confidence-gated wide M=32 CUDA-graphed linear burst-edit verify!
-            // Uses BM=32 BN=64 single-weight-read Tensor Core GEMMs + exact ZE / MZE verification!
             if burst_edit
+                && !gaad_has_forced
                 && (job.params.temperature <= 1e-5 || spec_mode != SpecMode::Linear)
                 && eng.pos + 32 < eng.max_ctx
             {
@@ -409,6 +450,7 @@ fn run_single_job(
                         block_start,
                         &job.params,
                         spec_mode == SpecMode::TreeMze,
+                        gaad_step.as_ref(),
                     );
                     eng.commit_verified_dflash(block_start, acc_toks.len() + 1)?;
                     suffix_drafter.on_accept(acc_toks.len(), bonus_tok);
@@ -420,14 +462,14 @@ fn run_single_job(
                     n_steps += 1;
 
                     for &tok_id in &acc_toks {
-                        if completion_tokens >= max_tok || check_stop_and_emit(tok_id) {
+                        if completion_tokens >= max_tok || check_stop_and_emit!(tok_id) {
                             stopped = true;
                             break;
                         }
                         completion_tokens += 1;
                     }
                     if !stopped && completion_tokens < max_tok {
-                        if check_stop_and_emit(bonus_tok) {
+                        if check_stop_and_emit!(bonus_tok) {
                             stopped = true;
                         } else {
                             completion_tokens += 1;
@@ -438,14 +480,15 @@ fn run_single_job(
                 }
             }
 
-            // Wave-4 SuffixDrafterV5 (Raw SAM + JSON/Diff Shadow SAM + Cursor Lock-On):
-            // Works at BOTH T=0 AND T=1.0 when verified via exact ZE / MZE tree verification!
             let mut used_suffix = false;
             let mut draft_ids = [0u32; DFLASH_NUM_SLOTS];
             let mut cand_ids = [[0u32; DFLASH_TOP_K]; DFLASH_NUM_SLOTS];
             let mut q_probs = [[0.0f32; DFLASH_TOP_K]; DFLASH_NUM_SLOTS];
 
-            if burst_edit && (job.params.temperature <= 1e-5 || spec_mode != SpecMode::Linear) {
+            if burst_edit
+                && !gaad_has_forced
+                && (job.params.temperature <= 1e-5 || spec_mode != SpecMode::Linear)
+            {
                 if let Some(m) = suffix_drafter.draft_high_conf(cached_tokens, anchor) {
                     draft_ids = m;
                     used_suffix = true;
@@ -453,6 +496,7 @@ fn run_single_job(
             }
 
             if !used_suffix
+                && !gaad_has_forced
                 && !adaptive
                     .as_ref()
                     .map_or_else(|| gov.should_draft(), |policy| policy.should_draft())
@@ -461,11 +505,12 @@ fn run_single_job(
                 let step = eng.forward(&[anchor])?;
                 eng.commit_dflash_context(1, block_start)?;
                 cached_tokens.push(anchor);
-                let pd = target_dist(
+                let pd = target_dist_gaad(
                     &step[0],
                     job.params.temperature,
                     job.params.top_k,
                     job.params.top_p,
+                    gaad.as_ref().and_then(|g| g.active.then_some((g, &g.state))),
                 );
                 let next_tok = if spec_mode != SpecMode::Linear && job.params.temperature > 1e-5 {
                     exp_race_draw(&pd, job.params.seed, block_start).0
@@ -476,7 +521,7 @@ fn run_single_job(
                 if let Some(policy) = &mut adaptive {
                     policy.observe_single(round.elapsed().as_micros() as f64);
                 }
-                if check_stop_and_emit(next_tok) {
+                if check_stop_and_emit!(next_tok) {
                     stopped = true;
                 } else {
                     completion_tokens += 1;
@@ -524,6 +569,7 @@ fn run_single_job(
                         dr,
                         cached_tokens,
                         sd_arg,
+                        gaad_step.as_ref(),
                         block_start,
                         job.params.temperature,
                         job.params.seed,
@@ -541,6 +587,7 @@ fn run_single_job(
                             block_start,
                             &job.params,
                             spec_mode == SpecMode::TreeMze,
+                            gaad_step.as_ref(),
                         );
                         (p, a, b, false)
                     }
@@ -552,6 +599,7 @@ fn run_single_job(
                             block_start,
                             &job.params,
                             spec_mode == SpecMode::TreeMze,
+                            gaad_step.as_ref(),
                         );
                         (p, a, b, true)
                     }
@@ -574,14 +622,14 @@ fn run_single_job(
                 n_steps += 1;
 
                 for &tok_id in &acc_toks {
-                    if completion_tokens >= max_tok || check_stop_and_emit(tok_id) {
+                    if completion_tokens >= max_tok || check_stop_and_emit!(tok_id) {
                         stopped = true;
                         break;
                     }
                     completion_tokens += 1;
                 }
                 if !stopped && completion_tokens < max_tok {
-                    if check_stop_and_emit(bonus_tok) {
+                    if check_stop_and_emit!(bonus_tok) {
                         stopped = true;
                     } else {
                         completion_tokens += 1;
@@ -651,14 +699,14 @@ fn run_single_job(
             n_steps += 1;
 
             for j in 0..n_acc {
-                if completion_tokens >= max_tok || check_stop_and_emit(draft_ids[j]) {
+                if completion_tokens >= max_tok || check_stop_and_emit!(draft_ids[j]) {
                     stopped = true;
                     break;
                 }
                 completion_tokens += 1;
             }
             if !stopped && completion_tokens < max_tok {
-                if check_stop_and_emit(bonus_tok) {
+                if check_stop_and_emit!(bonus_tok) {
                     stopped = true;
                 } else {
                     completion_tokens += 1;
@@ -976,6 +1024,8 @@ struct ChatReq {
     chat_template_kwargs: Option<Value>,
     #[serde(default)]
     tools: Option<Vec<Value>>,
+    #[serde(default)]
+    response_format: Option<Value>,
 }
 
 async fn health() -> Response {
@@ -1149,8 +1199,8 @@ async fn chat_completions(
 
     let rendered =
         render_chat_prompt_with_tools(&msgs, tools_slice, effort, force_user_recipient);
-    let prompt_ids: Vec<u32> = match st.tok.encode(rendered, false) {
-        Ok(enc) => enc.get_ids().to_vec(),
+    let prompt_ids: Vec<u32> = match st.tok.encode(rendered.as_str(), &EncodeOptions::no_specials()).wait() {
+        Ok(encs) => encs[0].ids().to_vec(),
         Err(e) => {
             return (
                 StatusCode::BAD_REQUEST,
@@ -1182,6 +1232,7 @@ async fn chat_completions(
             max_tokens,
             force_user_recipient,
             tool_schemas,
+            response_format: req.response_format,
             params,
             stop,
             tx: ev_tx,
@@ -1474,8 +1525,8 @@ async fn anthropic_messages(
         _ => st.cfg.default_no_think,
     };
     let rendered = render_chat_prompt(&msgs, st.cfg.default_effort, no_think);
-    let prompt_ids: Vec<u32> = match st.tok.encode(rendered, false) {
-        Ok(enc) => enc.get_ids().to_vec(),
+    let prompt_ids: Vec<u32> = match st.tok.encode(rendered.as_str(), &EncodeOptions::no_specials()).wait() {
+        Ok(encs) => encs[0].ids().to_vec(),
         Err(e) => {
             return (
                 StatusCode::BAD_REQUEST,
@@ -1504,6 +1555,7 @@ async fn anthropic_messages(
             max_tokens,
             force_user_recipient: no_think,
             tool_schemas: ToolParamSchemas::new(),
+            response_format: None,
             params,
             stop,
             tx: ev_tx,
@@ -1659,11 +1711,19 @@ async fn anthropic_messages(
 
 pub async fn serve(cfg: ServeConfig, eng: MgxEngine, tok: Tokenizer) -> Result<()> {
     let tok = Arc::new(tok);
+    let vocab = Arc::new(VocabBytes::from_tokenizer(&tok));
     let stats = Arc::new(Mutex::new(LiveStats {
         state: "idle",
         ..Default::default()
     }));
-    let job_tx = spawn_engine_worker(eng, tok.clone(), cfg.burst_edit, cfg.spec_mode, stats.clone());
+    let job_tx = spawn_engine_worker(
+        eng,
+        tok.clone(),
+        vocab,
+        cfg.burst_edit,
+        cfg.spec_mode,
+        stats.clone(),
+    );
     let addr: SocketAddr = format!("{}:{}", cfg.host, cfg.port).parse()?;
     let st = Arc::new(AppState {
         cfg,
