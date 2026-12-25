@@ -1121,18 +1121,49 @@ impl GaaDRuntime {
         if let Some(&first) = chain.first() {
             return first;
         }
-        // Fallback single-char tokens for open choices (array close / string close / 0 / true)
-        for &cand in &[b"}" as &[u8], b"]", b"\"", b"0", b"true", b"null", b","] {
-            let mut sim = st.clone();
-            if cand.iter().all(|&b| sim.advance_byte(&self.schema, b)) {
-                if let Ok(s) = std::str::from_utf8(cand) {
-                    if let Ok(encs) = self.tok.encode(s, &EncodeOptions::no_specials()).wait() {
-                        if let Some(&tid) = encs.first().and_then(|e| e.ids().first()) {
-                            if self.try_advance_from(st, tid).is_some() {
+        let encode_first_valid = |bytes: &[u8]| -> Option<u32> {
+            let s = std::str::from_utf8(bytes).ok()?;
+            let encs = self.tok.encode(s, &EncodeOptions::no_specials()).wait().ok()?;
+            let &tid = encs.first()?.ids().first()?;
+            self.try_advance_from(st, tid).is_some().then_some(tid)
+        };
+        let mut norm = st.clone();
+        norm.normalize(&self.schema);
+        match norm.stack.last() {
+            Some(Frame::Literal { bytes, pos }) if *pos < bytes.len() => {
+                if let Some(tid) = encode_first_valid(&bytes[*pos..]) {
+                    return tid;
+                }
+                if let Some(tid) = encode_first_valid(&bytes[*pos..*pos + 1]) {
+                    return tid;
+                }
+            }
+            Some(Frame::EnumString { schema_id, prefix }) => {
+                if let SchemaNode::EnumString { values } = &self.schema.nodes[*schema_id] {
+                    for val in values {
+                        if val.starts_with(prefix) {
+                            let rem = &val[prefix.len()..];
+                            let mut with_quote = Vec::with_capacity(rem.len() + 1);
+                            with_quote.extend_from_slice(rem);
+                            with_quote.push(b'"');
+                            if let Some(tid) = encode_first_valid(&with_quote)
+                                .or_else(|| (!rem.is_empty()).then(|| encode_first_valid(rem)).flatten())
+                                .or_else(|| (!rem.is_empty()).then(|| encode_first_valid(&rem[..1])).flatten())
+                            {
                                 return tid;
                             }
                         }
                     }
+                }
+            }
+            _ => {}
+        }
+        // Fallback single-char tokens for open choices (array close / string close / 0 / true)
+        for &cand in &[b"{" as &[u8], b"[", b"}", b"]", b"\"", b"0", b"true", b"null", b","] {
+            let mut sim = st.clone();
+            if cand.iter().all(|&b| sim.advance_byte(&self.schema, b)) {
+                if let Some(tid) = encode_first_valid(cand) {
+                    return tid;
                 }
             }
         }
