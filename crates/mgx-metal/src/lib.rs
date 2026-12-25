@@ -1188,6 +1188,16 @@ impl MgxEngine {
         self.forward_chunk_impl(tokens, &[], true, false, None, None)
     }
 
+    pub fn draft_block_chained(
+        &mut self,
+        _anchor_2: u32,
+        _block_start: usize,
+        _temperature: f32,
+        _uniforms: &[f32; DFLASH_NUM_SLOTS],
+    ) -> Result<DraftBlockResult> {
+        bail!("chained DFlash-2 unsupported on Metal backend")
+    }
+
     pub fn draft_block(
         &mut self,
         anchor_id: u32,

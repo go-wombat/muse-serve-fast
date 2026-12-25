@@ -22,6 +22,7 @@ use crate::sampling::DraftTree16;
 const SHADOW_SENTINEL: u32 = u32::MAX;
 const SHADOW_MAX_PROMPT_TOKENS: usize = 32768;
 const GEN_SAM_MAX_TOKENS: usize = 16384;
+const REJ_SAM_MAX_TOKENS: usize = 2048;
 
 #[derive(Default, Clone)]
 struct SamState {
@@ -257,6 +258,7 @@ pub struct SuffixDrafterV5 {
     shadow_built_for: usize,
     gen_sam: SuffixAutomaton,
     gen_indexed_to: usize,
+    rej_sam: SuffixAutomaton,
     cursor: Option<DraftCursor>,
 }
 
@@ -271,6 +273,7 @@ impl SuffixDrafterV5 {
             shadow_built_for: 0,
             gen_sam: SuffixAutomaton::default(),
             gen_indexed_to: 0,
+            rej_sam: SuffixAutomaton::default(),
             cursor: None,
         }
     }
@@ -283,7 +286,30 @@ impl SuffixDrafterV5 {
         }
         self.gen_sam.clear();
         self.gen_indexed_to = prompt_len;
+        self.rej_sam.clear();
         self.cursor = None;
+    }
+
+    /// DFlow-style rejected-branch n-gram cache: remembers rejected speculative continuations
+    /// (never used to bypass DFlash-2, ONLY queried by `query_continuation` for zero-cost tree grafting!).
+    pub fn observe_rejected(&mut self, prefix_tail: &[u32], rej_seq: &[u32]) {
+        if rej_seq.len() < 3 {
+            return;
+        }
+        let p_take = prefix_tail.len().min(6);
+        let p_slice = &prefix_tail[prefix_tail.len() - p_take..];
+        if self.rej_sam.tokens.len() + p_take + rej_seq.len() + 2 > REJ_SAM_MAX_TOKENS {
+            self.rej_sam.clear();
+        }
+        if !self.rej_sam.tokens.is_empty() {
+            self.rej_sam.push_token(SHADOW_SENTINEL);
+        }
+        for &t in p_slice {
+            self.rej_sam.push_token(t);
+        }
+        for &t in rej_seq {
+            self.rej_sam.push_token(t);
+        }
     }
 
     pub fn on_accept(&mut self, n_acc: usize, bonus_token: u32) {
@@ -389,6 +415,21 @@ impl SuffixDrafterV5 {
         consider(&mut best, &self.raw_sam, false);
         consider(&mut best, &self.gen_sam, true);
         consider(&mut best, &self.shadow_sam, false);
+        if !self.rej_sam.states.is_empty() {
+            let rej_min = min_match.max(4);
+            if let Some((mlen, cont_pos)) = self.rej_sam.query_longest_chain(history, extra, rej_min, true) {
+                let out = self.rej_sam.emit_from(cont_pos, max_len);
+                if out.len() >= 2 {
+                    let take = match best.as_ref() {
+                        None => true,
+                        Some((bm, bv)) => mlen > *bm || (mlen == *bm && out.len() > bv.len()),
+                    };
+                    if take {
+                        best = Some((mlen, out));
+                    }
+                }
+            }
+        }
         best
     }
 

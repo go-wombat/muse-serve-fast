@@ -4,7 +4,7 @@
 use crate::backend::{DraftBlockResult, DFLASH_BLOCK_SIZE, DFLASH_NUM_SLOTS, DFLASH_TOP_K};
 use crate::gaad::{GaaDRuntime, GaaDState};
 use crate::suffix::SuffixDrafterV5;
-use mgx_core::chat::{UserContentGate, TOK_EOM, TOK_MESSAGE, TOK_START};
+use mgx_core::chat::{UserContentGate, TOK_EOM, TOK_EOS, TOK_EOT, TOK_MESSAGE, TOK_START};
 use smallvec::{smallvec, SmallVec};
 
 /// Stack-resident top-K target probability distribution (ZERO heap allocation on every step!).
@@ -163,7 +163,7 @@ pub struct TreeCostTracker {
 impl TreeCostTracker {
     pub fn new(is_nvfp4: bool) -> Self {
         let (t16, t32) = if is_nvfp4 {
-            (27_400.0, 30_800.0)
+            (27_100.0, 30_600.0)
         } else {
             (25_200.0, 30_800.0)
         };
@@ -461,6 +461,7 @@ struct FrontierNode {
     parent: usize,
     depth: i32,
     cand_idx: Option<usize>,
+    block_idx: u8,
     tid: u32,
     suf_tail: Option<(SmallVec<[u32; 32]>, usize, f64)>,
     is_suffix: bool,
@@ -469,9 +470,190 @@ struct FrontierNode {
     gate: Option<UserContentGate>,
 }
 
-/// Wave-7 Unified Hybrid DFlash-2 + Suffix-Grafted + GaaD JSON-Schema Co-Drafter + DICE Pruning!
-/// - Expands DFlash-2's `[15, 16, 16]` lattice jointly with `SuffixDrafterV5` AND `GaaDRuntime`
-///   (out-degree-1 forced JSON key/enum chains, strictly AFTER thinking finishes!).
+/// Read `MGX_CHAIN_THRESH` env var (minimum true Block-1 `prod(q)` to trigger 2-step chained DFlash-2
+/// inside Verify-32!). Defaults to `0.70` for exact `TreeZe` (+11.1 tok/s, +0.48 AL proven on box2)
+/// and `1.0` (off) for `TreeMze` (where AL=10.43 already exceeds chained break-even).
+pub fn chain_thresh_for_mode(spec_mode: SpecMode) -> f64 {
+    let default_val = match spec_mode {
+        SpecMode::TreeZe => 0.70,
+        _ => 1.0,
+    };
+    match std::env::var("MGX_CHAIN_THRESH") {
+        Ok(s) => {
+            let t = s.trim().to_ascii_lowercase();
+            if t == "off" || t == "false" || t == "none" {
+                1.0
+            } else {
+                t.parse::<f64>().unwrap_or(default_val).clamp(0.0, 1.0)
+            }
+        }
+        Err(_) => default_val,
+    }
+}
+
+/// Fast (< 1 us) primary-trunk peek on Block-1's `[15, 16, 16]` lattice to decide whether to trigger
+/// 2-step chained DFlash-2 (depth 15 -> 30). Returns `(leaf15_tok, cum_log_reach, cum_log_q, trunk_tokens[16])`
+/// when all 15 steps succeed and do not hit EOS/EOT.
+#[allow(clippy::too_many_arguments)]
+pub fn peek_block1_leaf15(
+    anchor: u32,
+    dr: &DraftBlockResult,
+    gaad_ctx: Option<&GaaDStepCtx<'_>>,
+    abs_pos: usize,
+    temperature: f32,
+    seed: u64,
+    ranking: (f64, f64, f64),
+) -> Option<(u32, f64, f64, [u32; DFLASH_BLOCK_SIZE])> {
+    let greedy = temperature <= 1e-5;
+    let (beta, power, mix) = ranking;
+    let temp_eff = if greedy { 1.0f64 } else { temperature as f64 };
+    let inv_t = 1.0 / temp_eff;
+
+    let mut trunk = [0u32; DFLASH_BLOCK_SIZE];
+    trunk[0] = anchor;
+    let mut cur_gate = gaad_ctx.map(|c| c.gate.clone());
+    let mut cur_gaad = gaad_ctx.and_then(|c| c.rt.active.then(|| c.rt.state.clone()));
+    let mut prev_c = 0usize;
+    let mut cum_log_reach = 0.0f64;
+    let mut cum_log_q = 0.0f64;
+
+    for e in 0..DFLASH_NUM_SLOTS {
+        let p = if e == 0 { 0 } else { prev_c };
+        let row = &dr.scores[e][p];
+        let mut allowed = [true; DFLASH_TOP_K];
+        let mut next_states: [Option<GaaDState>; DFLASH_TOP_K] = std::array::from_fn(|_| None);
+        let mut next_gates: [Option<UserContentGate>; DFLASH_TOP_K] = std::array::from_fn(|_| None);
+        if let Some(ctx) = gaad_ctx {
+            let g0 = cur_gate.as_ref().unwrap_or(&ctx.gate);
+            for c in 0..DFLASH_TOP_K {
+                let (ng, ns, ok) = gaad_advance_opt(ctx, g0, cur_gaad.as_ref(), dr.cand_ids[e][c]);
+                allowed[c] = ok;
+                next_states[c] = ns;
+                next_gates[c] = Some(ng);
+            }
+        }
+        let mut mx = f64::NEG_INFINITY;
+        for c in 0..DFLASH_TOP_K {
+            if allowed[c] {
+                let v = (row[c] as f64) * inv_t;
+                if v > mx {
+                    mx = v;
+                }
+            }
+        }
+        if !mx.is_finite() {
+            return None;
+        }
+        let mut q = [0.0f64; DFLASH_TOP_K];
+        let mut qsum = 0.0f64;
+        for c in 0..DFLASH_TOP_K {
+            if allowed[c] {
+                let v = ((row[c] as f64) * inv_t - mx).exp();
+                q[c] = v;
+                qsum += v;
+            }
+        }
+        let inv_qsum = 1.0 / qsum.max(1e-12);
+        for c in 0..DFLASH_TOP_K {
+            q[c] *= inv_qsum;
+        }
+
+        let mut best_c = None;
+        let mut best_lw = f64::NEG_INFINITY;
+        if !greedy {
+            let mut log_w = [f64::NEG_INFINITY; DFLASH_TOP_K];
+            let mut wmax = f64::NEG_INFINITY;
+            for c in 0..DFLASH_TOP_K {
+                if q[c] > 1e-7 {
+                    let u_val = exp_race_u(seed, abs_pos + e, dr.cand_ids[e][c]);
+                    let lw = if power == 1.0 {
+                        (beta / q[c]) * u_val.ln()
+                    } else {
+                        -beta * (-u_val.ln() / q[c]).powf(power)
+                    };
+                    log_w[c] = lw;
+                    if lw > wmax {
+                        wmax = lw;
+                    }
+                }
+            }
+            let mut wsum = 0.0f64;
+            for c in 0..DFLASH_TOP_K {
+                if log_w[c].is_finite() {
+                    wsum += (log_w[c] - wmax).exp();
+                }
+            }
+            let lse = wmax + wsum.max(1e-30).ln();
+            for c in 0..DFLASH_TOP_K {
+                if log_w[c].is_finite() {
+                    let mut lw = log_w[c] - lse;
+                    if mix > 0.0 {
+                        lw = lw * (1.0 - mix) + q[c].ln() * mix;
+                    }
+                    if lw > best_lw {
+                        best_lw = lw;
+                        best_c = Some(c);
+                    }
+                }
+            }
+        } else {
+            for c in 0..DFLASH_TOP_K {
+                if q[c] > 1e-9 {
+                    let lw = q[c].ln();
+                    if lw > best_lw {
+                        best_lw = lw;
+                        best_c = Some(c);
+                    }
+                }
+            }
+        }
+        let bc = best_c?;
+        let tid = dr.cand_ids[e][bc];
+        if tid == TOK_EOS || tid == TOK_EOT {
+            return None;
+        }
+        trunk[e + 1] = tid;
+        cum_log_reach += best_lw;
+        cum_log_q += q[bc].max(1e-12).ln();
+        prev_c = bc;
+        cur_gaad = next_states[bc].take();
+        cur_gate = next_gates[bc].take();
+    }
+    Some((trunk[DFLASH_NUM_SLOTS], cum_log_reach, cum_log_q, trunk))
+}
+
+/// Extract the longest rejected continuation descending from the last accepted node
+/// (for DFlow-style `SuffixDrafterV5::observe_rejected` n-gram caching).
+pub fn collect_rejected_branch(
+    tokens: &[u32],
+    children: &[SmallVec<[usize; 4]>],
+    acc_path: &[usize],
+) -> SmallVec<[u32; 32]> {
+    let mut best = SmallVec::new();
+    let Some(&last_u) = acc_path.last() else {
+        return best;
+    };
+    for &first_rej in &children[last_u] {
+        let mut cur = first_rej;
+        let mut seq = SmallVec::<[u32; 32]>::new();
+        while seq.len() < 31 {
+            seq.push(tokens[cur]);
+            if let Some(&nx) = children[cur].first() {
+                cur = nx;
+            } else {
+                break;
+            }
+        }
+        if seq.len() > best.len() {
+            best = seq;
+        }
+    }
+    best
+}
+
+/// Wave-7 Unified Hybrid DFlash-2 + 2-Step Chained DFlash-2 + Suffix-Grafted + GaaD Co-Drafter + DICE Pruning!
+/// - Expands DFlash-2's `[15, 16, 16]` lattice (and optional Block-2 `[15, 16, 16]` chained lattice at depth 15!)
+///   jointly with `SuffixDrafterV5` AND `GaaDRuntime` (out-degree-1 forced JSON key/enum chains).
 /// - Applies DICE draw-informed branch pruning (`arXiv:2611.27891`) + grammar-illegal candidate
 ///   pruning BEFORE normalizing DFlash-2 probabilities so tree budget stays 100% on valid branches.
 /// - Dynamically picks `DraftTree32` vs `DraftTree16` using empirical `TreeCostTracker`.
@@ -480,6 +662,7 @@ struct FrontierNode {
 pub fn build_hybrid_tree(
     anchor: u32,
     dr: &DraftBlockResult,
+    dr2_opt: Option<(u32, &DraftBlockResult)>,
     history: &[u32],
     mut suffix_drafter: Option<&mut SuffixDrafterV5>,
     gaad_ctx: Option<&GaaDStepCtx<'_>>,
@@ -566,6 +749,7 @@ pub fn build_hybrid_tree(
                 parent: u,
                 depth: u_depth + 1,
                 cand_idx: None,
+                block_idx: 0,
                 tid: ntid,
                 suf_tail: tail,
                 is_suffix: true,
@@ -576,19 +760,25 @@ pub fn build_hybrid_tree(
         }
     };
 
-    let push_dflash_children = |u: usize,
+    let push_dflash_children = |dr_ref: &DraftBlockResult,
+                                block_idx: u8,
+                                u: usize,
                                 depth: i32,
                                 c_u: usize,
                                 u_log_reach: f64,
                                 u_gaad: Option<&GaaDState>,
                                 u_gate: Option<&UserContentGate>,
                                 frontier: &mut Vec<FrontierNode>| {
-        let e = depth as usize;
-        if e >= DFLASH_NUM_SLOTS {
+        let e = if block_idx == 0 {
+            depth as usize
+        } else {
+            (depth as usize).saturating_sub(DFLASH_NUM_SLOTS)
+        };
+        if e >= DFLASH_NUM_SLOTS || depth + 1 >= max_nodes as i32 {
             return;
         }
         let p = if e == 0 { 0 } else { c_u };
-        let row = &dr.scores[e][p];
+        let row = &dr_ref.scores[e][p];
         let temp_eff = if greedy { 1.0f64 } else { temperature as f64 };
         let inv_t = 1.0 / temp_eff;
         let mut allowed = [true; DFLASH_TOP_K];
@@ -597,7 +787,7 @@ pub fn build_hybrid_tree(
         if let Some(ctx) = gaad_ctx {
             let g0 = u_gate.unwrap_or(&ctx.gate);
             for c in 0..DFLASH_TOP_K {
-                let (ng, ns, ok) = gaad_advance_opt(ctx, g0, u_gaad, dr.cand_ids[e][c]);
+                let (ng, ns, ok) = gaad_advance_opt(ctx, g0, u_gaad, dr_ref.cand_ids[e][c]);
                 allowed[c] = ok;
                 next_states[c] = ns;
                 next_gates[c] = Some(ng);
@@ -637,7 +827,7 @@ pub fn build_hybrid_tree(
             let mut wmax = f64::NEG_INFINITY;
             for c in 0..DFLASH_TOP_K {
                 if q[c] > 1e-7 {
-                    let u_val = exp_race_u(seed, abs_pos + e, dr.cand_ids[e][c]);
+                    let u_val = exp_race_u(seed, abs_pos + depth as usize, dr_ref.cand_ids[e][c]);
                     let lw = if power == 1.0 {
                         (beta / q[c]) * u_val.ln()
                     } else {
@@ -693,7 +883,8 @@ pub fn build_hybrid_tree(
                     parent: u,
                     depth: depth + 1,
                     cand_idx: Some(c),
-                    tid: dr.cand_ids[e][c],
+                    block_idx,
+                    tid: dr_ref.cand_ids[e][c],
                     suf_tail: None,
                     is_suffix: false,
                     is_forced: false,
@@ -784,6 +975,7 @@ pub fn build_hybrid_tree(
                     parent: u,
                     depth: u_depth + 1,
                     cand_idx: None,
+                    block_idx: 0,
                     tid: next_tid,
                     suf_tail: tail,
                     is_suffix: true,
@@ -795,7 +987,7 @@ pub fn build_hybrid_tree(
         }
     };
 
-    push_dflash_children(0, 0, 0, 0.0, node_gaad[0].as_ref(), node_gate[0].as_ref(), &mut frontier);
+    push_dflash_children(dr, 0, 0, 0, 0, 0.0, node_gaad[0].as_ref(), node_gate[0].as_ref(), &mut frontier);
     push_forced_gaad(0, 0, 0.0, node_gaad[0].as_ref(), node_gate[0].as_ref(), &mut frontier);
 
     let mut suf_queries = 0usize;
@@ -848,15 +1040,49 @@ pub fn build_hybrid_tree(
 
         if node + 1 < max_nodes {
             if let Some(c_idx) = picked.cand_idx {
-                push_dflash_children(
-                    node,
-                    picked.depth,
-                    c_idx,
-                    picked.score,
-                    node_gaad[node].as_ref(),
-                    node_gate[node].as_ref(),
-                    &mut frontier,
-                );
+                if picked.block_idx == 0 {
+                    if picked.depth < DFLASH_NUM_SLOTS as i32 {
+                        push_dflash_children(
+                            dr,
+                            0,
+                            node,
+                            picked.depth,
+                            c_idx,
+                            picked.score,
+                            node_gaad[node].as_ref(),
+                            node_gate[node].as_ref(),
+                            &mut frontier,
+                        );
+                    } else if picked.depth == DFLASH_NUM_SLOTS as i32 {
+                        if let Some((c_tok, dr2)) = dr2_opt {
+                            if picked.tid == c_tok {
+                                push_dflash_children(
+                                    dr2,
+                                    1,
+                                    node,
+                                    picked.depth,
+                                    0,
+                                    picked.score,
+                                    node_gaad[node].as_ref(),
+                                    node_gate[node].as_ref(),
+                                    &mut frontier,
+                                );
+                            }
+                        }
+                    }
+                } else if let Some((_, dr2)) = dr2_opt {
+                    push_dflash_children(
+                        dr2,
+                        1,
+                        node,
+                        picked.depth,
+                        c_idx,
+                        picked.score,
+                        node_gaad[node].as_ref(),
+                        node_gate[node].as_ref(),
+                        &mut frontier,
+                    );
+                }
             }
             if let Some((cont, next_i, lp_suf)) = picked.suf_tail {
                 if next_i < cont.len() && picked.depth + 1 < max_nodes as i32 {
@@ -893,6 +1119,7 @@ pub fn build_hybrid_tree(
                                 parent: node,
                                 depth: picked.depth + 1,
                                 cand_idx: None,
+                                block_idx: 0,
                                 tid: ntid,
                                 suf_tail: ntail,
                                 is_suffix: true,
@@ -938,6 +1165,8 @@ pub fn build_hybrid_tree(
 
     let choose_32 = if !can_use_32 || max_nodes < 32 {
         false
+    } else if dr2_opt.is_some() {
+        true
     } else {
         match cost.policy {
             Tree32Policy::Off => false,
@@ -978,8 +1207,15 @@ pub fn build_hybrid_tree(
                     };
                     gain32 += r * mult;
                 }
+                static TREE32_MARGIN: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+                let base_margin = *TREE32_MARGIN.get_or_init(|| {
+                    std::env::var("MGX_TREE32_MARGIN")
+                        .ok()
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .unwrap_or(1.40)
+                });
                 let overhead = (cost.t32_us / cost.t16_us.max(1.0) - 1.0).max(0.08);
-                let req_margin = if deep_ext_nodes >= 3 { 1.0 } else { 1.40 };
+                let req_margin = if deep_ext_nodes >= 3 { 1.0 } else { base_margin };
                 gain32 > a16 * overhead * req_margin
             }
         }

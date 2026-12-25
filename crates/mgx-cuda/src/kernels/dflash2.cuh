@@ -425,6 +425,29 @@ extern "C" __global__ void dflash_ctx_kv_write(
     v_ring[off] = __float2half(v);
 }
 
+// Copy `n_copy` (15) block K/V slots from `k_blk`/`v_blk` [16, n_kv, 128] FP16 into
+// `k_ring`/`v_ring` [ring_cap, n_kv, 128] FP16 at `(start_pos + t) % ring_cap` for
+// 2-step confidence-gated chained DFlash-2 (breaks depth-15 ceiling -> depth-30!).
+// Grid: (n_kv, n_copy, 1), Block: 16 (16 x uint4 = 256B = 128 FP16 per head!)
+extern "C" __global__ void dflash_copy_blk_kv_to_ring(
+    const half* __restrict__ k_blk,
+    const half* __restrict__ v_blk,
+    half* __restrict__ k_ring,
+    half* __restrict__ v_ring,
+    int start_pos,
+    int n_kv,
+    int ring_cap
+) {
+    int kvh = blockIdx.x;
+    int t = blockIdx.y;
+    int v = threadIdx.x; // 0..15
+    int slot = (start_pos + t) % ring_cap;
+    size_t src_off = ((size_t)t * n_kv + kvh) * 16 + v;
+    size_t dst_off = ((size_t)slot * n_kv + kvh) * 16 + v;
+    reinterpret_cast<uint4*>(k_ring)[dst_off] = reinterpret_cast<const uint4*>(k_blk)[src_off];
+    reinterpret_cast<uint4*>(v_ring)[dst_off] = reinterpret_cast<const uint4*>(v_blk)[src_off];
+}
+
 // Block Q/K norm + NeoX RoPE for the 16 draft block tokens!
 // qkv [16, 4096 + 1024 + 1024] BF16 -> q_rot [16, 32, 128] FP16, k_blk [16, 8, 128] FP16, v_blk [16, 8, 128] FP16.
 // Grid: (n_q + n_kv, 16), Block: 128
@@ -975,8 +998,9 @@ extern "C" __global__ void dflash_merge_two_halves_top16(
 // CandidateSelector bilinear transition lattice scoring:
 //   scores[e, p, c] = unary[e, c] + <predecessor[pred_id] * proj_h[e], successor[cand_id]>
 // where e in 0..14 (15 slots), p in 0..15, c in 0..15, rank = 256!
-// Grid: (15, 16), Block: 256 (1 CTA per (e, c); loops over p=0..15 or 16 warps? Even cleaner: 1 CTA per (e, p) computes all 16 c's!)
-// Grid: (15, 16), Block: 256 (8 warps; each warp computes 2 values of c in 0..15 over rank=256!)
+// 1-CTA-per-slot shared-memory design: loads each slot's 16 pred rows and 16 succ rows ONCE
+// (16x less PCIe traffic when codebooks are host-pinned -> -0.22 ms/step & -207 MB VRAM!).
+// Grid: (15, 1, 1), Block: 256 (1 thread per (p, c) pair = 16x16 = 256 outputs/CTA!)
 extern "C" __global__ void dflash_selector_scores(
     const uint16_t* __restrict__ pred_cb, // [V, 256] BF16
     const uint16_t* __restrict__ succ_cb, // [V, 256] BF16
@@ -987,35 +1011,32 @@ extern "C" __global__ void dflash_selector_scores(
     float* __restrict__ scores            // [15, 16, 16] f32
 ) {
     int e = blockIdx.x; // 0..14
-    int p = blockIdx.y; // 0..15
-    if (e == 0 && p > 0) return; // slot 0 only needs p == 0 (anchor!)
+    int t = threadIdx.x; // 0..255
+    int n_p = (e == 0) ? 1 : 16;
 
-    int pred_id = (e == 0) ? anchor_ptr[0] : cids[(e - 1) * 16 + p];
-    const uint16_t* prow = pred_cb + (size_t)pred_id * 256;
-    const float* hrow = proj_h + (size_t)e * 256;
+    __shared__ float s_P[16][258];     // 16.5 KB (stride 258 -> 0 bank conflicts!)
+    __shared__ uint16_t s_S[16][258];  // 8.3 KB
 
-    __shared__ float s_ph[256];
-    s_ph[threadIdx.x] = bf16_to_f32(prow[threadIdx.x]) * hrow[threadIdx.x];
+    float hv = proj_h[(size_t)e * 256 + t];
+    for (int p = 0; p < n_p; p++) {
+        int pred_id = (e == 0) ? anchor_ptr[0] : cids[(e - 1) * 16 + p];
+        s_P[p][t] = bf16_to_f32(pred_cb[(size_t)pred_id * 256 + t]) * hv;
+    }
+    for (int c = 0; c < 16; c++) {
+        int cid = cids[e * 16 + c];
+        s_S[c][t] = succ_cb[(size_t)cid * 256 + t];
+    }
     __syncthreads();
 
-    int wid = threadIdx.x >> 5;  // 0..7
-    int lane = threadIdx.x & 31; // 0..31 -> 8 dims per lane = 256!
-
-    #pragma unroll
-    for (int sub = 0; sub < 2; sub++) {
-        int c = wid * 2 + sub;
-        int cid = cids[e * 16 + c];
-        const uint16_t* srow = succ_cb + (size_t)cid * 256;
+    int p = t >> 4; // 0..15
+    int c = t & 15; // 0..15
+    if (p < n_p) {
         float dot = 0.0f;
-        #pragma unroll
-        for (int k = 0; k < 8; k++) {
-            int r = lane + k * 32;
-            dot = __fmaf_rn(s_ph[r], bf16_to_f32(srow[r]), dot);
+        #pragma unroll 8
+        for (int k = 0; k < 256; k++) {
+            dot = __fmaf_rn(s_P[p][k], bf16_to_f32(s_S[c][k]), dot);
         }
-        dot = warp_sum(dot);
-        if (lane == 0) {
-            scores[(e * 16 + p) * 16 + c] = uvals[e * 16 + c] + dot;
-        }
+        scores[(e * 16 + p) * 16 + c] = uvals[e * 16 + c] + dot;
     }
 }
 

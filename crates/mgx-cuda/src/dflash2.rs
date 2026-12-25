@@ -153,6 +153,7 @@ struct DFlashKernels {
     dflash_conv_prepare_quant_i8_g256: Kernel,
     dflash_conv_finish_add_rmsnorm: Kernel,
     dflash_ctx_kv_write: Kernel,
+    dflash_copy_blk_kv_to_ring: Kernel,
     dflash_block_qk_norm_rope: Kernel,
     dflash_bidir_attn_tc_s1: Kernel,
     dflash_attn_merge_quant_i8_g256: Kernel,
@@ -203,6 +204,7 @@ impl DFlashKernels {
             dflash_conv_prepare_quant_i8_g256: gpu.kernel("dflash_conv_prepare_quant_i8_g256")?,
             dflash_conv_finish_add_rmsnorm: gpu.kernel("dflash_conv_finish_add_rmsnorm")?,
             dflash_ctx_kv_write: gpu.kernel("dflash_ctx_kv_write")?,
+            dflash_copy_blk_kv_to_ring: gpu.kernel("dflash_copy_blk_kv_to_ring")?,
             dflash_block_qk_norm_rope: gpu.kernel("dflash_block_qk_norm_rope")?,
             dflash_bidir_attn_tc_s1: gpu.kernel("dflash_bidir_attn_tc_s1")?,
             dflash_attn_merge_quant_i8_g256: gpu.kernel("dflash_attn_merge_quant_i8_g256")?,
@@ -314,6 +316,8 @@ struct DFlashLayer {
     peer_dn: Option<QuantMatrix>,
     k_ring: Buf, // [SWA_RING_CAP, 8, 128] fp16
     v_ring: Buf, // [SWA_RING_CAP, 8, 128] fp16
+    k_blk: Buf,  // [16, 8, 128] fp16 (per-layer so Block-1 K/V persists for chained Block-2!)
+    v_blk: Buf,  // [16, 8, 128] fp16
 }
 
 enum SelectorBuf {
@@ -407,8 +411,6 @@ pub struct DFlash2Engine {
     conv_coeff: Buf,// [16, 1664] f32
     qkv_blk: Buf,   // [16, 6144] bf16
     q_rot: Buf,     // [16, 32, 128] fp16
-    k_blk: Buf,     // [16, 8, 128] fp16
-    v_blk: Buf,     // [16, 8, 128] fp16
     df_part_o: Buf, // [16, 32, DFLASH_ATTN_SPLITS, 128] f32
     df_part_ml: Buf,// [16, 32, DFLASH_ATTN_SPLITS, 2] f32
     sub_out: Buf,   // [16, H] bf16
@@ -598,6 +600,8 @@ impl DFlash2Engine {
 
             let k_ring = gpu0.alloc_zeroed(ring_bytes)?;
             let v_ring = gpu0.alloc_zeroed(ring_bytes)?;
+            let k_blk = gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * kv_full * 2)?;
+            let v_blk = gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * kv_full * 2)?;
 
             let kp_bytes = attn_kproj.as_ref().map(|b| b.bytes).unwrap_or(0)
                 + attn_kproj_q.as_ref().map(|m| m.vram_bytes()).unwrap_or(0)
@@ -606,7 +610,7 @@ impl DFlash2Engine {
             vram_bytes += in_norm.bytes + post_norm.bytes + q_norm.bytes + k_norm.bytes
                 + attn_base.bytes + mlp_base.bytes + kp_bytes
                 + qkv_proj.vram_bytes() + o_proj.vram_bytes() + mlp_gu.vram_bytes() + mlp_dn.vram_bytes()
-                + k_ring.bytes + v_ring.bytes;
+                + k_ring.bytes + v_ring.bytes + k_blk.bytes + v_blk.bytes;
 
             layers.push(DFlashLayer {
                 in_norm,
@@ -629,6 +633,8 @@ impl DFlash2Engine {
                 peer_dn,
                 k_ring,
                 v_ring,
+                k_blk,
+                v_blk,
             });
         }
 
@@ -708,8 +714,6 @@ impl DFlash2Engine {
             conv_coeff: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * 4 * ng_conv * 4)?,
             qkv_blk: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * (q_full + 2 * kv_full) * 2)?,
             q_rot: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * q_full * 2)?,
-            k_blk: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * kv_full * 2)?,
-            v_blk: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * kv_full * 2)?,
             df_part_o: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * n_q * DFLASH_ATTN_SPLITS * 128 * 4)?,
             df_part_ml: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * n_q * DFLASH_ATTN_SPLITS * 2 * 4)?,
             sub_out: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * h * 2)?,
@@ -910,6 +914,8 @@ impl DFlash2Engine {
 
             let k_ring = gpu0.alloc_zeroed(ring_bytes)?;
             let v_ring = gpu0.alloc_zeroed(ring_bytes)?;
+            let k_blk = gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * kv_full * 2)?;
+            let v_blk = gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * kv_full * 2)?;
 
             let kp_bytes = attn_kproj.as_ref().map(|b| b.bytes).unwrap_or(0)
                 + attn_kproj_q.as_ref().map(|m| m.vram_bytes()).unwrap_or(0)
@@ -919,7 +925,7 @@ impl DFlash2Engine {
                 + attn_base.bytes + mlp_base.bytes + kp_bytes
                 + qkv_proj.vram_bytes() + kv_w_sf_tm.as_ref().map(|b| b.bytes).unwrap_or(0)
                 + o_proj.vram_bytes() + mlp_gu.vram_bytes() + mlp_dn.vram_bytes()
-                + k_ring.bytes + v_ring.bytes;
+                + k_ring.bytes + v_ring.bytes + k_blk.bytes + v_blk.bytes;
 
             layers.push(DFlashLayer {
                 in_norm,
@@ -942,6 +948,8 @@ impl DFlash2Engine {
                 peer_dn,
                 k_ring,
                 v_ring,
+                k_blk,
+                v_blk,
             });
         }
 
@@ -1019,8 +1027,6 @@ impl DFlash2Engine {
             conv_coeff: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * 4 * ng_conv * 4)?,
             qkv_blk: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * (q_full + 2 * kv_full) * 2)?,
             q_rot: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * q_full * 2)?,
-            k_blk: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * kv_full * 2)?,
-            v_blk: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * kv_full * 2)?,
             df_part_o: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * n_q * DFLASH_ATTN_SPLITS * 128 * 4)?,
             df_part_ml: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * n_q * DFLASH_ATTN_SPLITS * 2 * 4)?,
             sub_out: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * h * 2)?,
@@ -2664,7 +2670,7 @@ impl DFlash2Engine {
                 0,
                 &[
                     Arg::P(self.qkv_blk.ptr), Arg::P(dl.q_norm.ptr), Arg::P(dl.k_norm.ptr),
-                    Arg::P(self.q_rot.ptr), Arg::P(self.k_blk.ptr), Arg::P(self.v_blk.ptr),
+                    Arg::P(self.q_rot.ptr), Arg::P(dl.k_blk.ptr), Arg::P(dl.v_blk.ptr),
                     Arg::P(self.pos_dev.ptr), Arg::I(n_q as i32), Arg::I(n_kv as i32),
                     Arg::F(500000.0f32), Arg::F(eps),
                 ],
@@ -2676,7 +2682,7 @@ impl DFlash2Engine {
                 0,
                 &[
                     Arg::P(self.q_rot.ptr), Arg::P(dl.k_ring.ptr), Arg::P(dl.v_ring.ptr),
-                    Arg::P(self.k_blk.ptr), Arg::P(self.v_blk.ptr),
+                    Arg::P(dl.k_blk.ptr), Arg::P(dl.v_blk.ptr),
                     Arg::P(self.df_part_o.ptr), Arg::P(self.df_part_ml.ptr),
                     Arg::P(self.pos_dev.ptr), Arg::I(n_q as i32), Arg::I(n_kv as i32),
                     Arg::I(SWA_RING_CAP as i32), Arg::I(self.cfg.sliding_window as i32), Arg::F(scale),
@@ -2981,10 +2987,10 @@ impl DFlash2Engine {
             )?;
         }
 
-        // 7. CandidateSelector 15x16x16 bilinear transition lattice + in-graph async D2H!
+        // 7. CandidateSelector 15x16x16 bilinear transition lattice (1 CTA/slot!) + in-graph async D2H!
         gpu0.launch(
             self.k.dflash_selector_scores,
-            (DFLASH_NUM_SLOTS as u32, DFLASH_TOP_K as u32, 1),
+            (DFLASH_NUM_SLOTS as u32, 1, 1),
             256,
             0,
             &[
@@ -3107,6 +3113,141 @@ impl DFlash2Engine {
             q_probs,
             scores,
         })
+    }
+
+    /// 2-Step Confidence-Gated Chained DFlash-2 (breaks depth-15 ceiling -> depth-30 inside Verify-32!).
+    /// Temporarily stages Block-1's 15 K/V slots into `k_ring`/`v_ring` at `[block_start .. block_start + 15)`
+    /// (which are cleanly overwritten by Target's real `commit_context` right after Verify-32!) and runs
+    /// the exact same captured `draft_graph_g0`/`draft_graph_g1` starting at `block_start + 15`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_block_chained(
+        &mut self,
+        gpu0: &Gpu,
+        gpu1: Option<&Gpu>,
+        embed: &HostEmbedTable,
+        lm_head_lo: &QuantMatrix,
+        q2_lo: Option<&Q2LmHead>,
+        lm_head_hi: Option<&QuantMatrix>,
+        q2_hi: Option<&Q2LmHead>,
+        vocab_offset_hi: usize,
+        ex: Option<&mut Tp2Exchange>,
+        anchor_2: u32,
+        block_start: usize,
+        temperature: f32,
+        uniforms: &[f32; DFLASH_NUM_SLOTS],
+        use_graphs: bool,
+    ) -> Result<DraftBlockResult> {
+        // Ensure GPU1 finished Block-1's graph epilogue before resetting flags & launching Block-2.
+        if let Some(g1) = gpu1 {
+            g1.sync()?;
+        }
+        gpu0.bind();
+        let h = self.cfg.hidden_size;
+        let q_full = self.cfg.num_attention_heads * self.cfg.head_dim;
+        let kv_full = self.cfg.num_key_value_heads * self.cfg.head_dim;
+        let n_kv = self.cfg.num_key_value_heads;
+
+        static CHAIN_KV_FINAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let use_final_kv = *CHAIN_KV_FINAL.get_or_init(|| {
+            std::env::var("MGX_CHAIN_KV")
+                .map(|v| !v.trim().eq_ignore_ascii_case("blk"))
+                .unwrap_or(true)
+        });
+
+        if use_final_kv && self.is_nvfp4 {
+            // Mode "final": project Block-1's final residual `res[0..15]` through `hidden_norm` +
+            // each layer's `kv_proj` + `dflash_ctx_kv_write` into `k_ring`/`v_ring[block_start..+15]`.
+            gpu0.launch(
+                self.k.rmsnorm_quant_nvfp4,
+                (DFLASH_NUM_SLOTS as u32, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.res.ptr),
+                    Arg::P(self.hidden_norm.ptr),
+                    Arg::P(self.ctx_x_u8.ptr),
+                    Arg::P(self.ctx_x_sf.ptr),
+                    Arg::P(0),
+                    Arg::I(h as i32),
+                    Arg::F(self.cfg.rms_norm_eps),
+                ],
+            )?;
+            let kv_w_off = (q_full * (h / 2)) as u64;
+            let kv_g_off = ((q_full / 16) * 4) as u64;
+            for l in 0..self.layers.len() {
+                let dl = &self.layers[l];
+                let qkv_nv = dl.qkv_proj.as_nvfp4();
+                self.launch_nvfp4_on(
+                    gpu0,
+                    false,
+                    qkv_nv.w_u8.ptr + kv_w_off,
+                    dl.kv_w_sf_tm.as_ref().unwrap().ptr,
+                    qkv_nv.tile_gscale.ptr + kv_g_off,
+                    self.ctx_x_u8.ptr,
+                    self.ctx_x_sf.ptr,
+                    0,
+                    self.ctx_kv.ptr,
+                    DFLASH_NUM_SLOTS,
+                    2 * kv_full,
+                    h,
+                )?;
+                gpu0.launch(
+                    self.k.dflash_ctx_kv_write,
+                    (n_kv as u32, DFLASH_NUM_SLOTS as u32, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(self.ctx_kv.ptr),
+                        Arg::P(dl.k_norm.ptr),
+                        Arg::P(dl.k_ring.ptr),
+                        Arg::P(dl.v_ring.ptr),
+                        Arg::P(0),
+                        Arg::I(block_start as i32),
+                        Arg::I(n_kv as i32),
+                        Arg::I(SWA_RING_CAP as i32),
+                        Arg::F(500000.0f32),
+                        Arg::F(self.cfg.rms_norm_eps),
+                    ],
+                )?;
+            }
+        } else {
+            // Mode "blk" (default, ~3 us, zero extra GEMMs): copy each layer's native Block-1
+            // `k_blk[0..15]`/`v_blk[0..15]` into `k_ring`/`v_ring` at `[block_start .. block_start + 15)`.
+            for dl in &self.layers {
+                gpu0.launch(
+                    self.k.dflash_copy_blk_kv_to_ring,
+                    (n_kv as u32, DFLASH_NUM_SLOTS as u32, 1),
+                    16,
+                    0,
+                    &[
+                        Arg::P(dl.k_blk.ptr),
+                        Arg::P(dl.v_blk.ptr),
+                        Arg::P(dl.k_ring.ptr),
+                        Arg::P(dl.v_ring.ptr),
+                        Arg::I(block_start as i32),
+                        Arg::I(n_kv as i32),
+                        Arg::I(SWA_RING_CAP as i32),
+                    ],
+                )?;
+            }
+        }
+
+        self.draft_block(
+            gpu0,
+            gpu1,
+            embed,
+            lm_head_lo,
+            q2_lo,
+            lm_head_hi,
+            q2_hi,
+            vocab_offset_hi,
+            ex,
+            anchor_2,
+            block_start + DFLASH_NUM_SLOTS,
+            temperature,
+            uniforms,
+            use_graphs,
+        )
     }
 
     pub fn debug_ctx_h8(&self, gpu: &Gpu, tok_idx: usize) -> Result<Vec<f32>> {

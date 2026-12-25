@@ -318,6 +318,8 @@ struct RankScratch {
     tk_part_id: Buf,
     tk_val: Buf,
     tk_id: Buf,
+    host_tk_val: HostBuf,
+    host_tk_id: HostBuf,
     q2_gsum32: Buf,
     q2_cand_val: Buf,
     q2_cand_id: Buf,
@@ -401,6 +403,8 @@ impl RankScratch {
             tk_part_id: gpu.alloc_zeroed(32 * Q2_SCREEN_CTAS * 4 * 4)?,
             tk_val: gpu.alloc_zeroed(32 * TOPK_EXCHANGE * 4)?,
             tk_id: gpu.alloc_zeroed(32 * TOPK_EXCHANGE * 4)?,
+            host_tk_val: HostBuf::new(32 * TOPK_EXCHANGE * 4, false)?,
+            host_tk_id: HostBuf::new(32 * TOPK_EXCHANGE * 4, false)?,
             q2_gsum32: if is_fq4 || is_nvfp4 { gpu.alloc_zeroed(32 * (h / 32) * 4)? } else { Buf::empty(gpu.ctx) },
             q2_cand_val: if is_fq4 || is_nvfp4 { gpu.alloc_zeroed(32 * Q2_SCREEN_CTAS * 2 * 4)? } else { Buf::empty(gpu.ctx) },
             q2_cand_id: if is_fq4 || is_nvfp4 { gpu.alloc_zeroed(32 * Q2_SCREEN_CTAS * 2 * 4)? } else { Buf::empty(gpu.ctx) },
@@ -2250,6 +2254,18 @@ impl MgxEngine {
                     ],
                 )?;
             }
+            // In-graph async D2H of rank-0 top-64 logits overlaps with waiting on GPU1's lm_head!
+            if rs.w.rank == 0 {
+                let n_out = lm_m * TOPK_EXCHANGE;
+                let v_slice = unsafe {
+                    std::slice::from_raw_parts_mut(rs.s.host_tk_val.host_ptr() as *mut f32, n_out)
+                };
+                let i_slice = unsafe {
+                    std::slice::from_raw_parts_mut(rs.s.host_tk_id.host_ptr() as *mut i32, n_out)
+                };
+                rs.gpu.dtoh_async(v_slice, rs.s.tk_val.ptr)?;
+                rs.gpu.dtoh_async(i_slice, rs.s.tk_id.ptr)?;
+            }
             if let Some(ex) = ex {
                 if rs.w.rank == 1 {
                     rs.gpu.write_value(ex.flag_g1_to_g0(SYNC_SLOT_LM_HEAD), flag_val)?;
@@ -2657,6 +2673,46 @@ impl MgxEngine {
             self.exchange.as_mut(),
             anchor_id,
             self.pos,
+            temperature,
+            uniforms,
+            self.use_graphs,
+        )
+    }
+
+    /// 2-Step Confidence-Gated Chained DFlash-2: drafts Block-2 (depths 16..30) from Block-1's
+    /// depth-15 leaf `anchor_2` at `block_start + 15` using Block-1's cached K/V states.
+    pub fn draft_block_chained(
+        &mut self,
+        anchor_2: u32,
+        block_start: usize,
+        temperature: f32,
+        uniforms: &[f32; DFLASH_NUM_SLOTS],
+    ) -> Result<DraftBlockResult> {
+        let df = self
+            .dflash
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("DFlash-2 drafter not attached"))?;
+        let gpu0 = &self.ranks[0].gpu;
+        let gpu1 = self.ranks.get(1).map(|r| &r.gpu);
+        let lm_lo = &self.ranks[0].w.lm_head;
+        let q2_lo = self.ranks[0].w.q2_head.as_ref();
+        let (lm_hi, q2_hi, voff_hi) = if let Some(r1) = self.ranks.get(1) {
+            (Some(&r1.w.lm_head), r1.w.q2_head.as_ref(), r1.w.vocab_offset)
+        } else {
+            (None, None, 0)
+        };
+        df.draft_block_chained(
+            gpu0,
+            gpu1,
+            &self.embed,
+            lm_lo,
+            q2_lo,
+            lm_hi,
+            q2_hi,
+            voff_hi,
+            self.exchange.as_mut(),
+            anchor_2,
+            block_start,
             temperature,
             uniforms,
             self.use_graphs,
@@ -3974,8 +4030,8 @@ impl MgxEngine {
         }
 
         let lm_m = if m <= 32 { m } else { 1 };
-        let g0_val: Vec<f32> = self.ranks[0].gpu.download(self.ranks[0].s.tk_val.ptr, lm_m * TOPK_EXCHANGE)?;
-        let g0_id: Vec<i32> = self.ranks[0].gpu.download(self.ranks[0].s.tk_id.ptr, lm_m * TOPK_EXCHANGE)?;
+        let g0_val: &[f32] = &self.ranks[0].s.host_tk_val.as_slice()[..lm_m * TOPK_EXCHANGE];
+        let g0_id: &[i32] = &self.ranks[0].s.host_tk_id.as_slice()[..lm_m * TOPK_EXCHANGE];
 
         let mut results = Vec::with_capacity(lm_m);
         if let Some(ex) = &self.exchange {

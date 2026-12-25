@@ -32,9 +32,10 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::gaad::{GaaDRuntime, VocabBytes};
 use crate::sampling::{
-    build_hybrid_tree, exp_race_draw, sample_from_dist, sample_residual, target_dist,
-    target_dist_gaad, verify_linear_ze, verify_ze_tree16, verify_ze_tree32, GaaDStepCtx,
-    HybridTree, SampleParams, SpecGovernor, SpecMode, TreeCostTracker, XorShift64,
+    build_hybrid_tree, chain_thresh_for_mode, collect_rejected_branch, exp_race_draw,
+    peek_block1_leaf15, sample_from_dist, sample_residual, target_dist, target_dist_gaad,
+    verify_linear_ze, verify_ze_tree16, verify_ze_tree32, GaaDStepCtx, HybridTree, SampleParams,
+    SpecGovernor, SpecMode, Tree32Policy, TreeCostTracker, XorShift64,
 };
 use crate::suffix::{linear_draft_tree16, SuffixDrafterV5};
 
@@ -418,6 +419,7 @@ fn run_single_job(
         let mut adaptive = (spec_mode == SpecMode::TreeZe && job.params.temperature > 1e-5)
             .then(crate::sampling::AdaptiveZe::new);
         let mut cost_tracker = TreeCostTracker::new(eng.is_nvfp4());
+        let chain_thresh = chain_thresh_for_mode(spec_mode);
         let mut stopped = check_stop_and_emit!(anchor);
         if !stopped {
             completion_tokens += 1;
@@ -456,6 +458,9 @@ fn run_single_job(
                     suffix_drafter.on_accept(acc_toks.len(), bonus_tok);
                     cached_tokens.push(anchor);
                     cached_tokens.extend_from_slice(&acc_toks);
+                    if acc_toks.len() + 3 <= draft31.len() {
+                        suffix_drafter.observe_rejected(cached_tokens, &draft31[acc_toks.len()..]);
+                    }
                     if adaptive.is_none() {
                         gov.observe_draft(acc_toks.len() + 1);
                     }
@@ -546,6 +551,7 @@ fn run_single_job(
             let block_start = eng.pos;
             if spec_mode != SpecMode::Linear {
                 let can_use_32 = cfg!(not(feature = "metal")) && eng.pos + 32 < eng.max_ctx;
+                let mut used_chain2 = false;
                 let hybrid_tree = if used_suffix {
                     HybridTree::Tree16(linear_draft_tree16(anchor, &draft_ids))
                 } else {
@@ -563,10 +569,47 @@ fn run_single_job(
                     } else {
                         (0.36, 1.0, 0.0)
                     };
+                    let mut dr2_holder = None;
+                    if can_use_32
+                        && cost_tracker.policy != Tree32Policy::Off
+                        && chain_thresh < 0.999
+                    {
+                        if let Some((leaf15_tok, _log_reach15, log_q15, trunk16)) = peek_block1_leaf15(
+                            anchor,
+                            dr,
+                            gaad_step.as_ref(),
+                            block_start,
+                            job.params.temperature,
+                            job.params.seed,
+                            ranking,
+                        ) {
+                            let q_prod15 = log_q15.exp();
+                            let suf_already_covers = burst_edit
+                                && suffix_drafter
+                                    .query_continuation(cached_tokens, &trunk16, 6, 15)
+                                    .is_some_and(|(_, cont)| cont.len() >= 10);
+                            if q_prod15 >= chain_thresh && !suf_already_covers {
+                                let mut uniforms2 = [0.0f32; DFLASH_NUM_SLOTS];
+                                for u in &mut uniforms2 {
+                                    *u = rng.next_f32();
+                                }
+                                let dr2 = eng.draft_block_chained(
+                                    leaf15_tok,
+                                    block_start,
+                                    job.params.temperature,
+                                    &uniforms2,
+                                )?;
+                                dr2_holder = Some((leaf15_tok, dr2));
+                                used_chain2 = true;
+                            }
+                        }
+                    }
+                    let dr2_arg = dr2_holder.as_ref().map(|(tok, d)| (*tok, d));
                     let sd_arg = if burst_edit { Some(&mut *suffix_drafter) } else { None };
                     build_hybrid_tree(
                         anchor,
                         dr,
+                        dr2_arg,
                         cached_tokens,
                         sd_arg,
                         gaad_step.as_ref(),
@@ -578,7 +621,7 @@ fn run_single_job(
                         can_use_32,
                     )
                 };
-                let (acc_path, acc_toks, bonus_tok, used_tree32) = match hybrid_tree {
+                let (acc_path, acc_toks, bonus_tok, used_tree32, rej_seq) = match hybrid_tree {
                     HybridTree::Tree16(tree) => {
                         let v_out = eng.forward_tree16(&tree.tokens, &tree.depths, &tree.masks)?;
                         let (p, a, b) = verify_ze_tree16(
@@ -589,7 +632,12 @@ fn run_single_job(
                             spec_mode == SpecMode::TreeMze,
                             gaad_step.as_ref(),
                         );
-                        (p, a, b, false)
+                        let rej = if burst_edit {
+                            collect_rejected_branch(&tree.tokens, &tree.children, &p)
+                        } else {
+                            Default::default()
+                        };
+                        (p, a, b, false, rej)
                     }
                     HybridTree::Tree32(tree) => {
                         let v_out = eng.forward_tree32(&tree.tokens, &tree.depths, &tree.masks)?;
@@ -601,7 +649,12 @@ fn run_single_job(
                             spec_mode == SpecMode::TreeMze,
                             gaad_step.as_ref(),
                         );
-                        (p, a, b, true)
+                        let rej = if burst_edit {
+                            collect_rejected_branch(&tree.tokens, &tree.children, &p)
+                        } else {
+                            Default::default()
+                        };
+                        (p, a, b, true, rej)
                     }
                 };
                 eng.commit_verified_tree_dflash(block_start, &acc_path)?;
@@ -609,13 +662,18 @@ fn run_single_job(
                 if used_suffix {
                     suffix_drafter.on_accept(acc_toks.len(), bonus_tok);
                 } else {
-                    cost_tracker.observe(used_tree32, step_us);
+                    if !used_chain2 {
+                        cost_tracker.observe(used_tree32, step_us);
+                    }
                     if let Some(policy) = &mut adaptive {
                         policy.observe_tree(acc_toks.len() + 1, step_us);
                     }
                 }
                 cached_tokens.push(anchor);
                 cached_tokens.extend_from_slice(&acc_toks);
+                if burst_edit && rej_seq.len() >= 3 {
+                    suffix_drafter.observe_rejected(cached_tokens, &rej_seq);
+                }
                 if adaptive.is_none() {
                     gov.observe_draft(acc_toks.len() + 1);
                 }
