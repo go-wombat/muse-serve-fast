@@ -12,4 +12,4 @@ pub mod weights;
 pub use dflash2::{DFlash2Engine, DraftBlockResult, DFLASH_BLOCK_SIZE, DFLASH_NUM_SLOTS, DFLASH_TOP_K};
 pub use handoff::Topology;
 #[cfg(feature = "cuda")]
-pub use model::MgxEngine;
+pub use model::{KvPrefixSnapshot, MgxEngine};

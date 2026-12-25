@@ -83,9 +83,11 @@ struct RankKernels {
     lm_head_fq4_rescore_top128: Kernel,
     lm_head_nvfp4_rescore_top128: Kernel,
     qk_norm_rope_kv_write: Kernel,
+    qk_norm_rope_kv_write_b2: Kernel,
     attn_gqa16_tc_stage1: Kernel,
     attn_gqa16_tc_prefill2: Kernel,
     attn_gqa16_tc_tree4: Kernel,
+    attn_gqa16_tc_tree4_b2: Kernel,
     attn_merge_gate_quant_i8_g256: Kernel,
     compact_tree_kv: Kernel,
     compact_tree_taps: Kernel,
@@ -153,9 +155,11 @@ impl RankKernels {
             lm_head_fq4_rescore_top128: gpu.kernel("lm_head_fq4_rescore_top128")?,
             lm_head_nvfp4_rescore_top128: gpu.kernel("lm_head_nvfp4_rescore_top128")?,
             qk_norm_rope_kv_write: gpu.kernel("qk_norm_rope_kv_write")?,
+            qk_norm_rope_kv_write_b2: gpu.kernel("qk_norm_rope_kv_write_b2")?,
             attn_gqa16_tc_stage1: gpu.kernel("attn_gqa16_tc_stage1")?,
             attn_gqa16_tc_prefill2: gpu.kernel("attn_gqa16_tc_prefill2")?,
             attn_gqa16_tc_tree4: gpu.kernel("attn_gqa16_tc_tree4")?,
+            attn_gqa16_tc_tree4_b2: gpu.kernel("attn_gqa16_tc_tree4_b2")?,
             attn_merge_gate_quant_i8_g256: gpu.kernel("attn_merge_gate_quant_i8_g256")?,
             compact_tree_kv: gpu.kernel("compact_tree_kv")?,
             compact_tree_taps: gpu.kernel("compact_tree_taps")?,
@@ -229,23 +233,35 @@ struct RankKv {
     glob_v: Vec<Buf>,
     glob_ks: Vec<Buf>,
     glob_vs: Vec<Buf>,
+    batch_slots: usize,
+    slot_max_ctx: usize,
+    swa_slot_bytes: usize,
+    glob_slot_bytes: usize,
+    sc_slot_bytes: usize,
+    sc_slot_elems: usize,
     vram_bytes: usize,
 }
 
 impl RankKv {
-    fn alloc_counts(
+    fn alloc_counts_slots(
         gpu: &Gpu,
         cfg: &MuseGlimmerConfig,
         max_ctx: usize,
         tp_size: usize,
         n_swa: usize,
         n_glob: usize,
+        batch_slots: usize,
     ) -> Result<Self> {
         let n_kv = cfg.num_key_value_heads / tp_size;
         let hd = cfg.head_dim;
 
-        let swa_bytes = SWA_RING_CAP * n_kv * hd * 2;
+        let slot_max_ctx = max_ctx / batch_slots;
+        let swa_slot_bytes = SWA_RING_CAP * n_kv * hd * 2;
+        let swa_bytes = swa_slot_bytes * batch_slots;
+        let glob_slot_bytes = slot_max_ctx * n_kv * hd;
         let glob_bytes = max_ctx * n_kv * hd;
+        let sc_slot_elems = slot_max_ctx * n_kv;
+        let sc_slot_bytes = sc_slot_elems * 2;
         let sc_bytes = max_ctx * n_kv * 2;
 
         let mut swa_k = Vec::with_capacity(n_swa);
@@ -274,19 +290,81 @@ impl RankKv {
             glob_v,
             glob_ks,
             glob_vs,
+            batch_slots,
+            slot_max_ctx,
+            swa_slot_bytes,
+            glob_slot_bytes,
+            sc_slot_bytes,
+            sc_slot_elems,
             vram_bytes,
         })
     }
 
-    fn alloc(gpu: &Gpu, cfg: &MuseGlimmerConfig, max_ctx: usize, tp_size: usize) -> Result<Self> {
-        Self::alloc_counts(
+    fn alloc_counts(
+        gpu: &Gpu,
+        cfg: &MuseGlimmerConfig,
+        max_ctx: usize,
+        tp_size: usize,
+        n_swa: usize,
+        n_glob: usize,
+    ) -> Result<Self> {
+        Self::alloc_counts_slots(gpu, cfg, max_ctx, tp_size, n_swa, n_glob, 1)
+    }
+
+    fn alloc(gpu: &Gpu, cfg: &MuseGlimmerConfig, max_ctx: usize, tp_size: usize, batch_slots: usize) -> Result<Self> {
+        Self::alloc_counts_slots(
             gpu,
             cfg,
             max_ctx,
             tp_size,
             cfg.num_sliding_layers(),
             cfg.num_global_layers(),
+            batch_slots,
         )
+    }
+
+    #[inline]
+    fn layer_ptrs(&self, slot: usize, is_sliding: bool, idx: usize) -> (u64, u64, u64, u64) {
+        if is_sliding {
+            let off = (slot * self.swa_slot_bytes) as u64;
+            (self.swa_k[idx].ptr + off, self.swa_v[idx].ptr + off, 0u64, 0u64)
+        } else {
+            let goff = (slot * self.glob_slot_bytes) as u64;
+            let soff = (slot * self.sc_slot_bytes) as u64;
+            (
+                self.glob_k[idx].ptr + goff,
+                self.glob_v[idx].ptr + goff,
+                self.glob_ks[idx].ptr + soff,
+                self.glob_vs[idx].ptr + soff,
+            )
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RankKvSnap {
+    swa_k: Vec<Vec<u8>>,
+    swa_v: Vec<Vec<u8>>,
+    glob_k: Vec<Vec<u8>>,
+    glob_v: Vec<Vec<u8>>,
+    glob_ks: Vec<Vec<u8>>,
+    glob_vs: Vec<Vec<u8>>,
+}
+
+/// Host-RAM bit-exact KV prefix snapshot (Target both GPUs + DFlash-2, ZERO GPU VRAM!).
+#[derive(Clone)]
+pub struct KvPrefixSnapshot {
+    pub keys: Vec<u32>,
+    pub len: usize,
+    ranks: Vec<RankKvSnap>,
+    df_k: Vec<Vec<u8>>,
+    df_v: Vec<Vec<u8>>,
+    total_bytes: usize,
+}
+
+impl KvPrefixSnapshot {
+    pub fn bytes(&self) -> usize {
+        self.total_bytes
     }
 }
 
@@ -465,7 +543,7 @@ pub struct MgxEngine {
     pp_synced: usize,
     ranks: Vec<RankState>,
     exchange: Option<Tp2Exchange>,
-    graphs: HashMap<(usize, usize, bool), Vec<GraphExec>>,
+    graphs: HashMap<(usize, usize, bool, usize, bool), Vec<GraphExec>>,
     pub dflash: Option<DFlash2Engine>,
     spec_committed_block_start: Option<usize>,
 }
@@ -489,7 +567,7 @@ impl MgxEngine {
             let gpu = Gpu::new(r as i32)?;
             let k = RankKernels::load(&gpu)?;
             let w = RankWeights::load(&gpu, mgx, &cfg, r, tp_size)?;
-            let kv = RankKv::alloc(&gpu, &cfg, max_ctx, tp_size)?;
+            let kv = RankKv::alloc(&gpu, &cfg, max_ctx, tp_size, 1)?;
             let has_pp = !w.pp_peer.is_empty();
             any_pp |= has_pp;
             let pp_peer_kv = if has_pp {
@@ -569,7 +647,15 @@ impl MgxEngine {
             let gpu = Gpu::new(r as i32)?;
             let k = RankKernels::load(&gpu)?;
             let w = RankWeights::load_gguf(&gpu, gf, &cfg, r, tp_size)?;
-            let kv = RankKv::alloc(&gpu, &cfg, max_ctx, tp_size)?;
+            let batch_slots: usize = if w.is_nvfp4
+                && max_ctx >= 4096
+                && std::env::var("MGX_BATCH2").ok().as_deref() != Some("0")
+            {
+                2
+            } else {
+                1
+            };
+            let kv = RankKv::alloc(&gpu, &cfg, max_ctx, tp_size, batch_slots)?;
             let has_pp = !w.pp_peer.is_empty();
             any_pp |= has_pp;
             let pp_peer_kv = if has_pp {
@@ -1282,6 +1368,8 @@ impl MgxEngine {
         capture_taps: bool,
         tree_mode: bool,
         flag_val: u32,
+        kv_slot: usize,
+        batch2: bool,
     ) -> Result<()> {
         let h = cfg.hidden_size;
         let tp = rs.w.tp_size;
@@ -1388,7 +1476,10 @@ impl MgxEngine {
         let mut glob_idx = 0usize;
 
         let max_multi_lm = if rs.w.is_nvfp4 { 64usize } else { 32usize };
-        let spec_commit = capture_taps && rs.w.rank == 0 && (m == 16 || m == 32 || (rs.w.is_nvfp4 && m == 64)) && dflash.is_some();
+        let spec_commit = capture_taps
+            && rs.w.rank == 0
+            && (m == 16 || m == 32 || (rs.w.is_nvfp4 && m == 64))
+            && dflash.is_some();
 
         for l in 0..n_layers {
             if capture_taps && rs.w.rank == 0 {
@@ -1412,7 +1503,14 @@ impl MgxEngine {
                         let df = dflash.unwrap();
                         rs.gpu.record(df.ev_taps_ready, false)?;
                         rs.gpu.wait_event(df.ev_taps_ready, true)?;
-                        df.enqueue_commit_context_side(&rs.gpu, rs.s.tap_buf.ptr, rs.s.pos_dev.ptr, m)?;
+                        if batch2 {
+                            // Overlap BOTH Slot 0 & Slot 1 DFlash-2 commits behind Target L49-51 + lm_head!
+                            df.enqueue_commit_context_side_slot(&rs.gpu, rs.s.tap_buf.ptr, rs.s.pos_dev_arr.ptr, 16, 0)?;
+                            let tap1_ptr = rs.s.tap_buf.ptr + (16 * DFLASH_TAPS.len() * h * 2) as u64;
+                            df.enqueue_commit_context_side_slot(&rs.gpu, tap1_ptr, rs.s.pos_dev_arr.ptr + 4, 16, 1)?;
+                        } else {
+                            df.enqueue_commit_context_side_slot(&rs.gpu, rs.s.tap_buf.ptr, rs.s.pos_dev.ptr, m, kv_slot)?;
+                        }
                         rs.gpu.record(df.ev_ctx_done, true)?;
                     }
                 }
@@ -1425,46 +1523,70 @@ impl MgxEngine {
             Self::launch_linear(rs, &lw.qkvg, rs.s.qkvg.ptr, m)?;
 
             // QK-norm + RoPE (if sliding) + KV write
+            let kv_slot_eff = if batch2 { 0 } else { kv_slot };
             let (kc_ptr, vc_ptr, ks_ptr, vs_ptr) = if is_sliding {
                 let idx = swa_idx;
                 swa_idx += 1;
-                (rs.kv.swa_k[idx].ptr, rs.kv.swa_v[idx].ptr, 0u64, 0u64)
+                rs.kv.layer_ptrs(kv_slot_eff, true, idx)
             } else {
                 let idx = glob_idx;
                 glob_idx += 1;
-                (
-                    rs.kv.glob_k[idx].ptr,
-                    rs.kv.glob_v[idx].ptr,
-                    rs.kv.glob_ks[idx].ptr,
-                    rs.kv.glob_vs[idx].ptr,
-                )
+                rs.kv.layer_ptrs(kv_slot_eff, false, idx)
             };
 
             let tree_off_ptr = if tree_mode { rs.s.tree_pos_off.ptr } else { 0u64 };
             let tree_mask_ptr = if tree_mode { rs.s.tree_mask.ptr } else { 0u64 };
 
-            rs.gpu.launch(
-                rs.k.qk_norm_rope_kv_write,
-                ((n_q + n_kv) as u32, m as u32, 1),
-                128,
-                0,
-                &[
-                    Arg::P(rs.s.qkvg.ptr),
-                    Arg::P(rs.s.q_rot.ptr),
-                    Arg::P(kc_ptr),
-                    Arg::P(vc_ptr),
-                    Arg::P(ks_ptr),
-                    Arg::P(vs_ptr),
-                    Arg::P(rs.s.pos_dev.ptr),
-                    Arg::P(tree_off_ptr),
-                    Arg::I(n_q as i32),
-                    Arg::I(n_kv as i32),
-                    Arg::I(SWA_RING_CAP as i32),
-                    Arg::I(is_sliding as i32),
-                    Arg::F(theta),
-                    Arg::F(cfg.rms_norm_eps),
-                ],
-            )?;
+            if batch2 {
+                rs.gpu.launch(
+                    rs.k.qk_norm_rope_kv_write_b2,
+                    ((n_q + n_kv) as u32, m as u32, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(rs.s.qkvg.ptr),
+                        Arg::P(rs.s.q_rot.ptr),
+                        Arg::P(kc_ptr),
+                        Arg::P(vc_ptr),
+                        Arg::P(ks_ptr),
+                        Arg::P(vs_ptr),
+                        Arg::P(rs.s.pos_dev_arr.ptr),
+                        Arg::P(tree_off_ptr),
+                        Arg::I(n_q as i32),
+                        Arg::I(n_kv as i32),
+                        Arg::I(SWA_RING_CAP as i32),
+                        Arg::I(is_sliding as i32),
+                        Arg::F(theta),
+                        Arg::F(cfg.rms_norm_eps),
+                        Arg::U64(rs.kv.swa_slot_bytes as u64),
+                        Arg::U64(rs.kv.glob_slot_bytes as u64),
+                        Arg::U64(rs.kv.sc_slot_elems as u64),
+                    ],
+                )?;
+            } else {
+                rs.gpu.launch(
+                    rs.k.qk_norm_rope_kv_write,
+                    ((n_q + n_kv) as u32, m as u32, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(rs.s.qkvg.ptr),
+                        Arg::P(rs.s.q_rot.ptr),
+                        Arg::P(kc_ptr),
+                        Arg::P(vc_ptr),
+                        Arg::P(ks_ptr),
+                        Arg::P(vs_ptr),
+                        Arg::P(rs.s.pos_dev.ptr),
+                        Arg::P(tree_off_ptr),
+                        Arg::I(n_q as i32),
+                        Arg::I(n_kv as i32),
+                        Arg::I(SWA_RING_CAP as i32),
+                        Arg::I(is_sliding as i32),
+                        Arg::F(theta),
+                        Arg::F(cfg.rms_norm_eps),
+                    ],
+                )?;
+            }
 
             // Basalt Layer-51 prefill skip (0-ULP exact!): Layer 51 is NOT a DFlash tap (max tap = 49),
             // so once KV is written for all M tokens, tokens 0..M-2 are dead on prefill chunks (M > 32)!
@@ -1635,7 +1757,36 @@ impl MgxEngine {
             let use_tree4 = *USE_TREE4.get_or_init(|| {
                 std::env::var("MGX_ATTN_TREE4").ok().as_deref() != Some("0")
             });
-            if use_tree4 && m >= 16 {
+            if batch2 {
+                rs.gpu.launch(
+                    rs.k.attn_gqa16_tc_tree4_b2,
+                    (n_kv as u32, (m as u32).div_ceil(4), layer_splits as u32),
+                    128,
+                    0,
+                    &[
+                        Arg::P(rs.s.q_rot.ptr),
+                        Arg::P(kc_ptr),
+                        Arg::P(vc_ptr),
+                        Arg::P(ks_ptr),
+                        Arg::P(vs_ptr),
+                        Arg::P(rs.s.part_o.ptr),
+                        Arg::P(rs.s.part_ml.ptr),
+                        Arg::P(rs.s.pos_dev_arr.ptr),
+                        Arg::P(tree_off_ptr),
+                        Arg::P(tree_mask_ptr),
+                        Arg::I(m as i32),
+                        Arg::I(n_q as i32),
+                        Arg::I(n_kv as i32),
+                        Arg::I(SWA_RING_CAP as i32),
+                        Arg::I(swa as i32),
+                        Arg::I(is_sliding as i32),
+                        Arg::F(scale),
+                        Arg::U64(rs.kv.swa_slot_bytes as u64),
+                        Arg::U64(rs.kv.glob_slot_bytes as u64),
+                        Arg::U64(rs.kv.sc_slot_elems as u64),
+                    ],
+                )?;
+            } else if use_tree4 && m >= 16 {
                 rs.gpu.launch(
                     rs.k.attn_gqa16_tc_tree4,
                     (n_kv as u32, (m as u32).div_ceil(4), layer_splits as u32),
@@ -2562,6 +2713,361 @@ impl MgxEngine {
         } else {
             MAX_ATTN_SPLITS
         }
+    }
+
+    pub fn batch_slots(&self) -> usize {
+        let kv_slots = self.ranks[0].kv.batch_slots;
+        if let Some(df) = &self.dflash {
+            kv_slots.min(df.batch_slots)
+        } else {
+            kv_slots
+        }
+    }
+
+    pub fn slot_max_ctx(&self) -> usize {
+        self.ranks[0].kv.slot_max_ctx
+    }
+
+    /// Snapshot contiguous `[0..keys.len())` KV cache (Target both GPUs + DFlash-2) to Host RAM!
+    /// Zero extra GPU VRAM; enables ~5-10 ms prefix restore across alternating prompts/schemas!
+    pub fn capture_prefix_snapshot_slot(&self, slot: usize, keys: Vec<u32>) -> Result<KvPrefixSnapshot> {
+        let len = keys.len();
+        anyhow::ensure!(len > 0 && len <= 2048, "snapshot len {len} must be in 1..=2048");
+        anyhow::ensure!(slot < self.batch_slots(), "invalid batch slot {slot}");
+        let hd = self.cfg.head_dim;
+        let mut rank_snaps = Vec::with_capacity(self.ranks.len());
+        let mut total_bytes = keys.len() * 4;
+
+        for rs in &self.ranks {
+            let n_kv = self.cfg.num_key_value_heads / rs.w.tp_size;
+            let swa_bytes = len * n_kv * hd * 2;
+            let glob_bytes = len * n_kv * hd;
+            let sc_bytes = len * n_kv * 2;
+            let mut swa_k = Vec::with_capacity(rs.kv.swa_k.len());
+            let mut swa_v = Vec::with_capacity(rs.kv.swa_v.len());
+            for i in 0..rs.kv.swa_k.len() {
+                let (kc, vc, _, _) = rs.kv.layer_ptrs(slot, true, i);
+                swa_k.push(rs.gpu.download::<u8>(kc, swa_bytes)?);
+                swa_v.push(rs.gpu.download::<u8>(vc, swa_bytes)?);
+                total_bytes += swa_bytes * 2;
+            }
+            let mut glob_k = Vec::with_capacity(rs.kv.glob_k.len());
+            let mut glob_v = Vec::with_capacity(rs.kv.glob_v.len());
+            let mut glob_ks = Vec::with_capacity(rs.kv.glob_ks.len());
+            let mut glob_vs = Vec::with_capacity(rs.kv.glob_vs.len());
+            for i in 0..rs.kv.glob_k.len() {
+                let (kc, vc, ks, vs) = rs.kv.layer_ptrs(slot, false, i);
+                glob_k.push(rs.gpu.download::<u8>(kc, glob_bytes)?);
+                glob_v.push(rs.gpu.download::<u8>(vc, glob_bytes)?);
+                glob_ks.push(rs.gpu.download::<u8>(ks, sc_bytes)?);
+                glob_vs.push(rs.gpu.download::<u8>(vs, sc_bytes)?);
+                total_bytes += (glob_bytes + sc_bytes) * 2;
+            }
+            rank_snaps.push(RankKvSnap { swa_k, swa_v, glob_k, glob_v, glob_ks, glob_vs });
+        }
+
+        let (df_k, df_v) = if let Some(df) = &self.dflash {
+            let (ks, vs) = df.snapshot_kv(&self.ranks[0].gpu, len, slot)?;
+            for b in ks.iter().chain(vs.iter()) {
+                total_bytes += b.len();
+            }
+            (ks, vs)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        Ok(KvPrefixSnapshot {
+            keys,
+            len,
+            ranks: rank_snaps,
+            df_k,
+            df_v,
+            total_bytes,
+        })
+    }
+
+    /// Restore contiguous `[0..prefix_len)` KV cache from Host RAM snapshot into batch slot `slot`!
+    pub fn restore_prefix_snapshot_slot(
+        &mut self,
+        slot: usize,
+        snap: &KvPrefixSnapshot,
+        prefix_len: usize,
+    ) -> Result<()> {
+        anyhow::ensure!(prefix_len > 0 && prefix_len <= snap.len);
+        anyhow::ensure!(slot < self.batch_slots());
+        let hd = self.cfg.head_dim;
+        for (ri, rs) in self.ranks.iter().enumerate() {
+            let rsnap = &snap.ranks[ri];
+            let n_kv = self.cfg.num_key_value_heads / rs.w.tp_size;
+            let swa_bytes = prefix_len * n_kv * hd * 2;
+            let glob_bytes = prefix_len * n_kv * hd;
+            let sc_bytes = prefix_len * n_kv * 2;
+            for i in 0..rs.kv.swa_k.len() {
+                let (kc, vc, _, _) = rs.kv.layer_ptrs(slot, true, i);
+                rs.gpu.htod_async(kc, &rsnap.swa_k[i][..swa_bytes])?;
+                rs.gpu.htod_async(vc, &rsnap.swa_v[i][..swa_bytes])?;
+            }
+            for i in 0..rs.kv.glob_k.len() {
+                let (kc, vc, ks, vs) = rs.kv.layer_ptrs(slot, false, i);
+                rs.gpu.htod_async(kc, &rsnap.glob_k[i][..glob_bytes])?;
+                rs.gpu.htod_async(vc, &rsnap.glob_v[i][..glob_bytes])?;
+                rs.gpu.htod_async(ks, &rsnap.glob_ks[i][..sc_bytes])?;
+                rs.gpu.htod_async(vs, &rsnap.glob_vs[i][..sc_bytes])?;
+            }
+        }
+        if let Some(df) = &mut self.dflash {
+            if !snap.df_k.is_empty() {
+                df.restore_kv(&self.ranks[0].gpu, &snap.df_k, &snap.df_v, prefix_len, slot)?;
+            }
+        }
+        for rs in &self.ranks {
+            rs.gpu.sync()?;
+        }
+        if slot == 0 {
+            self.pos = prefix_len;
+            self.pp_synced = 0;
+            self.spec_committed_block_start = None;
+        }
+        Ok(())
+    }
+
+    /// Prefill tokens into batch slot `slot` starting at `start_pos` (leaving other slot's KV untouched!).
+    pub fn prefill_slot_with_dflash(
+        &mut self,
+        slot: usize,
+        start_pos: usize,
+        tokens: &[u32],
+    ) -> Result<Vec<Vec<(u32, f32)>>> {
+        if slot == 0 {
+            self.pos = start_pos;
+            return self.prefill_with_dflash(tokens);
+        }
+        anyhow::ensure!(slot < self.batch_slots());
+        let end = start_pos + tokens.len();
+        anyhow::ensure!(end <= self.slot_max_ctx(), "slot {slot} context overflow");
+        let keep_from = end.saturating_sub(SWA_RING_CAP);
+        let mut cur_pos = start_pos;
+        let mut out = Vec::new();
+        let mut remaining = tokens;
+        while !remaining.is_empty() {
+            let len = remaining.len().min(MAX_CHUNK_M);
+            let (chunk, rest) = remaining.split_at(len);
+            remaining = rest;
+            let last = cur_pos + chunk.len() == end;
+            let taps = self.dflash.is_some() && cur_pos + chunk.len() > keep_from;
+            out = self.forward_chunk_impl_at(chunk, cur_pos, last, false, slot, false, None)?;
+            if taps {
+                self.commit_dflash_context_slot(chunk.len(), cur_pos, slot)?;
+            }
+            cur_pos += chunk.len();
+        }
+        Ok(out)
+    }
+
+    /// Commit captured taps into batch slot `slot`'s DFlash-2 ring starting at `start_pos`.
+    pub fn commit_dflash_context_slot(&mut self, n_tokens: usize, start_pos: usize, slot: usize) -> Result<()> {
+        if let Some(df) = &mut self.dflash {
+            let rs = &self.ranks[0];
+            let stride = DFLASH_TAPS.len() * self.cfg.hidden_size * 2;
+            for off in (0..n_tokens).step_by(MAX_CHUNK_M) {
+                let ptr = rs.s.tap_buf.ptr + (off * stride) as u64;
+                df.commit_context_slot(&rs.gpu, ptr, (n_tokens - off).min(MAX_CHUNK_M), start_pos + off, slot)?;
+            }
+            self.ranks[0].gpu.sync()?;
+        }
+        Ok(())
+    }
+
+    /// Draft 15 speculative tokens for batch slot `slot` (`0` or `1`) at `block_pos`.
+    pub fn draft_block_slot(
+        &mut self,
+        slot: usize,
+        anchor_id: u32,
+        block_pos: usize,
+        temperature: f32,
+        uniforms: &[f32; DFLASH_NUM_SLOTS],
+    ) -> Result<DraftBlockResult> {
+        let df = self
+            .dflash
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("DFlash-2 drafter not attached"))?;
+        let gpu0 = &self.ranks[0].gpu;
+        let gpu1 = self.ranks.get(1).map(|r| &r.gpu);
+        let lm_lo = &self.ranks[0].w.lm_head;
+        let q2_lo = self.ranks[0].w.q2_head.as_ref();
+        let (lm_hi, q2_hi, voff_hi) = if let Some(r1) = self.ranks.get(1) {
+            (Some(&r1.w.lm_head), r1.w.q2_head.as_ref(), r1.w.vocab_offset)
+        } else {
+            (None, None, 0)
+        };
+        df.draft_block_slot(
+            gpu0,
+            gpu1,
+            &self.embed,
+            lm_lo,
+            q2_lo,
+            lm_hi,
+            q2_hi,
+            voff_hi,
+            self.exchange.as_mut(),
+            anchor_id,
+            block_pos,
+            temperature,
+            uniforms,
+            self.use_graphs,
+            slot,
+        )
+    }
+
+    /// Verify a 16-node draft tree for batch slot `slot` (`0` or `1`) at `start_pos` (`M=16` CUDA Graph).
+    pub fn forward_tree16_slot(
+        &mut self,
+        slot: usize,
+        start_pos: usize,
+        tokens: &[u32; 16],
+        depths: &[i32; 16],
+        masks: &[u16; 16],
+    ) -> Result<Vec<Vec<(u32, f32)>>> {
+        if slot == 0 {
+            self.pos = start_pos;
+            return self.forward_tree16(tokens, depths, masks);
+        }
+        let masks64: [u64; 16] = masks.map(|m| m as u64);
+        for rs in &self.ranks {
+            rs.gpu.htod_async(rs.s.tree_pos_off.ptr, depths)?;
+            rs.gpu.htod_async(rs.s.tree_mask.ptr, &masks64)?;
+        }
+        self.forward_chunk_impl_at(tokens, start_pos, true, true, slot, false, None)
+    }
+
+    /// True `B=2` Continuous Batching: pack two independent 16-node speculative trees (Slot 0 + Slot 1)
+    /// into ONE single `M=32` Dual-GPU CUDA Graph (`27.0 ms` for BOTH requests simultaneously!!).
+    #[allow(clippy::type_complexity)]
+    pub fn forward_batch2_tree16(
+        &mut self,
+        pos0: usize,
+        t0: (&[u32; 16], &[i32; 16], &[u16; 16]),
+        pos1: usize,
+        t1: (&[u32; 16], &[i32; 16], &[u16; 16]),
+    ) -> Result<Vec<Vec<(u32, f32)>>> {
+        anyhow::ensure!(self.batch_slots() >= 2, "B=2 batching disabled");
+        let mut toks = [0u32; 32];
+        toks[..16].copy_from_slice(t0.0);
+        toks[16..].copy_from_slice(t1.0);
+        let mut depths = [0i32; 32];
+        depths[..16].copy_from_slice(t0.1);
+        depths[16..].copy_from_slice(t1.1);
+        let mut masks = [0u64; 32];
+        for i in 0..16 {
+            masks[i] = t0.2[i] as u64;
+            masks[16 + i] = t1.2[i] as u64;
+        }
+        for rs in &self.ranks {
+            rs.gpu.htod_async(rs.s.tree_pos_off.ptr, &depths)?;
+            rs.gpu.htod_async(rs.s.tree_mask.ptr, &masks)?;
+        }
+        self.pp_synced = self.pp_synced.min(pos0);
+        self.spec_committed_block_start = None;
+        let out = self.forward_chunk_impl_at(
+            &toks,
+            pos0.max(pos1),
+            true,
+            true,
+            0,
+            true,
+            Some([pos0 as i32, pos1 as i32]),
+        )?;
+        Ok(out)
+    }
+
+    /// Compact accepted tree path KV + DFlash-2 context for batch slot `slot` (`0` or `1`)!
+    pub fn commit_verified_tree_dflash_slot(
+        &mut self,
+        slot: usize,
+        block_start: usize,
+        tap_row_offset: usize,
+        accepted_path: &[usize],
+        was_spec: bool,
+    ) -> Result<()> {
+        let path_len = accepted_path.len();
+        assert!(path_len >= 1 && path_len <= 64 && accepted_path[0] == 0);
+        let contiguous = accepted_path.iter().enumerate().all(|(i, &node)| node == i);
+        if slot == 0 {
+            self.pos = block_start + path_len;
+            self.spec_committed_block_start = None;
+        }
+        let h = self.cfg.hidden_size;
+        let tap_base_ptr = self.ranks[0].s.tap_buf.ptr + (tap_row_offset * DFLASH_TAPS.len() * h * 2) as u64;
+        if contiguous {
+            if !was_spec {
+                if let Some(df) = &mut self.dflash {
+                    df.commit_context_slot(&self.ranks[0].gpu, tap_base_ptr, path_len, block_start, slot)?;
+                    self.ranks[0].gpu.sync()?;
+                }
+            }
+            return Ok(());
+        }
+        let mut path_i32 = [0i32; 64];
+        for (i, &node) in accepted_path.iter().enumerate() {
+            path_i32[i] = node as i32;
+        }
+        let n_layers = self.cfg.num_hidden_layers;
+        for rs in &self.ranks {
+            let n_kv = self.cfg.num_key_value_heads / rs.w.tp_size;
+            rs.gpu.htod_async(rs.s.tree_path.ptr, &path_i32[..path_len])?;
+            let mut swa_idx = 0usize;
+            let mut glob_idx = 0usize;
+            for l in 0..n_layers {
+                let is_sliding = self.cfg.is_sliding(l);
+                let (kc, vc, ks, vs) = if is_sliding {
+                    let i = swa_idx;
+                    swa_idx += 1;
+                    rs.kv.layer_ptrs(slot, true, i)
+                } else {
+                    let i = glob_idx;
+                    glob_idx += 1;
+                    rs.kv.layer_ptrs(slot, false, i)
+                };
+                rs.gpu.launch(
+                    rs.k.compact_tree_kv,
+                    (n_kv as u32, 1, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(kc),
+                        Arg::P(vc),
+                        Arg::P(ks),
+                        Arg::P(vs),
+                        Arg::P(rs.s.tree_path.ptr),
+                        Arg::I(block_start as i32),
+                        Arg::I(path_len as i32),
+                        Arg::I(n_kv as i32),
+                        Arg::I(SWA_RING_CAP as i32),
+                        Arg::I(is_sliding as i32),
+                    ],
+                )?;
+            }
+        }
+        if let Some(df) = &mut self.dflash {
+            let rs0 = &self.ranks[0];
+            rs0.gpu.launch(
+                rs0.k.compact_tree_taps,
+                ((((5 * h) / 8) as u32).div_ceil(256), 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(tap_base_ptr),
+                    Arg::P(rs0.s.tree_path.ptr),
+                    Arg::I(h as i32),
+                    Arg::I(path_len as i32),
+                ],
+            )?;
+            df.commit_context_slot(&rs0.gpu, tap_base_ptr, path_len, block_start, slot)?;
+        }
+        for rs in &self.ranks {
+            rs.gpu.sync()?;
+        }
+        Ok(())
     }
 
     /// Forward a slice of tokens starting at `self.pos`, advancing `self.pos += tokens.len()`.
@@ -3970,12 +4476,32 @@ impl MgxEngine {
         compute_logits: bool,
         tree_mode: bool,
     ) -> Result<Vec<Vec<(u32, f32)>>> {
+        let start_pos = self.pos;
+        let out = self.forward_chunk_impl_at(tokens, start_pos, compute_logits, tree_mode, 0, false, None)?;
+        self.pos += tokens.len();
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_chunk_impl_at(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        compute_logits: bool,
+        tree_mode: bool,
+        kv_slot: usize,
+        batch2: bool,
+        b2_pos: Option<[i32; 2]>,
+    ) -> Result<Vec<Vec<(u32, f32)>>> {
         let m = tokens.len();
         let h = self.cfg.hidden_size;
-        let start_pos = self.pos;
-        self.pp_synced = self.pp_synced.min(start_pos);
-        if start_pos + m > self.max_ctx {
-            bail!("context overflow: {} + {} > {}", start_pos, m, self.max_ctx);
+        if kv_slot == 0 && !batch2 {
+            self.pp_synced = self.pp_synced.min(start_pos);
+            if start_pos + m > self.max_ctx {
+                bail!("context overflow: {} + {} > {}", start_pos, m, self.max_ctx);
+            }
+        } else if !batch2 && start_pos + m > self.slot_max_ctx() {
+            bail!("slot {} context overflow: {} + {} > {}", kv_slot, start_pos, m, self.slot_max_ctx());
         }
 
         {
@@ -3991,7 +4517,9 @@ impl MgxEngine {
         for rs in &self.ranks {
             rs.gpu.htod_ptr(rs.s.h.ptr, self.host_stage.host_ptr(), emb_bytes)?;
             rs.gpu.htod_async(rs.s.pos_dev.ptr, &[pos_i32])?;
-            if m > max_multi_lm {
+            if let Some(p2) = b2_pos {
+                rs.gpu.htod_async(rs.s.pos_dev_arr.ptr, &p2)?;
+            } else if m > max_multi_lm {
                 rs.gpu.htod_async(rs.s.pos_dev_arr.ptr, &[pos_last_i32])?;
             }
         }
@@ -3999,16 +4527,16 @@ impl MgxEngine {
         let n_splits = Self::choose_splits(start_pos + m, m);
         let can_graph = self.use_graphs && compute_logits && (m == 1 || m == 16 || m == 32 || (is_nvfp4 && m == 64));
         let capture_taps = self.dflash.is_some();
-        let did_spec_commit = capture_taps && (m == 16 || m == 32 || (is_nvfp4 && m == 64));
+        let did_spec_commit = capture_taps && kv_slot == 0 && (m == 16 || m == 32 || (is_nvfp4 && m == 64));
 
         if can_graph {
-            let key = (m, n_splits, tree_mode);
+            let key = (m, n_splits, tree_mode, kv_slot, batch2);
             if !self.graphs.contains_key(&key) {
                 let mut gexecs = Vec::with_capacity(self.ranks.len());
                 for rs in &self.ranks {
                     let df_ref = if rs.w.rank == 0 { self.dflash.as_ref() } else { None };
                     rs.gpu.begin_capture()?;
-                    Self::enqueue_rank_step(rs, &self.cfg, self.exchange.as_ref(), df_ref, m, n_splits, true, capture_taps, tree_mode, 1)?;
+                    Self::enqueue_rank_step(rs, &self.cfg, self.exchange.as_ref(), df_ref, m, n_splits, true, capture_taps, tree_mode, 1, kv_slot, batch2)?;
                     gexecs.push(rs.gpu.end_capture()?);
                 }
                 self.graphs.insert(key, gexecs);
@@ -4035,15 +4563,15 @@ impl MgxEngine {
                 std::thread::scope(|s| -> Result<()> {
                     let h1 = s.spawn(move || {
                         rs1.gpu.force_bind();
-                        Self::enqueue_rank_step(rs1, cfg, ex, None, m, n_splits, compute_logits, false, tree_mode, flag_val)
+                        Self::enqueue_rank_step(rs1, cfg, ex, None, m, n_splits, compute_logits, false, tree_mode, flag_val, kv_slot, batch2)
                     });
                     rs0.gpu.force_bind();
-                    Self::enqueue_rank_step(rs0, cfg, ex, df_ref, m, n_splits, compute_logits, capture_taps, tree_mode, flag_val)?;
+                    Self::enqueue_rank_step(rs0, cfg, ex, df_ref, m, n_splits, compute_logits, capture_taps, tree_mode, flag_val, kv_slot, batch2)?;
                     h1.join().unwrap()?;
                     Ok(())
                 })?;
             } else {
-                Self::enqueue_rank_step(&self.ranks[0], cfg, ex, df_ref, m, n_splits, compute_logits, capture_taps, tree_mode, flag_val)?;
+                Self::enqueue_rank_step(&self.ranks[0], cfg, ex, df_ref, m, n_splits, compute_logits, capture_taps, tree_mode, flag_val, kv_slot, batch2)?;
             }
         }
 
@@ -4051,8 +4579,9 @@ impl MgxEngine {
         if self.ranks.len() > 1 && !compute_logits {
             self.ranks[1].gpu.sync()?;
         }
-        self.pos += m;
-        self.spec_committed_block_start = if did_spec_commit { Some(start_pos) } else { None };
+        if kv_slot == 0 && !batch2 {
+            self.spec_committed_block_start = if did_spec_commit { Some(start_pos) } else { None };
+        }
 
         if !compute_logits {
             return Ok(Vec::new());
@@ -4562,7 +5091,7 @@ impl MgxEngine {
             std::thread::scope(|s| -> Result<()> {
                 let h1 = s.spawn(move || {
                     rs1.gpu.force_bind();
-                    Self::enqueue_rank_step(rs1, cfg, ex, None, m, n_splits, true, false, false, flag_val)
+                    Self::enqueue_rank_step(rs1, cfg, ex, None, m, n_splits, true, false, false, flag_val, 0, false)
                 });
                 rs0.gpu.force_bind();
                 run_r0(rs0, ev_ref)?;

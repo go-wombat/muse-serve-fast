@@ -19,8 +19,8 @@ services:
     environment:
       HOME: /tmp
       RAYON_NUM_THREADS: "10"
-      # MGX_PP2_PREFILL=1: 3,800-4,150 tok/s prefill, 357-364 tok/s MZE decode (24.0 GB total VRAM, -1.47 GB!)
-      # MGX_PP2_PREFILL=0: 3,046-3,191 tok/s prefill, 335 tok/s MZE decode (16.7 GB total VRAM, -8.7 GB vs baseline!)
+      # MGX_PP2_PREFILL=1: 3,800-4,150 tok/s prefill, 357-364 tok/s B=1 MZE / 347 tok/s ZE, B=2 continuous batching, Multi-Prefix LRU cache (~24.4 GB total VRAM)
+      # MGX_PP2_PREFILL=0: 3,046-3,191 tok/s prefill, 335 tok/s MZE decode (16.7 GB total VRAM)
       MGX_PP2_PREFILL: "1"
       MGX_PP2_MB: "128"
     command:

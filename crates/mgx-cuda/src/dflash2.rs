@@ -373,6 +373,8 @@ pub struct DFlash2Engine {
     pub cfg: DFlash2Config,
     pub vram_bytes: usize,
     pub is_nvfp4: bool,
+    pub batch_slots: usize,
+    pub ring_slot_bytes: usize,
     k: DFlashKernels,
     k_g1: Option<DFlashG1Kernels>,
     fc: QuantMatrix,
@@ -449,8 +451,8 @@ pub struct DFlash2Engine {
     g1_q2_cand_id: Option<Buf>,
     g1_tk_part_v: Option<Buf>,
     g1_tk_part_i: Option<Buf>,
-    // Captured Dual-GPU CUDA Graphs for the full draft step!
-    draft_graph_g0: Option<GraphExec>,
+    // Captured Dual-GPU CUDA Graphs for the full draft step (one per batch slot)!
+    draft_graph_g0: [Option<GraphExec>; 2],
     draft_graph_g1: Option<GraphExec>,
     // Wave-4 Host Ring Log: stores BF16 `ctx_h` per position for instant multi-turn ring restore!
     pub ring_log_ctx_h: Vec<u16>, // [pos * H] BF16 (compact ring history for >512 rollback restore)
@@ -680,6 +682,8 @@ impl DFlash2Engine {
             cfg,
             vram_bytes,
             is_nvfp4: false,
+            batch_slots: 1,
+            ring_slot_bytes: ring_bytes,
             k,
             k_g1,
             fc,
@@ -749,7 +753,7 @@ impl DFlash2Engine {
             g1_q2_cand_id,
             g1_tk_part_v,
             g1_tk_part_i,
-            draft_graph_g0: None,
+            draft_graph_g0: [None, None],
             draft_graph_g1: None,
             ring_log_ctx_h: Vec::new(),
             ring_log_len: 0,
@@ -832,6 +836,7 @@ impl DFlash2Engine {
             + mask_emb_dev.bytes;
 
         let ring_bytes = SWA_RING_CAP * cfg.num_key_value_heads * cfg.head_dim * 2;
+        let batch_slots: usize = if std::env::var("MGX_BATCH2").ok().as_deref() != Some("0") { 2 } else { 1 };
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for l in 0..cfg.num_hidden_layers {
             let lp = format!("blk.{l}");
@@ -912,8 +917,8 @@ impl DFlash2Engine {
             let (wd, sd, gd) = repack_nvfp4_slice(draft_gf, &format!("{lp}.ffn_down.weight"), &format!("{lp}.ffn_down.scale"), 0, h, 0, local_i, 0)?;
             let mlp_dn = QuantMatrix::Nvfp4(upload_nvfp4(gpu0, &wd, &sd, &vec![gd; h / 16], h, local_i)?);
 
-            let k_ring = gpu0.alloc_zeroed(ring_bytes)?;
-            let v_ring = gpu0.alloc_zeroed(ring_bytes)?;
+            let k_ring = gpu0.alloc_zeroed(ring_bytes * batch_slots)?;
+            let v_ring = gpu0.alloc_zeroed(ring_bytes * batch_slots)?;
             let k_blk = gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * kv_full * 2)?;
             let v_blk = gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * kv_full * 2)?;
 
@@ -993,6 +998,8 @@ impl DFlash2Engine {
             cfg,
             vram_bytes,
             is_nvfp4: true,
+            batch_slots,
+            ring_slot_bytes: ring_bytes,
             k,
             k_g1,
             fc,
@@ -1062,7 +1069,7 @@ impl DFlash2Engine {
             g1_q2_cand_id,
             g1_tk_part_v,
             g1_tk_part_i,
-            draft_graph_g0: None,
+            draft_graph_g0: [None, None],
             draft_graph_g1: None,
             ring_log_ctx_h: Vec::new(),
             ring_log_len: 0,
@@ -1274,6 +1281,19 @@ impl DFlash2Engine {
         pos_dev_ptr: u64,
         n_tokens: usize,
     ) -> Result<()> {
+        self.enqueue_commit_context_side_slot(gpu, taps_ptr, pos_dev_ptr, n_tokens, 0)
+    }
+
+    pub fn enqueue_commit_context_side_slot(
+        &self,
+        gpu: &Gpu,
+        taps_ptr: u64,
+        pos_dev_ptr: u64,
+        n_tokens: usize,
+        slot: usize,
+    ) -> Result<()> {
+        assert!(slot < self.batch_slots);
+        let ring_off = (slot * self.ring_slot_bytes) as u64;
         let h = self.cfg.hidden_size;
         let q_full = self.cfg.num_attention_heads * self.cfg.head_dim;
         let kv_full = self.cfg.num_key_value_heads * self.cfg.head_dim;
@@ -1354,8 +1374,8 @@ impl DFlash2Engine {
                     &[
                         Arg::P(self.ctx_kv.ptr),
                         Arg::P(dl.k_norm.ptr),
-                        Arg::P(dl.k_ring.ptr),
-                        Arg::P(dl.v_ring.ptr),
+                        Arg::P(dl.k_ring.ptr + ring_off),
+                        Arg::P(dl.v_ring.ptr + ring_off),
                         Arg::P(pos_dev_ptr),
                         Arg::I(0),
                         Arg::I(n_kv as i32),
@@ -1456,12 +1476,19 @@ impl DFlash2Engine {
         Ok(())
     }
 
-    /// Synchronous context commit on GPU0 main stream (used for prefill & non-16 chunks).
+    /// Synchronous context commit on GPU0 main stream (slot 0).
     pub fn commit_context(&mut self, gpu: &Gpu, taps_ptr: u64, n_tokens: usize, start_pos: usize) -> Result<()> {
+        self.commit_context_slot(gpu, taps_ptr, n_tokens, start_pos, 0)
+    }
+
+    /// Synchronous context commit on GPU0 main stream for batch slot `slot` (`0` or `1`).
+    pub fn commit_context_slot(&mut self, gpu: &Gpu, taps_ptr: u64, n_tokens: usize, start_pos: usize, slot: usize) -> Result<()> {
         if n_tokens == 0 {
             return Ok(());
         }
         assert!(n_tokens <= MAX_CHUNK_M);
+        assert!(slot < self.batch_slots);
+        let ring_off = (slot * self.ring_slot_bytes) as u64;
         let h = self.cfg.hidden_size;
         let q_full = self.cfg.num_attention_heads * self.cfg.head_dim;
         let kv_full = self.cfg.num_key_value_heads * self.cfg.head_dim;
@@ -1542,8 +1569,8 @@ impl DFlash2Engine {
                     &[
                         Arg::P(self.ctx_kv.ptr),
                         Arg::P(dl.k_norm.ptr),
-                        Arg::P(dl.k_ring.ptr),
-                        Arg::P(dl.v_ring.ptr),
+                        Arg::P(dl.k_ring.ptr + ring_off),
+                        Arg::P(dl.v_ring.ptr + ring_off),
                         Arg::P(0),
                         Arg::I(start_pos as i32),
                         Arg::I(n_kv as i32),
@@ -1630,8 +1657,8 @@ impl DFlash2Engine {
                 &[
                     Arg::P(self.ctx_kv.ptr),
                     Arg::P(dl.k_norm.ptr),
-                    Arg::P(dl.k_ring.ptr),
-                    Arg::P(dl.v_ring.ptr),
+                    Arg::P(dl.k_ring.ptr + ring_off),
+                    Arg::P(dl.v_ring.ptr + ring_off),
                     Arg::P(0),
                     Arg::I(start_pos as i32),
                     Arg::I(n_kv as i32),
@@ -1640,6 +1667,39 @@ impl DFlash2Engine {
                     Arg::F(self.cfg.rms_norm_eps),
                 ],
             )?;
+        }
+        Ok(())
+    }
+
+    /// Snapshot contiguous `[0..len)` FP16 K/V ring bytes for Multi-Prefix LRU KV Cache (`len <= 2048`).
+    pub fn snapshot_kv(&self, gpu: &Gpu, len: usize, slot: usize) -> Result<(Vec<Vec<u8>>, Vec<Vec<u8>>)> {
+        assert!(slot < self.batch_slots && len <= SWA_RING_CAP);
+        let ring_off = (slot * self.ring_slot_bytes) as u64;
+        let bytes = len * self.cfg.num_key_value_heads * self.cfg.head_dim * 2;
+        let mut ks = Vec::with_capacity(self.layers.len());
+        let mut vs = Vec::with_capacity(self.layers.len());
+        for dl in &self.layers {
+            ks.push(gpu.download::<u8>(dl.k_ring.ptr + ring_off, bytes)?);
+            vs.push(gpu.download::<u8>(dl.v_ring.ptr + ring_off, bytes)?);
+        }
+        Ok((ks, vs))
+    }
+
+    /// Restore contiguous `[0..prefix_len)` FP16 K/V ring bytes from host snapshot into `slot`.
+    pub fn restore_kv(
+        &mut self,
+        gpu: &Gpu,
+        k_snaps: &[Vec<u8>],
+        v_snaps: &[Vec<u8>],
+        prefix_len: usize,
+        slot: usize,
+    ) -> Result<()> {
+        assert!(slot < self.batch_slots && prefix_len <= SWA_RING_CAP);
+        let ring_off = (slot * self.ring_slot_bytes) as u64;
+        let bytes = prefix_len * self.cfg.num_key_value_heads * self.cfg.head_dim * 2;
+        for (l, dl) in self.layers.iter().enumerate() {
+            gpu.htod_async(dl.k_ring.ptr + ring_off, &k_snaps[l][..bytes])?;
+            gpu.htod_async(dl.v_ring.ptr + ring_off, &v_snaps[l][..bytes])?;
         }
         Ok(())
     }
@@ -2477,7 +2537,10 @@ impl DFlash2Engine {
         q2_lo: Option<&Q2LmHead>,
         ex: Option<&Tp2Exchange>,
         flag_val: u32,
+        slot: usize,
     ) -> Result<()> {
+        assert!(slot < self.batch_slots);
+        let ring_off = (slot * self.ring_slot_bytes) as u64;
         let h = self.cfg.hidden_size;
         let n_q = self.cfg.num_attention_heads;
         let n_kv = self.cfg.num_key_value_heads;
@@ -2681,7 +2744,7 @@ impl DFlash2Engine {
                 128,
                 0,
                 &[
-                    Arg::P(self.q_rot.ptr), Arg::P(dl.k_ring.ptr), Arg::P(dl.v_ring.ptr),
+                    Arg::P(self.q_rot.ptr), Arg::P(dl.k_ring.ptr + ring_off), Arg::P(dl.v_ring.ptr + ring_off),
                     Arg::P(dl.k_blk.ptr), Arg::P(dl.v_blk.ptr),
                     Arg::P(self.df_part_o.ptr), Arg::P(self.df_part_ml.ptr),
                     Arg::P(self.pos_dev.ptr), Arg::I(n_q as i32), Arg::I(n_kv as i32),
@@ -3020,9 +3083,34 @@ impl DFlash2Engine {
         Ok(())
     }
 
-    /// Draft 15 tokens + full 15x16x16 CandidateSelector lattice starting after `anchor_id` at `block_pos`.
+    /// Draft 15 tokens + full 15x16x16 CandidateSelector lattice starting after `anchor_id` at `block_pos` (slot 0).
     #[allow(clippy::too_many_arguments)]
     pub fn draft_block(
+        &mut self,
+        gpu0: &Gpu,
+        gpu1: Option<&Gpu>,
+        embed: &HostEmbedTable,
+        lm_head_lo: &QuantMatrix,
+        q2_lo: Option<&Q2LmHead>,
+        lm_head_hi: Option<&QuantMatrix>,
+        q2_hi: Option<&Q2LmHead>,
+        vocab_offset_hi: usize,
+        ex: Option<&mut Tp2Exchange>,
+        anchor_id: u32,
+        block_pos: usize,
+        temperature: f32,
+        uniforms: &[f32; DFLASH_NUM_SLOTS],
+        use_graphs: bool,
+    ) -> Result<DraftBlockResult> {
+        self.draft_block_slot(
+            gpu0, gpu1, embed, lm_head_lo, q2_lo, lm_head_hi, q2_hi, vocab_offset_hi,
+            ex, anchor_id, block_pos, temperature, uniforms, use_graphs, 0,
+        )
+    }
+
+    /// Draft 15 tokens for batch slot `slot` (`0` or `1`) using its dedicated captured CUDA Graph!
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_block_slot(
         &mut self,
         gpu0: &Gpu,
         gpu1: Option<&Gpu>,
@@ -3038,7 +3126,9 @@ impl DFlash2Engine {
         temperature: f32,
         uniforms: &[f32; DFLASH_NUM_SLOTS],
         use_graphs: bool,
+        slot: usize,
     ) -> Result<DraftBlockResult> {
+        assert!(slot < self.batch_slots);
         let h = self.cfg.hidden_size;
         {
             let dst: &mut [u16] = self.host_anchor_emb.as_mut_slice();
@@ -3051,15 +3141,17 @@ impl DFlash2Engine {
         gpu0.htod_async(self.anchor_dev.ptr, &[anchor_i32])?;
 
         if use_graphs {
-            if self.draft_graph_g0.is_none() {
+            if self.draft_graph_g0[slot].is_none() {
                 gpu0.begin_capture()?;
-                self.enqueue_draft_core_g0(gpu0, lm_head_lo, q2_lo, ex.as_deref(), 1)?;
-                self.draft_graph_g0 = Some(gpu0.end_capture()?);
+                self.enqueue_draft_core_g0(gpu0, lm_head_lo, q2_lo, ex.as_deref(), 1, slot)?;
+                self.draft_graph_g0[slot] = Some(gpu0.end_capture()?);
 
-                if let (Some(g1), Some(lm_hi), Some(ex_ref)) = (gpu1, lm_head_hi, ex.as_deref()) {
-                    g1.begin_capture()?;
-                    self.enqueue_g1_draft(g1, lm_hi, q2_hi, vocab_offset_hi, ex_ref, 1)?;
-                    self.draft_graph_g1 = Some(g1.end_capture()?);
+                if self.draft_graph_g1.is_none() {
+                    if let (Some(g1), Some(lm_hi), Some(ex_ref)) = (gpu1, lm_head_hi, ex.as_deref()) {
+                        g1.begin_capture()?;
+                        self.enqueue_g1_draft(g1, lm_hi, q2_hi, vocab_offset_hi, ex_ref, 1)?;
+                        self.draft_graph_g1 = Some(g1.end_capture()?);
+                    }
                 }
             }
             if let Some(ex_mut) = ex.as_deref_mut() {
@@ -3081,20 +3173,22 @@ impl DFlash2Engine {
             if let (Some(g1), Some(gr1)) = (gpu1, self.draft_graph_g1.as_ref()) {
                 g1.launch_graph(gr1)?;
             }
-            gpu0.launch_graph(self.draft_graph_g0.as_ref().unwrap())?;
+            gpu0.launch_graph(self.draft_graph_g0[slot].as_ref().unwrap())?;
         } else {
             let flag_val = ex.as_deref_mut().map(|e| e.next_epoch()).unwrap_or(1);
             if let (Some(g1), Some(lm_hi), Some(ex_ref)) = (gpu1, lm_head_hi, ex.as_deref()) {
                 self.enqueue_g1_draft(g1, lm_hi, q2_hi, vocab_offset_hi, ex_ref, flag_val)?;
             }
-            self.enqueue_draft_core_g0(gpu0, lm_head_lo, q2_lo, ex.as_deref(), flag_val)?;
+            self.enqueue_draft_core_g0(gpu0, lm_head_lo, q2_lo, ex.as_deref(), flag_val, slot)?;
         }
 
         gpu0.sync()?;
+        if let Some(g1) = gpu1 {
+            g1.sync()?;
+        }
 
         let cands_raw: &[i32] = self.host_cand_i.as_slice();
         let scores_raw: &[f32] = self.host_scores.as_slice();
-
         let mut cand_ids = [[0u32; DFLASH_TOP_K]; DFLASH_NUM_SLOTS];
         let mut scores = [[[0.0f32; DFLASH_TOP_K]; DFLASH_TOP_K]; DFLASH_NUM_SLOTS];
         for e in 0..DFLASH_NUM_SLOTS {

@@ -24,6 +24,18 @@ pub const MAX_CHUNK_M: usize = 512;
 pub const SWA_RING_CAP: usize = 2592;
 pub const TOPK_EXCHANGE: usize = 64;
 
+#[derive(Clone)]
+pub struct KvPrefixSnapshot {
+    pub keys: Vec<u32>,
+    pub len: usize,
+}
+
+impl KvPrefixSnapshot {
+    pub fn bytes(&self) -> usize {
+        self.keys.len() * 4
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Topology {
@@ -1195,6 +1207,70 @@ impl MgxEngine {
         _masks: &[u64; 64],
     ) -> Result<Vec<Vec<(u32, f32)>>> {
         bail!("forward_tree64 unsupported on Metal backend")
+    }
+
+    pub fn batch_slots(&self) -> usize {
+        1
+    }
+
+    pub fn slot_max_ctx(&self) -> usize {
+        self.max_ctx
+    }
+
+    pub fn capture_prefix_snapshot_slot(&self, _slot: usize, _keys: Vec<u32>) -> Result<KvPrefixSnapshot> {
+        bail!("prefix KV snapshots unsupported on Metal backend")
+    }
+
+    pub fn restore_prefix_snapshot_slot(&mut self, _slot: usize, _snap: &KvPrefixSnapshot, _prefix_len: usize) -> Result<()> {
+        bail!("prefix KV snapshots unsupported on Metal backend")
+    }
+
+    pub fn prefill_slot_with_dflash(&mut self, _slot: usize, _start_pos: usize, _tokens: &[u32]) -> Result<Vec<Vec<(u32, f32)>>> {
+        bail!("multi-slot prefill unsupported on Metal backend")
+    }
+
+    pub fn draft_block_slot(
+        &mut self,
+        _slot: usize,
+        anchor_id: u32,
+        _block_pos: usize,
+        temperature: f32,
+        uniforms: &[f32; DFLASH_NUM_SLOTS],
+    ) -> Result<DraftBlockResult> {
+        self.draft_block(anchor_id, temperature, uniforms)
+    }
+
+    pub fn forward_tree16_slot(
+        &mut self,
+        _slot: usize,
+        _start_pos: usize,
+        tokens: &[u32; 16],
+        depths: &[i32; 16],
+        masks: &[u16; 16],
+    ) -> Result<Vec<Vec<(u32, f32)>>> {
+        self.forward_tree16(tokens, depths, masks)
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn forward_batch2_tree16(
+        &mut self,
+        _pos0: usize,
+        _t0: (&[u32; 16], &[i32; 16], &[u16; 16]),
+        _pos1: usize,
+        _t1: (&[u32; 16], &[i32; 16], &[u16; 16]),
+    ) -> Result<Vec<Vec<(u32, f32)>>> {
+        bail!("batch2 unsupported on Metal backend")
+    }
+
+    pub fn commit_verified_tree_dflash_slot(
+        &mut self,
+        _slot: usize,
+        block_start: usize,
+        _tap_row_offset: usize,
+        accepted_path: &[usize],
+        _was_spec: bool,
+    ) -> Result<()> {
+        self.commit_verified_tree_dflash(block_start, accepted_path)
     }
 
     pub fn draft_block_chained(

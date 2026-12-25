@@ -23,7 +23,7 @@ use mgx_core::chat::{
     TOK_EOT, TOK_IMAGE_END, TOK_IMAGE_START, TOK_PATCH,
 };
 use mgx_core::vision::{image_prefix_tag, EncodedImage, ImageInput};
-use crate::backend::{MgxEngine, DFLASH_BLOCK_SIZE, DFLASH_NUM_SLOTS, DFLASH_TOP_K};
+use crate::backend::{KvPrefixSnapshot, MgxEngine, DFLASH_BLOCK_SIZE, DFLASH_NUM_SLOTS, DFLASH_TOP_K};
 use rust_embed::RustEmbed;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -34,8 +34,9 @@ use crate::gaad::{GaaDRuntime, VocabBytes};
 use crate::sampling::{
     build_hybrid_tree, chain_thresh_for_mode, collect_rejected_branch, exp_race_draw,
     peek_block1_leaf15, sample_from_dist, sample_residual, target_dist, target_dist_gaad,
-    verify_linear_ze, verify_ze_tree16, verify_ze_tree32, verify_ze_tree64, GaaDStepCtx,
-    HybridTree, SampleParams, SpecGovernor, SpecMode, Tree32Policy, TreeCostTracker, XorShift64,
+    verify_linear_ze, verify_ze_tree16, verify_ze_tree32, verify_ze_tree64, DraftTree16,
+    GaaDStepCtx, HybridTree, SampleParams, SpecGovernor, SpecMode, Tree32Policy, TreeCostTracker,
+    XorShift64,
 };
 use crate::suffix::{linear_draft_tree16, SuffixDrafterV5};
 
@@ -62,6 +63,7 @@ pub struct ServeConfig {
 #[derive(Debug, Clone, Default)]
 struct LiveStats {
     state: &'static str,
+    active_slots: usize,
     prompt_tokens: usize,
     cached_prompt_tokens: usize,
     decoded_tokens: usize,
@@ -70,6 +72,9 @@ struct LiveStats {
     avg_tok_per_step: f64,
     total_tokens_served: usize,
     total_requests: usize,
+    prefix_cache_entries: usize,
+    prefix_cache_hits: usize,
+    batch2_steps: usize,
 }
 
 enum StreamEvent {
@@ -124,7 +129,272 @@ fn req_id(prefix: &str) -> String {
     format!("{prefix}-{}-{n}", unix_ts())
 }
 
+const PREFIX_CACHE_MAX_ENTRIES: usize = 6;
+const PREFIX_CACHE_MAX_BYTES: usize = 512 * 1024 * 1024;
+const PREFIX_CACHE_MIN_LEN: usize = 48;
+const PREFIX_CACHE_MAX_LEN: usize = 2048;
+
+fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
+    let lim = a.len().min(b.len());
+    let mut i = 0usize;
+    while i < lim && a[i] == b[i] {
+        i += 1;
+    }
+    i
+}
+
+fn clamp_prefix_boundary(
+    mut common: usize,
+    prompt_len: usize,
+    img_spans: &[(usize, Arc<EncodedImage>)],
+) -> usize {
+    if common >= prompt_len {
+        common = prompt_len.saturating_sub(1);
+    }
+    for (s, enc) in img_spans {
+        if common > *s && common < s + enc.n_tokens {
+            common = *s;
+        }
+    }
+    common
+}
+
+/// Zero-VRAM Host-RAM Multi-Prefix LRU KV Cache (Target both GPUs + DFlash-2)!
+/// Restores any matching prompt prefix (<= 2048 tok) in ~5-10 ms even after 1,000+ `<thought>`
+/// tokens or alternating across multiple system prompts / JSON schemas.
+#[derive(Default)]
+struct PrefixCache {
+    entries: Vec<KvPrefixSnapshot>, // LRU at front, MRU at back
+    total_bytes: usize,
+}
+
+impl PrefixCache {
+    fn find_best(
+        &mut self,
+        cache_keys: &[u32],
+        img_spans: &[(usize, Arc<EncodedImage>)],
+    ) -> Option<(usize, usize)> {
+        let mut best_idx = None;
+        let mut best_len = 0usize;
+        for (idx, snap) in self.entries.iter().enumerate() {
+            let c = clamp_prefix_boundary(
+                common_prefix_len(&snap.keys, cache_keys),
+                cache_keys.len(),
+                img_spans,
+            );
+            if c >= PREFIX_CACHE_MIN_LEN && c > best_len {
+                best_len = c;
+                best_idx = Some(idx);
+            }
+        }
+        let idx = best_idx?;
+        let snap = self.entries.remove(idx);
+        self.entries.push(snap);
+        Some((self.entries.len() - 1, best_len))
+    }
+
+    fn insert(&mut self, snap: KvPrefixSnapshot) {
+        if snap.bytes() > PREFIX_CACHE_MAX_BYTES {
+            return;
+        }
+        // Skip if an existing snapshot already covers this prefix.
+        for idx in 0..self.entries.len() {
+            let c = common_prefix_len(&self.entries[idx].keys, &snap.keys);
+            if c >= snap.len.saturating_sub(8) && self.entries[idx].len >= snap.len {
+                let existing = self.entries.remove(idx);
+                self.entries.push(existing);
+                return;
+            }
+            // Replace strictly shorter prefix in-place (multi-turn growth!).
+            if c == self.entries[idx].len && snap.len > self.entries[idx].len {
+                let old = self.entries.remove(idx);
+                self.total_bytes = self.total_bytes.saturating_sub(old.bytes());
+                break;
+            }
+        }
+        self.total_bytes += snap.bytes();
+        self.entries.push(snap);
+        while self.entries.len() > PREFIX_CACHE_MAX_ENTRIES
+            || (self.entries.len() > 1 && self.total_bytes > PREFIX_CACHE_MAX_BYTES)
+        {
+            let evicted = self.entries.remove(0);
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes());
+        }
+    }
+}
+
+struct ActiveSeq<'a> {
+    job: GenJob,
+    prompt_len: usize,
+    prefix_used: usize,
+    prefill_ms: f64,
+    t_dec0: Instant,
+    max_tok: usize,
+    pos: usize,
+    anchor: u32,
+    rng: XorShift64,
+    gaad: Option<GaaDRuntime>,
+    parser: StreamSegmentParser,
+    decoder: Box<dyn FnMut(u32) -> Result<Option<String>> + 'a>,
+    acc_content: String,
+    completion_tokens: usize,
+    n_steps: usize,
+    tool_call_count: usize,
+    finish_reason: &'static str,
+    stopped: bool,
+    had_error: bool,
+    history: Vec<u32>,
+    suffix_drafter: SuffixDrafterV5,
+    gov: SpecGovernor,
+    adaptive: Option<crate::sampling::AdaptiveZe>,
+    cost_tracker: TreeCostTracker,
+    chain_thresh: f64,
+}
+
+impl<'a> ActiveSeq<'a> {
+    fn is_done(&self, has_dflash2: bool, ctx_lim: usize) -> bool {
+        let min_room = if has_dflash2 { DFLASH_BLOCK_SIZE } else { 1 };
+        self.stopped || self.completion_tokens >= self.max_tok || self.pos + min_room >= ctx_lim
+    }
+
+    fn emit_token(&mut self, tid: u32) -> bool {
+        let is_end = tid == TOK_EOS || tid == TOK_EOT;
+        let mut should_stop = false;
+        let piece_opt = if is_end {
+            Some(String::new())
+        } else {
+            match (self.decoder)(tid) {
+                Ok(Some(text)) => Some(text),
+                Ok(None) => None,
+                Err(e) => {
+                    let _ = self.job.tx.send(StreamEvent::Error(e.to_string()));
+                    self.had_error = true;
+                    should_stop = true;
+                    None
+                }
+            }
+        };
+        if let Some(piece) = piece_opt {
+            let d = self.parser.push(tid, &piece);
+            if let Some(ref mut g) = self.gaad {
+                g.on_committed_token(tid, self.parser.in_user_content());
+            }
+            if !d.content.is_empty() {
+                self.acc_content.push_str(&d.content);
+            }
+            if !d.reasoning.is_empty() || !d.content.is_empty() {
+                if self
+                    .job
+                    .tx
+                    .send(StreamEvent::Delta {
+                        reasoning: d.reasoning,
+                        content: d.content,
+                    })
+                    .is_err()
+                {
+                    self.finish_reason = "cancelled";
+                    should_stop = true;
+                }
+            }
+            if !should_stop {
+                for tc in d.tool_calls {
+                    let idx = self.tool_call_count;
+                    self.tool_call_count += 1;
+                    if self
+                        .job
+                        .tx
+                        .send(StreamEvent::ToolCall {
+                            index: idx,
+                            id: tc.id,
+                            name: tc.name,
+                            arguments: tc.arguments,
+                        })
+                        .is_err()
+                    {
+                        self.finish_reason = "cancelled";
+                        should_stop = true;
+                        break;
+                    }
+                }
+            }
+            if !should_stop && is_end {
+                self.finish_reason = if self.tool_call_count > 0 {
+                    "tool_calls"
+                } else {
+                    "stop"
+                };
+                should_stop = true;
+            }
+            if !should_stop {
+                for s in &self.job.stop {
+                    if !s.is_empty() && self.acc_content.ends_with(s) {
+                        self.finish_reason = if self.tool_call_count > 0 {
+                            "tool_calls"
+                        } else {
+                            "stop"
+                        };
+                        should_stop = true;
+                        break;
+                    }
+                }
+            }
+        } else if !should_stop {
+            if let Some(ref mut g) = self.gaad {
+                if self.parser.in_user_content() {
+                    g.on_committed_token(tid, true);
+                }
+            }
+        }
+        should_stop
+    }
+
+    fn finish(self, slot_cached: &mut Vec<u32>, stats: &Arc<Mutex<LiveStats>>) {
+        *slot_cached = self.history;
+        if self.had_error {
+            return;
+        }
+        let decode_ms = self.t_dec0.elapsed().as_secs_f64() * 1e3;
+        let avg_tok_per_step = if self.n_steps > 0 {
+            self.completion_tokens as f64 / self.n_steps as f64
+        } else {
+            1.0
+        };
+        if let Ok(mut st) = stats.lock() {
+            st.decoded_tokens = self.completion_tokens;
+            st.decode_tok_per_sec = self.completion_tokens as f64 / (decode_ms / 1e3).max(1e-6);
+            st.avg_tok_per_step = avg_tok_per_step;
+            st.total_tokens_served += self.completion_tokens;
+        }
+        let _ = self.job.tx.send(StreamEvent::Done {
+            prompt_tokens: self.prompt_len,
+            cached_tokens: self.prefix_used,
+            completion_tokens: self.completion_tokens,
+            prefill_ms: self.prefill_ms,
+            decode_ms,
+            avg_tok_per_step,
+            finish_reason: self.finish_reason,
+        });
+    }
+}
+
+fn can_run_concurrent(
+    eng: &MgxEngine,
+    spec_mode: SpecMode,
+    existing: &ActiveSeq<'_>,
+    incoming: &GenJob,
+) -> bool {
+    if eng.batch_slots() < 2 || !eng.has_dflash2() || spec_mode == SpecMode::Linear {
+        return false;
+    }
+    if !incoming.images.is_empty() {
+        return false;
+    }
+    let lim = eng.slot_max_ctx();
+    incoming.prompt_ids.len() + 64 < lim && existing.pos + 64 < lim
+}
+
 /// Spawn the dedicated OS thread owning `MgxEngine` (CUDA contexts are thread-affine).
+/// Supports Multi-Prefix LRU Host-RAM KV Cache + True `B=2` Continuous Batching!
 fn spawn_engine_worker(
     mut eng: MgxEngine,
     tok: Arc<Tokenizer>,
@@ -135,47 +405,210 @@ fn spawn_engine_worker(
 ) -> mpsc::UnboundedSender<GenJob> {
     let (tx, mut rx) = mpsc::unbounded_channel::<GenJob>();
     std::thread::spawn(move || {
-        let mut cached_tokens: Vec<u32> = Vec::new();
-        let mut suffix_drafter = SuffixDrafterV5::new(tok.clone());
-        while let Some(job) = rx.blocking_recv() {
-            let res = run_single_job(
-                &mut eng,
-                &tok,
-                &vocab,
-                burst_edit,
-                spec_mode,
-                &mut cached_tokens,
-                &mut suffix_drafter,
-                &stats,
-                &job,
-            );
-            if let Err(e) = res {
-                let _ = job.tx.send(StreamEvent::Error(format!("{e:#}")));
+        let mut slot_cached: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
+        let mut prefix_cache = PrefixCache::default();
+        let mut active: [Option<ActiveSeq<'_>>; 2] = [None, None];
+        let mut pending: Option<GenJob> = None;
+        let has_dflash2 = eng.has_dflash2();
+
+        loop {
+            // 1. When completely idle, block on next incoming job (or pull pending).
+            if active[0].is_none() && active[1].is_none() {
+                if let Ok(mut st) = stats.lock() {
+                    st.state = "idle";
+                    st.active_slots = 0;
+                    st.prefix_cache_entries = prefix_cache.entries.len();
+                }
+                let job = match pending.take() {
+                    Some(j) => j,
+                    None => match rx.blocking_recv() {
+                        Some(j) => j,
+                        None => break,
+                    },
+                };
+                match admit_job_into_slot(
+                    0,
+                    &mut eng,
+                    &tok,
+                    &vocab,
+                    burst_edit,
+                    spec_mode,
+                    &mut slot_cached[0],
+                    &mut prefix_cache,
+                    &stats,
+                    job,
+                ) {
+                    Ok(seq) => {
+                        if seq.is_done(has_dflash2, eng.max_ctx) {
+                            let over_half = seq.history.len() > eng.slot_max_ctx();
+                            seq.finish(&mut slot_cached[0], &stats);
+                            if over_half {
+                                slot_cached[1].clear();
+                            }
+                        } else {
+                            active[0] = Some(seq);
+                        }
+                    }
+                    Err((job, e)) => {
+                        let _ = job.tx.send(StreamEvent::Error(format!("{e:#}")));
+                    }
+                }
+                continue;
             }
-            if let Ok(mut st) = stats.lock() {
-                st.state = "idle";
+
+            // 2. Continuous-batching admission: fill any free slot immediately from queue!
+            if (active[0].is_none() || active[1].is_none()) && pending.is_none() {
+                if let Ok(j) = rx.try_recv() {
+                    pending = Some(j);
+                }
+            }
+            if let Some(next_job) = pending.take() {
+                let free_slot = if active[0].is_none() {
+                    Some(0usize)
+                } else if active[1].is_none() {
+                    Some(1usize)
+                } else {
+                    None
+                };
+                if let Some(slot) = free_slot {
+                    let other_slot = 1 - slot;
+                    let can_join = active[other_slot]
+                        .as_ref()
+                        .is_some_and(|other| can_run_concurrent(&eng, spec_mode, other, &next_job));
+                    if can_join {
+                        match admit_job_into_slot(
+                            slot,
+                            &mut eng,
+                            &tok,
+                            &vocab,
+                            burst_edit,
+                            spec_mode,
+                            &mut slot_cached[slot],
+                            &mut prefix_cache,
+                            &stats,
+                            next_job,
+                        ) {
+                            Ok(seq) => {
+                                let lim = if slot == 0 { eng.max_ctx } else { eng.slot_max_ctx() };
+                                if seq.is_done(has_dflash2, lim) {
+                                    seq.finish(&mut slot_cached[slot], &stats);
+                                } else {
+                                    active[slot] = Some(seq);
+                                }
+                            }
+                            Err((job, e)) => {
+                                let _ = job.tx.send(StreamEvent::Error(format!("{e:#}")));
+                            }
+                        }
+                    } else {
+                        pending = Some(next_job);
+                    }
+                } else {
+                    pending = Some(next_job);
+                }
+            }
+
+            // 3. Step active request(s): packed B=2 M=32 CUDA Graph OR full-speed B=1 solo!
+            let (a0, a1) = active.split_at_mut(1);
+            match (&mut a0[0], &mut a1[0]) {
+                (Some(s0), Some(s1)) => {
+                    let slot_lim = eng.slot_max_ctx();
+                    if s1.pos + DFLASH_BLOCK_SIZE >= slot_lim {
+                        s1.finish_reason = "length";
+                        s1.stopped = true;
+                    } else if s0.pos + DFLASH_BLOCK_SIZE >= slot_lim {
+                        if let Err(e) = step_slot1_solo(&mut eng, burst_edit, spec_mode, s1) {
+                            let _ = s1.job.tx.send(StreamEvent::Error(format!("{e:#}")));
+                            s1.had_error = true;
+                            s1.stopped = true;
+                        }
+                    } else {
+                        if let Ok(mut st) = stats.lock() {
+                            st.state = "decode(B=2)";
+                            st.active_slots = 2;
+                            st.batch2_steps += 1;
+                            st.prefix_cache_entries = prefix_cache.entries.len();
+                        }
+                        if let Err(e) = step_batch2(&mut eng, burst_edit, spec_mode, s0, s1) {
+                            let msg = format!("{e:#}");
+                            let _ = s0.job.tx.send(StreamEvent::Error(msg.clone()));
+                            let _ = s1.job.tx.send(StreamEvent::Error(msg));
+                            s0.had_error = true;
+                            s1.had_error = true;
+                            s0.stopped = true;
+                            s1.stopped = true;
+                        }
+                    }
+                }
+                (Some(s0), None) => {
+                    if let Ok(mut st) = stats.lock() {
+                        st.state = "decode";
+                        st.active_slots = 1;
+                        st.prefix_cache_entries = prefix_cache.entries.len();
+                    }
+                    if let Err(e) = step_slot0_solo(&mut eng, burst_edit, spec_mode, s0) {
+                        let _ = s0.job.tx.send(StreamEvent::Error(format!("{e:#}")));
+                        s0.had_error = true;
+                        s0.stopped = true;
+                    }
+                }
+                (None, Some(s1)) => {
+                    if let Ok(mut st) = stats.lock() {
+                        st.state = "decode";
+                        st.active_slots = 1;
+                        st.prefix_cache_entries = prefix_cache.entries.len();
+                    }
+                    if let Err(e) = step_slot1_solo(&mut eng, burst_edit, spec_mode, s1) {
+                        let _ = s1.job.tx.send(StreamEvent::Error(format!("{e:#}")));
+                        s1.had_error = true;
+                        s1.stopped = true;
+                    }
+                }
+                (None, None) => {}
+            }
+
+            // 4. Immediately drain any finished slot so the next step can refill it!
+            if active[0]
+                .as_ref()
+                .is_some_and(|s| s.is_done(has_dflash2, eng.max_ctx))
+            {
+                let s0 = active[0].take().unwrap();
+                let over_half = s0.history.len() > eng.slot_max_ctx();
+                s0.finish(&mut slot_cached[0], &stats);
+                if over_half {
+                    slot_cached[1].clear();
+                }
+            }
+            if active[1]
+                .as_ref()
+                .is_some_and(|s| s.is_done(has_dflash2, eng.slot_max_ctx()))
+            {
+                let s1 = active[1].take().unwrap();
+                s1.finish(&mut slot_cached[1], &stats);
             }
         }
     });
     tx
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_single_job(
+#[allow(clippy::too_many_arguments, clippy::result_large_err)]
+fn admit_job_into_slot<'a>(
+    slot: usize,
     eng: &mut MgxEngine,
-    tok: &Arc<Tokenizer>,
+    tok: &'a Arc<Tokenizer>,
     vocab: &Arc<VocabBytes>,
     burst_edit: bool,
     spec_mode: SpecMode,
-    cached_tokens: &mut Vec<u32>,
-    suffix_drafter: &mut SuffixDrafterV5,
+    slot_cached: &mut Vec<u32>,
+    prefix_cache: &mut PrefixCache,
     stats: &Arc<Mutex<LiveStats>>,
-    job: &GenJob,
-) -> Result<()> {
-    // Expand multimodal `<|patch|>` placeholders into `<|image_start|> + N*<|patch|> + <|image_end|>`
-    // with collision-free synthetic high-bit prefix-cache keys (matching q4x!).
-    let (expanded_ids, cache_keys, img_spans): (Vec<u32>, Vec<u32>, Vec<(usize, Arc<EncodedImage>)>) =
+    job: GenJob,
+) -> std::result::Result<ActiveSeq<'a>, (GenJob, anyhow::Error)> {
+    let ctx_lim = if slot == 0 { eng.max_ctx } else { eng.slot_max_ctx() };
+
+    let prep = (|| -> Result<(Vec<u32>, Vec<u32>, Vec<(usize, Arc<EncodedImage>)>)> {
         if !job.images.is_empty() {
+            anyhow::ensure!(slot == 0, "multimodal prefill only supported on slot 0");
             let mut encoded: Vec<(Arc<EncodedImage>, u32)> = Vec::with_capacity(job.images.len());
             for img in &job.images {
                 let enc = eng.encode_image_raw(&img.bytes)?;
@@ -209,47 +642,73 @@ fn run_single_job(
                 "image placeholder mismatch: matched {img_idx} of {} images",
                 encoded.len()
             );
-            (exp, keys, spans)
+            Ok((exp, keys, spans))
         } else {
-            (job.prompt_ids.clone(), job.prompt_ids.clone(), Vec::new())
-        };
+            Ok((job.prompt_ids.clone(), job.prompt_ids.clone(), Vec::new()))
+        }
+    })();
+
+    let (expanded_ids, cache_keys, img_spans) = match prep {
+        Ok(v) => v,
+        Err(e) => return Err((job, e)),
+    };
 
     let prompt_len = expanded_ids.len();
-    anyhow::ensure!(prompt_len > 0, "empty prompt");
-    anyhow::ensure!(
-        prompt_len + 16 <= eng.max_ctx,
-        "prompt ({prompt_len} tok) exceeds context window ({})",
-        eng.max_ctx
-    );
+    if prompt_len == 0 {
+        return Err((job, anyhow::anyhow!("empty prompt")));
+    }
+    if prompt_len + 16 > ctx_lim {
+        return Err((
+            job,
+            anyhow::anyhow!("prompt ({prompt_len} tok) exceeds context window ({ctx_lim})"),
+        ));
+    }
 
-    // Exact KV prefix reuse: find longest common prefix with cached KV (text + hashed images).
-    let mut common = 0usize;
-    let max_cmp = cached_tokens.len().min(prompt_len);
-    while common < max_cmp && cached_tokens[common] == cache_keys[common] {
-        common += 1;
-    }
-    // Always re-evaluate at least the final prompt token so we get fresh logits & anchor!
-    if common == prompt_len {
-        common = prompt_len.saturating_sub(1);
-    }
-    // Never split mid-image span if prefix boundary landed inside an image.
-    for (s, enc) in &img_spans {
-        if common > *s && common < s + enc.n_tokens {
-            common = *s;
+    // 1. Compare live slot rollback (0 ms!) vs Multi-Prefix Host-RAM LRU Cache (~5-10 ms restore!).
+    let live_common = clamp_prefix_boundary(
+        common_prefix_len(slot_cached, &cache_keys),
+        prompt_len,
+        &img_spans,
+    );
+    let rollback = slot_cached.len().saturating_sub(live_common);
+    let max_rollback: usize = if cfg!(feature = "metal") { 2048 } else { 512 };
+    let live_usable = if live_common > 0 && rollback <= max_rollback {
+        live_common
+    } else {
+        0
+    };
+    let snap_match = if img_spans.is_empty() {
+        prefix_cache.find_best(&cache_keys, &img_spans)
+    } else {
+        None
+    };
+    let snap_usable = snap_match.map(|(_, c)| c).unwrap_or(0);
+
+    let t_pre0 = Instant::now();
+    let mut prefix_used = 0usize;
+    let mut hit_host_cache = false;
+    if live_usable > 0 && live_usable >= snap_usable {
+        prefix_used = live_usable;
+        if slot == 0 {
+            eng.pos = prefix_used;
+        }
+        slot_cached.truncate(prefix_used);
+    } else if let Some((snap_idx, snap_common)) = snap_match {
+        if eng
+            .restore_prefix_snapshot_slot(slot, &prefix_cache.entries[snap_idx], snap_common)
+            .is_ok()
+        {
+            prefix_used = snap_common;
+            hit_host_cache = true;
+            slot_cached.clear();
+            slot_cached.extend_from_slice(&cache_keys[..prefix_used]);
         }
     }
-    let rollback = cached_tokens.len().saturating_sub(common);
-    // SWA-2048 ring buffer cap is 4096 on Metal (2592 on CUDA), so rollback up to 512 is always
-    // exact on CUDA and up to 2048 is exact on Metal!
-    let max_rollback: usize = if cfg!(feature = "metal") { 2048 } else { 512 };
-    let can_reuse = common > 0 && rollback <= max_rollback;
-    let prefix_used = if can_reuse { common } else { 0 };
     if prefix_used == 0 {
-        eng.reset();
-        cached_tokens.clear();
-    } else {
-        eng.pos = prefix_used;
-        cached_tokens.truncate(prefix_used);
+        if slot == 0 {
+            eng.reset();
+        }
+        slot_cached.clear();
     }
 
     if let Ok(mut st) = stats.lock() {
@@ -258,28 +717,55 @@ fn run_single_job(
         st.cached_prompt_tokens = prefix_used;
         st.decoded_tokens = 0;
         st.total_requests += 1;
+        if hit_host_cache {
+            st.prefix_cache_hits += 1;
+        }
+        st.prefix_cache_entries = prefix_cache.entries.len();
     }
 
     let suffix = &expanded_ids[prefix_used..];
     let has_suffix_img = img_spans
         .iter()
         .any(|(s, enc)| *s + enc.n_tokens > prefix_used);
-    let t_pre0 = Instant::now();
-    let first = if has_suffix_img {
-        eng.prefill_multimodal_with_dflash(suffix, &img_spans)?
+    let first_res = if has_suffix_img {
+        eng.prefill_multimodal_with_dflash(suffix, &img_spans)
     } else if eng.has_dflash2() {
-        eng.prefill_with_dflash(suffix)?
+        eng.prefill_slot_with_dflash(slot, prefix_used, suffix)
     } else {
-        eng.forward(suffix)?
+        eng.forward(suffix)
     };
+    let first = match first_res {
+        Ok(f) => f,
+        Err(e) => return Err((job, e)),
+    };
+
+    // Snapshot new prefix into Host-RAM LRU cache when uncached or extended by >= 256 tokens!
+    if img_spans.is_empty()
+        && prompt_len >= 64
+        && prompt_len <= PREFIX_CACHE_MAX_LEN
+        && (prefix_used == 0 || prompt_len - prefix_used >= 256)
+    {
+        if let Ok(snap) = eng.capture_prefix_snapshot_slot(slot, cache_keys.clone()) {
+            prefix_cache.insert(snap);
+            if let Ok(mut st) = stats.lock() {
+                st.prefix_cache_entries = prefix_cache.entries.len();
+            }
+        }
+    }
+
     let prefill_ms = t_pre0.elapsed().as_secs_f64() * 1e3;
-    cached_tokens.extend_from_slice(&cache_keys[prefix_used..]);
+    let mut history = Vec::with_capacity(prompt_len + job.max_tokens.min(4096));
+    history.extend_from_slice(&cache_keys);
+    slot_cached.clear();
+    slot_cached.extend_from_slice(&cache_keys);
+
+    let mut suffix_drafter = SuffixDrafterV5::new(tok.clone());
     if burst_edit {
-        suffix_drafter.on_prefill(cached_tokens.len());
+        suffix_drafter.on_prefill(history.len());
     }
 
     let mut rng = XorShift64::new(job.params.seed);
-    let mut gaad = job.response_format.as_ref().and_then(|rf| {
+    let gaad = job.response_format.as_ref().and_then(|rf| {
         GaaDRuntime::from_response_format(rf, tok.clone(), vocab.clone(), job.force_user_recipient)
     });
     let p0 = target_dist_gaad(
@@ -289,600 +775,715 @@ fn run_single_job(
         job.params.top_p,
         gaad.as_ref().and_then(|g| g.active.then_some((g, &g.state))),
     );
-    let mut anchor = if spec_mode != SpecMode::Linear && job.params.temperature > 1e-5 {
-        exp_race_draw(&p0, job.params.seed, eng.pos).0
+    let anchor = if spec_mode != SpecMode::Linear && job.params.temperature > 1e-5 {
+        exp_race_draw(&p0, job.params.seed, prompt_len).0
     } else {
         sample_from_dist(&p0, rng.next_f32())
     };
-    let mut parser =
+    let parser =
         StreamSegmentParser::with_tool_schemas(job.force_user_recipient, job.tool_schemas.clone());
-
-    let mut acc_content = String::new();
-    let mut completion_tokens = 0usize;
-    let mut n_steps = 0usize;
-    let mut tool_call_count = 0usize;
-    let mut finish_reason: &'static str = "length";
-    let mut decoder = tok.decode_stream(Vec::new(), DecodeOptions::keep_specials());
-
-    macro_rules! check_stop_and_emit {
-        ($tid:expr) => {{
-            let tid: u32 = $tid;
-            let is_end = tid == TOK_EOS || tid == TOK_EOT;
-            let mut should_stop = false;
-            let piece_opt = if is_end {
-                Some(String::new())
-            } else {
-                match decoder.step(&[tid]) {
-                    Ok(Some(text)) => Some(text),
-                    Ok(None) => None,
-                    Err(e) => {
-                        let _ = job.tx.send(StreamEvent::Error(e.to_string()));
-                        should_stop = true;
-                        None
-                    }
-                }
-            };
-            if let Some(piece) = piece_opt {
-                let d = parser.push(tid, &piece);
-                if let Some(ref mut g) = gaad {
-                    g.on_committed_token(tid, parser.in_user_content());
-                }
-                if !d.content.is_empty() {
-                    acc_content.push_str(&d.content);
-                }
-                if !d.reasoning.is_empty() || !d.content.is_empty() {
-                    if job
-                        .tx
-                        .send(StreamEvent::Delta {
-                            reasoning: d.reasoning,
-                            content: d.content,
-                        })
-                        .is_err()
-                    {
-                        finish_reason = "cancelled";
-                        should_stop = true;
-                    }
-                }
-                if !should_stop {
-                    for tc in d.tool_calls {
-                        let idx = tool_call_count;
-                        tool_call_count += 1;
-                        if job
-                            .tx
-                            .send(StreamEvent::ToolCall {
-                                index: idx,
-                                id: tc.id,
-                                name: tc.name,
-                                arguments: tc.arguments,
-                            })
-                            .is_err()
-                        {
-                            finish_reason = "cancelled";
-                            should_stop = true;
-                            break;
-                        }
-                    }
-                }
-                if !should_stop && is_end {
-                    finish_reason = if tool_call_count > 0 { "tool_calls" } else { "stop" };
-                    should_stop = true;
-                }
-                if !should_stop {
-                    for s in &job.stop {
-                        if !s.is_empty() && acc_content.ends_with(s) {
-                            finish_reason = if tool_call_count > 0 { "tool_calls" } else { "stop" };
-                            should_stop = true;
-                            break;
-                        }
-                    }
-                }
-            } else if !should_stop {
-                // Multi-byte UTF-8 partial token still advances byte-level GaaD state cleanly!
-                if let Some(ref mut g) = gaad {
-                    if parser.in_user_content() {
-                        g.on_committed_token(tid, true);
-                    }
-                }
-            }
-            should_stop
-        }};
-    }
+    let mut raw_dec = tok.decode_stream(Vec::new(), DecodeOptions::keep_specials());
+    let decoder: Box<dyn FnMut(u32) -> Result<Option<String>> + 'a> =
+        Box::new(move |tid| raw_dec.step(&[tid]).map_err(|e| anyhow::anyhow!("{e}")));
 
     if let Ok(mut st) = stats.lock() {
-        st.state = "decode";
         st.prefill_tok_per_sec = (suffix.len() as f64) / (prefill_ms / 1e3).max(1e-6);
     }
 
-    let t_dec0 = Instant::now();
-    let max_tok = job.max_tokens.min(eng.max_ctx.saturating_sub(prompt_len + 16));
+    let max_tok = job.max_tokens.min(ctx_lim.saturating_sub(prompt_len + 16));
+    let adaptive = (spec_mode == SpecMode::TreeZe && job.params.temperature > 1e-5)
+        .then(crate::sampling::AdaptiveZe::new);
+    let cost_tracker = TreeCostTracker::new(eng.is_nvfp4());
+    let chain_thresh = chain_thresh_for_mode(spec_mode);
+
+    let mut seq = ActiveSeq {
+        job,
+        prompt_len,
+        prefix_used,
+        prefill_ms,
+        t_dec0: Instant::now(),
+        max_tok,
+        pos: prompt_len,
+        anchor,
+        rng,
+        gaad,
+        parser,
+        decoder,
+        acc_content: String::new(),
+        completion_tokens: 0,
+        n_steps: 0,
+        tool_call_count: 0,
+        finish_reason: "length",
+        stopped: false,
+        had_error: false,
+        history,
+        suffix_drafter,
+        gov: SpecGovernor::default(),
+        adaptive,
+        cost_tracker,
+        chain_thresh,
+    };
+
+    if max_tok == 0 {
+        seq.stopped = true;
+    } else if seq.emit_token(anchor) {
+        seq.stopped = true;
+    } else {
+        seq.completion_tokens += 1;
+    }
+    Ok(seq)
+}
+
+fn draft_slot_tree16(
+    slot: usize,
+    eng: &mut MgxEngine,
+    burst_edit: bool,
+    seq: &mut ActiveSeq<'_>,
+) -> Result<(DraftTree16, bool)> {
+    let gaad_step = seq.gaad.as_ref().map(|rt| GaaDStepCtx {
+        rt,
+        gate: seq.parser.user_gate(),
+    });
+    let gaad_has_forced = seq.gaad.as_ref().is_some_and(|g| {
+        g.active && g.schema.strict_compact && !g.forced_chain_from(&g.state).is_empty()
+    });
+    if burst_edit && !gaad_has_forced {
+        if let Some(m) = seq.suffix_drafter.draft_high_conf(&seq.history, seq.anchor) {
+            return Ok((linear_draft_tree16(seq.anchor, &m), true));
+        }
+    }
+    let mut uniforms = [0.0f32; DFLASH_NUM_SLOTS];
+    for u in &mut uniforms {
+        *u = seq.rng.next_f32();
+    }
+    let dr = eng.draft_block_slot(
+        slot,
+        seq.anchor,
+        seq.pos,
+        seq.job.params.temperature,
+        &uniforms,
+    )?;
+    let ranking = if let Some(policy) = &mut seq.adaptive {
+        let r = policy.pick_ranking(&seq.history);
+        policy.record_candidates(seq.history.len(), seq.anchor, &dr, seq.pos, &seq.job.params);
+        r
+    } else {
+        (0.36, 1.0, 0.0)
+    };
+    let sd_arg = if burst_edit {
+        Some(&mut seq.suffix_drafter)
+    } else {
+        None
+    };
+    let ht = build_hybrid_tree(
+        seq.anchor,
+        &dr,
+        None,
+        &seq.history,
+        sd_arg,
+        gaad_step.as_ref(),
+        seq.pos,
+        seq.job.params.temperature,
+        seq.job.params.seed,
+        ranking,
+        &seq.cost_tracker,
+        false,
+        false,
+    );
+    match ht {
+        HybridTree::Tree16(t) => Ok((t, false)),
+        _ => unreachable!("can_use_32=false always produces Tree16"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_tree_accept(
+    seq: &mut ActiveSeq<'_>,
+    block_start: usize,
+    acc_path: &[usize],
+    acc_toks: &[u32],
+    bonus_tok: u32,
+    used_suffix: bool,
+    rej_seq: &[u32],
+    burst_edit: bool,
+    step_us: f64,
+) {
+    seq.pos = block_start + acc_path.len();
+    if used_suffix {
+        seq.suffix_drafter.on_accept(acc_toks.len(), bonus_tok);
+    } else if let Some(policy) = &mut seq.adaptive {
+        policy.observe_tree(acc_toks.len() + 1, step_us);
+    }
+    seq.history.push(seq.anchor);
+    seq.history.extend_from_slice(acc_toks);
+    if burst_edit && rej_seq.len() >= 3 {
+        seq.suffix_drafter.observe_rejected(&seq.history, rej_seq);
+    }
+    if seq.adaptive.is_none() {
+        seq.gov.observe_draft(acc_toks.len() + 1);
+    }
+    seq.n_steps += 1;
+
+    for &tok_id in acc_toks {
+        if seq.completion_tokens >= seq.max_tok || seq.emit_token(tok_id) {
+            seq.stopped = true;
+            break;
+        }
+        seq.completion_tokens += 1;
+    }
+    if !seq.stopped && seq.completion_tokens < seq.max_tok {
+        if seq.emit_token(bonus_tok) {
+            seq.stopped = true;
+        } else {
+            seq.completion_tokens += 1;
+            seq.anchor = bonus_tok;
+        }
+    }
+}
+
+/// True `B=2` Continuous-Batching Step: packs Slot 0 + Slot 1 (`2 x 16` draft trees)
+/// into ONE `M=32` Dual-GPU CUDA Graph (`~27 ms` verify for BOTH requests simultaneously)!
+fn step_batch2(
+    eng: &mut MgxEngine,
+    burst_edit: bool,
+    spec_mode: SpecMode,
+    s0: &mut ActiveSeq<'_>,
+    s1: &mut ActiveSeq<'_>,
+) -> Result<()> {
+    let round = Instant::now();
+    let b0 = s0.pos;
+    let b1 = s1.pos;
+    let (t0, suf0) = draft_slot_tree16(0, eng, burst_edit, s0)?;
+    let (t1, suf1) = draft_slot_tree16(1, eng, burst_edit, s1)?;
+
+    let v_out = eng.forward_batch2_tree16(
+        b0,
+        (&t0.tokens, &t0.depths, &t0.masks),
+        b1,
+        (&t1.tokens, &t1.depths, &t1.masks),
+    )?;
+
+    let is_mze = spec_mode == SpecMode::TreeMze;
+    let g0 = s0.gaad.as_ref().map(|rt| GaaDStepCtx {
+        rt,
+        gate: s0.parser.user_gate(),
+    });
+    let (p0, a0, bonus0) = verify_ze_tree16(&t0, &v_out[0..16], b0, &s0.job.params, is_mze, g0.as_ref());
+    let rej0 = if burst_edit {
+        collect_rejected_branch(&t0.tokens, &t0.children, &p0)
+    } else {
+        Default::default()
+    };
+
+    let g1 = s1.gaad.as_ref().map(|rt| GaaDStepCtx {
+        rt,
+        gate: s1.parser.user_gate(),
+    });
+    let (p1, a1, bonus1) = verify_ze_tree16(&t1, &v_out[16..32], b1, &s1.job.params, is_mze, g1.as_ref());
+    let rej1 = if burst_edit {
+        collect_rejected_branch(&t1.tokens, &t1.children, &p1)
+    } else {
+        Default::default()
+    };
+
+    eng.commit_verified_tree_dflash_slot(0, b0, 0, &p0, true)?;
+    eng.commit_verified_tree_dflash_slot(1, b1, 16, &p1, true)?;
+
+    let step_us = round.elapsed().as_micros() as f64;
+    apply_tree_accept(s0, b0, &p0, &a0, bonus0, suf0, &rej0, burst_edit, step_us);
+    apply_tree_accept(s1, b1, &p1, &a1, bonus1, suf1, &rej1, burst_edit, step_us);
+    Ok(())
+}
+
+/// Solo decode step for Slot 1 when Slot 0 just drained and no replacement job is waiting.
+fn step_slot1_solo(
+    eng: &mut MgxEngine,
+    burst_edit: bool,
+    spec_mode: SpecMode,
+    s1: &mut ActiveSeq<'_>,
+) -> Result<()> {
+    let round = Instant::now();
+    let b1 = s1.pos;
+    let (t1, suf1) = draft_slot_tree16(1, eng, burst_edit, s1)?;
+    let v_out = eng.forward_tree16_slot(1, b1, &t1.tokens, &t1.depths, &t1.masks)?;
+    let g1 = s1.gaad.as_ref().map(|rt| GaaDStepCtx {
+        rt,
+        gate: s1.parser.user_gate(),
+    });
+    let (p1, a1, bonus1) = verify_ze_tree16(
+        &t1,
+        &v_out,
+        b1,
+        &s1.job.params,
+        spec_mode == SpecMode::TreeMze,
+        g1.as_ref(),
+    );
+    let rej1 = if burst_edit {
+        collect_rejected_branch(&t1.tokens, &t1.children, &p1)
+    } else {
+        Default::default()
+    };
+    eng.commit_verified_tree_dflash_slot(1, b1, 0, &p1, true)?;
+    let step_us = round.elapsed().as_micros() as f64;
+    apply_tree_accept(s1, b1, &p1, &a1, bonus1, suf1, &rej1, burst_edit, step_us);
+    Ok(())
+}
+
+/// Full-speed `B=1` solo decode step on Slot 0 (Wide64 / Wide32 / Chain2 / Tree32 / Tree16 / Tree64).
+fn step_slot0_solo(
+    eng: &mut MgxEngine,
+    burst_edit: bool,
+    spec_mode: SpecMode,
+    seq: &mut ActiveSeq<'_>,
+) -> Result<()> {
+    eng.pos = seq.pos;
 
     if !eng.has_dflash2() {
-        while completion_tokens < max_tok {
-            if check_stop_and_emit!(anchor) {
-                break;
-            }
-            completion_tokens += 1;
-            n_steps += 1;
-            let step = eng.forward(&[anchor])?;
-            cached_tokens.push(anchor);
-            let pd = target_dist_gaad(
-                &step[0],
-                job.params.temperature,
-                job.params.top_k,
-                job.params.top_p,
-                gaad.as_ref().and_then(|g| g.active.then_some((g, &g.state))),
-            );
-            anchor = sample_from_dist(&pd, rng.next_f32());
+        let step = eng.forward(&[seq.anchor])?;
+        seq.pos = eng.pos;
+        seq.history.push(seq.anchor);
+        seq.n_steps += 1;
+        let pd = target_dist_gaad(
+            &step[0],
+            seq.job.params.temperature,
+            seq.job.params.top_k,
+            seq.job.params.top_p,
+            seq.gaad.as_ref().and_then(|g| g.active.then_some((g, &g.state))),
+        );
+        let next_tok = sample_from_dist(&pd, seq.rng.next_f32());
+        if seq.emit_token(next_tok) {
+            seq.stopped = true;
+        } else {
+            seq.completion_tokens += 1;
+            seq.anchor = next_tok;
         }
-    } else {
-        let mut gov = SpecGovernor::default();
-        let mut adaptive = (spec_mode == SpecMode::TreeZe && job.params.temperature > 1e-5)
-            .then(crate::sampling::AdaptiveZe::new);
-        let mut cost_tracker = TreeCostTracker::new(eng.is_nvfp4());
-        let chain_thresh = chain_thresh_for_mode(spec_mode);
-        let mut stopped = check_stop_and_emit!(anchor);
-        if !stopped {
-            completion_tokens += 1;
-        }
-        while !stopped && completion_tokens < max_tok && eng.pos + DFLASH_BLOCK_SIZE < eng.max_ctx {
-            let round = Instant::now();
-            let gaad_step = gaad.as_ref().map(|rt| GaaDStepCtx {
-                rt,
-                gate: parser.user_gate(),
-            });
-            let gaad_has_forced = gaad.as_ref().is_some_and(|g| {
-                g.active && g.schema.strict_compact && !g.forced_chain_from(&g.state).is_empty()
-            });
+        return Ok(());
+    }
 
-            // Wave-8: Confidence-gated ultra-wide M=64 CUDA-graphed linear burst-edit verify (NVFP4)!
-            // Proven +13.4 tok/s on exact ZE (324.4 tok/s); opt-in on MZE via MGX_WIDE64=1.
-            let wide64_enabled = match std::env::var("MGX_WIDE64").ok().as_deref() {
-                Some("1") | Some("true") => true,
-                Some("0") | Some("false") => false,
-                _ => spec_mode == SpecMode::TreeZe,
-            };
-            if burst_edit
-                && wide64_enabled
-                && !gaad_has_forced
-                && (job.params.temperature <= 1e-5 || spec_mode != SpecMode::Linear)
-                && cfg!(not(feature = "metal"))
-                && eng.is_nvfp4()
-                && eng.pos + 64 < eng.max_ctx
-            {
-                if let Some(draft63) = suffix_drafter.draft_wide64(cached_tokens, anchor) {
-                    let block_start = eng.pos;
-                    let mut blk64 = [0u32; 64];
-                    blk64[0] = anchor;
-                    blk64[1..].copy_from_slice(&draft63);
-                    let v_out = eng.forward_linear64(&blk64)?;
-                    let (acc_toks, bonus_tok) = verify_linear_ze(
-                        &draft63,
-                        &v_out,
-                        block_start,
-                        &job.params,
-                        spec_mode == SpecMode::TreeMze,
-                        gaad_step.as_ref(),
-                    );
-                    eng.commit_verified_dflash(block_start, acc_toks.len() + 1)?;
-                    suffix_drafter.on_accept(acc_toks.len(), bonus_tok);
-                    cached_tokens.push(anchor);
-                    cached_tokens.extend_from_slice(&acc_toks);
-                    if acc_toks.len() + 3 <= draft63.len() {
-                        suffix_drafter.observe_rejected(cached_tokens, &draft63[acc_toks.len()..]);
-                    }
-                    if adaptive.is_none() {
-                        gov.observe_draft(acc_toks.len() + 1);
-                    }
-                    n_steps += 1;
+    let round = Instant::now();
+    let gaad_step = seq.gaad.as_ref().map(|rt| GaaDStepCtx {
+        rt,
+        gate: seq.parser.user_gate(),
+    });
+    let gaad_has_forced = seq.gaad.as_ref().is_some_and(|g| {
+        g.active && g.schema.strict_compact && !g.forced_chain_from(&g.state).is_empty()
+    });
 
-                    for &tok_id in &acc_toks {
-                        if completion_tokens >= max_tok || check_stop_and_emit!(tok_id) {
-                            stopped = true;
-                            break;
-                        }
-                        completion_tokens += 1;
-                    }
-                    if !stopped && completion_tokens < max_tok {
-                        if check_stop_and_emit!(bonus_tok) {
-                            stopped = true;
-                        } else {
-                            completion_tokens += 1;
-                            anchor = bonus_tok;
-                        }
-                    }
-                    continue;
-                }
-            }
-
-            // Wave-5D: Confidence-gated wide M=32 CUDA-graphed linear burst-edit verify!
-            if burst_edit
-                && !gaad_has_forced
-                && (job.params.temperature <= 1e-5 || spec_mode != SpecMode::Linear)
-                && eng.pos + 32 < eng.max_ctx
-            {
-                if let Some(draft31) = suffix_drafter.draft_wide(cached_tokens, anchor) {
-                    let block_start = eng.pos;
-                    let mut blk32 = [0u32; 32];
-                    blk32[0] = anchor;
-                    blk32[1..].copy_from_slice(&draft31);
-                    let v_out = eng.forward_linear32(&blk32)?;
-                    let (acc_toks, bonus_tok) = verify_linear_ze(
-                        &draft31,
-                        &v_out,
-                        block_start,
-                        &job.params,
-                        spec_mode == SpecMode::TreeMze,
-                        gaad_step.as_ref(),
-                    );
-                    eng.commit_verified_dflash(block_start, acc_toks.len() + 1)?;
-                    suffix_drafter.on_accept(acc_toks.len(), bonus_tok);
-                    cached_tokens.push(anchor);
-                    cached_tokens.extend_from_slice(&acc_toks);
-                    if acc_toks.len() + 3 <= draft31.len() {
-                        suffix_drafter.observe_rejected(cached_tokens, &draft31[acc_toks.len()..]);
-                    }
-                    if adaptive.is_none() {
-                        gov.observe_draft(acc_toks.len() + 1);
-                    }
-                    n_steps += 1;
-
-                    for &tok_id in &acc_toks {
-                        if completion_tokens >= max_tok || check_stop_and_emit!(tok_id) {
-                            stopped = true;
-                            break;
-                        }
-                        completion_tokens += 1;
-                    }
-                    if !stopped && completion_tokens < max_tok {
-                        if check_stop_and_emit!(bonus_tok) {
-                            stopped = true;
-                        } else {
-                            completion_tokens += 1;
-                            anchor = bonus_tok;
-                        }
-                    }
-                    continue;
-                }
-            }
-
-            let mut used_suffix = false;
-            let mut draft_ids = [0u32; DFLASH_NUM_SLOTS];
-            let mut cand_ids = [[0u32; DFLASH_TOP_K]; DFLASH_NUM_SLOTS];
-            let mut q_probs = [[0.0f32; DFLASH_TOP_K]; DFLASH_NUM_SLOTS];
-
-            if burst_edit
-                && !gaad_has_forced
-                && (job.params.temperature <= 1e-5 || spec_mode != SpecMode::Linear)
-            {
-                if let Some(m) = suffix_drafter.draft_high_conf(cached_tokens, anchor) {
-                    draft_ids = m;
-                    used_suffix = true;
-                }
-            }
-
-            if !used_suffix
-                && !gaad_has_forced
-                && !adaptive
-                    .as_ref()
-                    .map_or_else(|| gov.should_draft(), |policy| policy.should_draft())
-            {
-                let block_start = eng.pos;
-                let step = eng.forward(&[anchor])?;
-                eng.commit_dflash_context(1, block_start)?;
-                cached_tokens.push(anchor);
-                let pd = target_dist_gaad(
-                    &step[0],
-                    job.params.temperature,
-                    job.params.top_k,
-                    job.params.top_p,
-                    gaad.as_ref().and_then(|g| g.active.then_some((g, &g.state))),
-                );
-                let next_tok = if spec_mode != SpecMode::Linear && job.params.temperature > 1e-5 {
-                    exp_race_draw(&pd, job.params.seed, block_start).0
-                } else {
-                    sample_from_dist(&pd, rng.next_f32())
-                };
-                n_steps += 1;
-                if let Some(policy) = &mut adaptive {
-                    policy.observe_single(round.elapsed().as_micros() as f64);
-                }
-                if check_stop_and_emit!(next_tok) {
-                    stopped = true;
-                } else {
-                    completion_tokens += 1;
-                    anchor = next_tok;
-                }
-                continue;
-            }
-
-            let mut dr_opt = None;
-            if !used_suffix {
-                let mut uniforms = [0.0f32; DFLASH_NUM_SLOTS];
-                for u in &mut uniforms {
-                    *u = rng.next_f32();
-                }
-                let dr = eng.draft_block(anchor, job.params.temperature, &uniforms)?;
-                draft_ids = dr.draft_ids;
-                cand_ids = dr.cand_ids;
-                q_probs = dr.q_probs;
-                dr_opt = Some(dr);
-            }
-
+    // Wave-8: Confidence-gated ultra-wide M=64 CUDA-graphed linear burst-edit verify (NVFP4)!
+    // Proven +13.4 tok/s on exact ZE (324.4 tok/s); opt-in on MZE via MGX_WIDE64=1.
+    let wide64_enabled = match std::env::var("MGX_WIDE64").ok().as_deref() {
+        Some("1") | Some("true") => true,
+        Some("0") | Some("false") => false,
+        _ => spec_mode == SpecMode::TreeZe,
+    };
+    if burst_edit
+        && wide64_enabled
+        && !gaad_has_forced
+        && (seq.job.params.temperature <= 1e-5 || spec_mode != SpecMode::Linear)
+        && cfg!(not(feature = "metal"))
+        && eng.is_nvfp4()
+        && eng.pos + 64 < eng.max_ctx
+    {
+        if let Some(draft63) = seq.suffix_drafter.draft_wide64(&seq.history, seq.anchor) {
             let block_start = eng.pos;
-            if spec_mode != SpecMode::Linear {
-                let can_use_32 = cfg!(not(feature = "metal")) && eng.pos + 32 < eng.max_ctx;
-                let can_use_64 = cfg!(not(feature = "metal")) && eng.is_nvfp4() && eng.pos + 64 < eng.max_ctx;
-                let mut used_chain2 = false;
-                let hybrid_tree = if used_suffix {
-                    HybridTree::Tree16(linear_draft_tree16(anchor, &draft_ids))
-                } else {
-                    let dr = dr_opt.as_ref().unwrap();
-                    let ranking = if let Some(policy) = &mut adaptive {
-                        let r = policy.pick_ranking(cached_tokens);
-                        policy.record_candidates(
-                            cached_tokens.len(),
-                            anchor,
-                            dr,
-                            block_start,
-                            &job.params,
-                        );
-                        r
-                    } else {
-                        (0.36, 1.0, 0.0)
-                    };
-                    let mut dr2_holder = None;
-                    if can_use_32
-                        && cost_tracker.policy != Tree32Policy::Off
-                        && chain_thresh < 0.999
-                    {
-                        if let Some((leaf15_tok, _log_reach15, log_q15, trunk16)) = peek_block1_leaf15(
-                            anchor,
-                            dr,
-                            gaad_step.as_ref(),
-                            block_start,
-                            job.params.temperature,
-                            job.params.seed,
-                            ranking,
-                        ) {
-                            let q_prod15 = log_q15.exp();
-                            let suf_already_covers = burst_edit
-                                && suffix_drafter
-                                    .query_continuation(cached_tokens, &trunk16, 6, 15)
-                                    .is_some_and(|(_, cont)| cont.len() >= 10);
-                            if q_prod15 >= chain_thresh && !suf_already_covers {
-                                let mut uniforms2 = [0.0f32; DFLASH_NUM_SLOTS];
-                                for u in &mut uniforms2 {
-                                    *u = rng.next_f32();
-                                }
-                                let dr2 = eng.draft_block_chained(
-                                    leaf15_tok,
-                                    block_start,
-                                    job.params.temperature,
-                                    &uniforms2,
-                                )?;
-                                dr2_holder = Some((leaf15_tok, dr2));
-                                used_chain2 = true;
-                            }
-                        }
-                    }
-                    let dr2_arg = dr2_holder.as_ref().map(|(tok, d)| (*tok, d));
-                    let sd_arg = if burst_edit { Some(&mut *suffix_drafter) } else { None };
-                    build_hybrid_tree(
-                        anchor,
-                        dr,
-                        dr2_arg,
-                        cached_tokens,
-                        sd_arg,
-                        gaad_step.as_ref(),
-                        block_start,
-                        job.params.temperature,
-                        job.params.seed,
-                        ranking,
-                        &cost_tracker,
-                        can_use_32,
-                        can_use_64,
-                    )
-                };
-                let (acc_path, acc_toks, bonus_tok, used_tree32, rej_seq) = match hybrid_tree {
-                    HybridTree::Tree16(tree) => {
-                        let v_out = eng.forward_tree16(&tree.tokens, &tree.depths, &tree.masks)?;
-                        let (p, a, b) = verify_ze_tree16(
-                            &tree,
-                            &v_out,
-                            block_start,
-                            &job.params,
-                            spec_mode == SpecMode::TreeMze,
-                            gaad_step.as_ref(),
-                        );
-                        let rej = if burst_edit {
-                            collect_rejected_branch(&tree.tokens, &tree.children, &p)
-                        } else {
-                            Default::default()
-                        };
-                        let mut p64 = smallvec::SmallVec::<[usize; 64]>::new();
-                        p64.extend_from_slice(&p);
-                        let mut a64 = smallvec::SmallVec::<[u32; 64]>::new();
-                        a64.extend_from_slice(&a);
-                        (p64, a64, b, false, rej)
-                    }
-                    HybridTree::Tree32(tree) => {
-                        let v_out = eng.forward_tree32(&tree.tokens, &tree.depths, &tree.masks)?;
-                        let (p, a, b) = verify_ze_tree32(
-                            &tree,
-                            &v_out,
-                            block_start,
-                            &job.params,
-                            spec_mode == SpecMode::TreeMze,
-                            gaad_step.as_ref(),
-                        );
-                        let rej = if burst_edit {
-                            collect_rejected_branch(&tree.tokens, &tree.children, &p)
-                        } else {
-                            Default::default()
-                        };
-                        let mut p64 = smallvec::SmallVec::<[usize; 64]>::new();
-                        p64.extend_from_slice(&p);
-                        let mut a64 = smallvec::SmallVec::<[u32; 64]>::new();
-                        a64.extend_from_slice(&a);
-                        (p64, a64, b, true, rej)
-                    }
-                    HybridTree::Tree64(tree) => {
-                        let v_out = eng.forward_tree64(&tree.tokens, &tree.depths, &tree.masks)?;
-                        let (p, a, b) = verify_ze_tree64(
-                            &tree,
-                            &v_out,
-                            block_start,
-                            &job.params,
-                            spec_mode == SpecMode::TreeMze,
-                            gaad_step.as_ref(),
-                        );
-                        let rej = if burst_edit {
-                            collect_rejected_branch(&tree.tokens, &tree.children, &p)
-                        } else {
-                            Default::default()
-                        };
-                        (p, a, b, true, rej)
-                    }
-                };
-                eng.commit_verified_tree_dflash(block_start, &acc_path)?;
-                let step_us = round.elapsed().as_micros() as f64;
-                if used_suffix {
-                    suffix_drafter.on_accept(acc_toks.len(), bonus_tok);
-                } else {
-                    if !used_chain2 {
-                        cost_tracker.observe(used_tree32, step_us);
-                    }
-                    if let Some(policy) = &mut adaptive {
-                        policy.observe_tree(acc_toks.len() + 1, step_us);
-                    }
-                }
-                cached_tokens.push(anchor);
-                cached_tokens.extend_from_slice(&acc_toks);
-                if burst_edit && rej_seq.len() >= 3 {
-                    suffix_drafter.observe_rejected(cached_tokens, &rej_seq);
-                }
-                if adaptive.is_none() {
-                    gov.observe_draft(acc_toks.len() + 1);
-                }
-                n_steps += 1;
-
-                for &tok_id in &acc_toks {
-                    if completion_tokens >= max_tok || check_stop_and_emit!(tok_id) {
-                        stopped = true;
-                        break;
-                    }
-                    completion_tokens += 1;
-                }
-                if !stopped && completion_tokens < max_tok {
-                    if check_stop_and_emit!(bonus_tok) {
-                        stopped = true;
-                    } else {
-                        completion_tokens += 1;
-                        anchor = bonus_tok;
-                    }
-                }
-                continue;
+            let mut blk64 = [0u32; 64];
+            blk64[0] = seq.anchor;
+            blk64[1..].copy_from_slice(&draft63);
+            let v_out = eng.forward_linear64(&blk64)?;
+            let (acc_toks, bonus_tok) = verify_linear_ze(
+                &draft63,
+                &v_out,
+                block_start,
+                &seq.job.params,
+                spec_mode == SpecMode::TreeMze,
+                gaad_step.as_ref(),
+            );
+            eng.commit_verified_dflash(block_start, acc_toks.len() + 1)?;
+            seq.pos = eng.pos;
+            seq.suffix_drafter.on_accept(acc_toks.len(), bonus_tok);
+            seq.history.push(seq.anchor);
+            seq.history.extend_from_slice(&acc_toks);
+            if acc_toks.len() + 3 <= draft63.len() {
+                seq.suffix_drafter
+                    .observe_rejected(&seq.history, &draft63[acc_toks.len()..]);
             }
-
-            let mut blk = Vec::with_capacity(DFLASH_BLOCK_SIZE);
-            blk.push(anchor);
-            blk.extend_from_slice(&draft_ids);
-            let v_out = eng.forward(&blk)?;
-
-            let mut n_acc = 0usize;
-            let mut bonus_tok = 0u32;
-            let mut rejected = false;
-            for j in 0..DFLASH_NUM_SLOTS {
-                let p_dist = target_dist(
-                    &v_out[j],
-                    job.params.temperature,
-                    job.params.top_k,
-                    job.params.top_p,
-                );
-                let dt = draft_ids[j];
-                if job.params.temperature <= 1e-5 || used_suffix {
-                    if p_dist[0].0 == dt {
-                        n_acc += 1;
-                    } else {
-                        bonus_tok = p_dist[0].0;
-                        rejected = true;
-                        break;
-                    }
-                } else {
-                    let p_val = p_dist.iter().find(|&&(id, _)| id == dt).map(|x| x.1).unwrap_or(0.0);
-                    let mut q_val = 0.0f32;
-                    for c in 0..DFLASH_TOP_K {
-                        if cand_ids[j][c] == dt {
-                            q_val = q_probs[j][c];
-                            break;
-                        }
-                    }
-                    let accept_p = if q_val > 0.0 { (p_val / q_val).min(1.0) } else { 0.0 };
-                    if rng.next_f32() < accept_p {
-                        n_acc += 1;
-                    } else {
-                        bonus_tok = sample_residual(&p_dist, &cand_ids[j], &q_probs[j], rng.next_f32());
-                        rejected = true;
-                        break;
-                    }
-                }
+            if seq.adaptive.is_none() {
+                seq.gov.observe_draft(acc_toks.len() + 1);
             }
-            if !rejected {
-                let p_last = target_dist(
-                    &v_out[DFLASH_NUM_SLOTS],
-                    job.params.temperature,
-                    job.params.top_k,
-                    job.params.top_p,
-                );
-                bonus_tok = sample_from_dist(&p_last, rng.next_f32());
-            }
+            seq.n_steps += 1;
 
-            eng.commit_verified_dflash(block_start, n_acc + 1)?;
-            cached_tokens.push(anchor);
-            cached_tokens.extend_from_slice(&draft_ids[..n_acc]);
-            gov.observe_draft(n_acc + 1);
-            n_steps += 1;
-
-            for j in 0..n_acc {
-                if completion_tokens >= max_tok || check_stop_and_emit!(draft_ids[j]) {
-                    stopped = true;
+            for &tok_id in &acc_toks {
+                if seq.completion_tokens >= seq.max_tok || seq.emit_token(tok_id) {
+                    seq.stopped = true;
                     break;
                 }
-                completion_tokens += 1;
+                seq.completion_tokens += 1;
             }
-            if !stopped && completion_tokens < max_tok {
-                if check_stop_and_emit!(bonus_tok) {
-                    stopped = true;
+            if !seq.stopped && seq.completion_tokens < seq.max_tok {
+                if seq.emit_token(bonus_tok) {
+                    seq.stopped = true;
                 } else {
-                    completion_tokens += 1;
-                    anchor = bonus_tok;
+                    seq.completion_tokens += 1;
+                    seq.anchor = bonus_tok;
                 }
             }
+            return Ok(());
         }
     }
 
-    let decode_ms = t_dec0.elapsed().as_secs_f64() * 1e3;
-    let avg_tok_per_step = if n_steps > 0 {
-        completion_tokens as f64 / n_steps as f64
-    } else {
-        1.0
-    };
-    if let Ok(mut st) = stats.lock() {
-        st.decoded_tokens = completion_tokens;
-        st.decode_tok_per_sec = completion_tokens as f64 / (decode_ms / 1e3).max(1e-6);
-        st.avg_tok_per_step = avg_tok_per_step;
-        st.total_tokens_served += completion_tokens;
+    // Wave-5D: Confidence-gated wide M=32 CUDA-graphed linear burst-edit verify!
+    if burst_edit
+        && !gaad_has_forced
+        && (seq.job.params.temperature <= 1e-5 || spec_mode != SpecMode::Linear)
+        && eng.pos + 32 < eng.max_ctx
+    {
+        if let Some(draft31) = seq.suffix_drafter.draft_wide(&seq.history, seq.anchor) {
+            let block_start = eng.pos;
+            let mut blk32 = [0u32; 32];
+            blk32[0] = seq.anchor;
+            blk32[1..].copy_from_slice(&draft31);
+            let v_out = eng.forward_linear32(&blk32)?;
+            let (acc_toks, bonus_tok) = verify_linear_ze(
+                &draft31,
+                &v_out,
+                block_start,
+                &seq.job.params,
+                spec_mode == SpecMode::TreeMze,
+                gaad_step.as_ref(),
+            );
+            eng.commit_verified_dflash(block_start, acc_toks.len() + 1)?;
+            seq.pos = eng.pos;
+            seq.suffix_drafter.on_accept(acc_toks.len(), bonus_tok);
+            seq.history.push(seq.anchor);
+            seq.history.extend_from_slice(&acc_toks);
+            if acc_toks.len() + 3 <= draft31.len() {
+                seq.suffix_drafter
+                    .observe_rejected(&seq.history, &draft31[acc_toks.len()..]);
+            }
+            if seq.adaptive.is_none() {
+                seq.gov.observe_draft(acc_toks.len() + 1);
+            }
+            seq.n_steps += 1;
+
+            for &tok_id in &acc_toks {
+                if seq.completion_tokens >= seq.max_tok || seq.emit_token(tok_id) {
+                    seq.stopped = true;
+                    break;
+                }
+                seq.completion_tokens += 1;
+            }
+            if !seq.stopped && seq.completion_tokens < seq.max_tok {
+                if seq.emit_token(bonus_tok) {
+                    seq.stopped = true;
+                } else {
+                    seq.completion_tokens += 1;
+                    seq.anchor = bonus_tok;
+                }
+            }
+            return Ok(());
+        }
     }
 
-    let _ = job.tx.send(StreamEvent::Done {
-        prompt_tokens: prompt_len,
-        cached_tokens: prefix_used,
-        completion_tokens,
-        prefill_ms,
-        decode_ms,
-        avg_tok_per_step,
-        finish_reason,
-    });
+    let mut used_suffix = false;
+    let mut draft_ids = [0u32; DFLASH_NUM_SLOTS];
+    let mut cand_ids = [[0u32; DFLASH_TOP_K]; DFLASH_NUM_SLOTS];
+    let mut q_probs = [[0.0f32; DFLASH_TOP_K]; DFLASH_NUM_SLOTS];
+
+    if burst_edit
+        && !gaad_has_forced
+        && (seq.job.params.temperature <= 1e-5 || spec_mode != SpecMode::Linear)
+    {
+        if let Some(m) = seq.suffix_drafter.draft_high_conf(&seq.history, seq.anchor) {
+            draft_ids = m;
+            used_suffix = true;
+        }
+    }
+
+    if !used_suffix
+        && !gaad_has_forced
+        && !seq
+            .adaptive
+            .as_ref()
+            .map_or_else(|| seq.gov.should_draft(), |policy| policy.should_draft())
+    {
+        let block_start = eng.pos;
+        let step = eng.forward(&[seq.anchor])?;
+        eng.commit_dflash_context(1, block_start)?;
+        seq.pos = eng.pos;
+        seq.history.push(seq.anchor);
+        let pd = target_dist_gaad(
+            &step[0],
+            seq.job.params.temperature,
+            seq.job.params.top_k,
+            seq.job.params.top_p,
+            seq.gaad.as_ref().and_then(|g| g.active.then_some((g, &g.state))),
+        );
+        let next_tok = if spec_mode != SpecMode::Linear && seq.job.params.temperature > 1e-5 {
+            exp_race_draw(&pd, seq.job.params.seed, block_start).0
+        } else {
+            sample_from_dist(&pd, seq.rng.next_f32())
+        };
+        seq.n_steps += 1;
+        if let Some(policy) = &mut seq.adaptive {
+            policy.observe_single(round.elapsed().as_micros() as f64);
+        }
+        if seq.emit_token(next_tok) {
+            seq.stopped = true;
+        } else {
+            seq.completion_tokens += 1;
+            seq.anchor = next_tok;
+        }
+        return Ok(());
+    }
+
+    let mut dr_opt = None;
+    if !used_suffix {
+        let mut uniforms = [0.0f32; DFLASH_NUM_SLOTS];
+        for u in &mut uniforms {
+            *u = seq.rng.next_f32();
+        }
+        let dr = eng.draft_block(seq.anchor, seq.job.params.temperature, &uniforms)?;
+        draft_ids = dr.draft_ids;
+        cand_ids = dr.cand_ids;
+        q_probs = dr.q_probs;
+        dr_opt = Some(dr);
+    }
+
+    let block_start = eng.pos;
+    if spec_mode != SpecMode::Linear {
+        let can_use_32 = cfg!(not(feature = "metal")) && eng.pos + 32 < eng.max_ctx;
+        let can_use_64 = cfg!(not(feature = "metal")) && eng.is_nvfp4() && eng.pos + 64 < eng.max_ctx;
+        let mut used_chain2 = false;
+        let hybrid_tree = if used_suffix {
+            HybridTree::Tree16(linear_draft_tree16(seq.anchor, &draft_ids))
+        } else {
+            let dr = dr_opt.as_ref().unwrap();
+            let ranking = if let Some(policy) = &mut seq.adaptive {
+                let r = policy.pick_ranking(&seq.history);
+                policy.record_candidates(
+                    seq.history.len(),
+                    seq.anchor,
+                    dr,
+                    block_start,
+                    &seq.job.params,
+                );
+                r
+            } else {
+                (0.36, 1.0, 0.0)
+            };
+            let mut dr2_holder = None;
+            if can_use_32
+                && seq.cost_tracker.policy != Tree32Policy::Off
+                && seq.chain_thresh < 0.999
+            {
+                if let Some((leaf15_tok, _log_reach15, log_q15, trunk16)) = peek_block1_leaf15(
+                    seq.anchor,
+                    dr,
+                    gaad_step.as_ref(),
+                    block_start,
+                    seq.job.params.temperature,
+                    seq.job.params.seed,
+                    ranking,
+                ) {
+                    let q_prod15 = log_q15.exp();
+                    let suf_already_covers = burst_edit
+                        && seq
+                            .suffix_drafter
+                            .query_continuation(&seq.history, &trunk16, 6, 15)
+                            .is_some_and(|(_, cont)| cont.len() >= 10);
+                    if q_prod15 >= seq.chain_thresh && !suf_already_covers {
+                        let mut uniforms2 = [0.0f32; DFLASH_NUM_SLOTS];
+                        for u in &mut uniforms2 {
+                            *u = seq.rng.next_f32();
+                        }
+                        let dr2 = eng.draft_block_chained(
+                            leaf15_tok,
+                            block_start,
+                            seq.job.params.temperature,
+                            &uniforms2,
+                        )?;
+                        dr2_holder = Some((leaf15_tok, dr2));
+                        used_chain2 = true;
+                    }
+                }
+            }
+            let dr2_arg = dr2_holder.as_ref().map(|(tok, d)| (*tok, d));
+            let sd_arg = if burst_edit {
+                Some(&mut seq.suffix_drafter)
+            } else {
+                None
+            };
+            build_hybrid_tree(
+                seq.anchor,
+                dr,
+                dr2_arg,
+                &seq.history,
+                sd_arg,
+                gaad_step.as_ref(),
+                block_start,
+                seq.job.params.temperature,
+                seq.job.params.seed,
+                ranking,
+                &seq.cost_tracker,
+                can_use_32,
+                can_use_64,
+            )
+        };
+        let (acc_path, acc_toks, bonus_tok, used_tree32, rej_seq) = match hybrid_tree {
+            HybridTree::Tree16(tree) => {
+                let v_out = eng.forward_tree16(&tree.tokens, &tree.depths, &tree.masks)?;
+                let (p, a, b) = verify_ze_tree16(
+                    &tree,
+                    &v_out,
+                    block_start,
+                    &seq.job.params,
+                    spec_mode == SpecMode::TreeMze,
+                    gaad_step.as_ref(),
+                );
+                let rej = if burst_edit {
+                    collect_rejected_branch(&tree.tokens, &tree.children, &p)
+                } else {
+                    Default::default()
+                };
+                let mut p64 = smallvec::SmallVec::<[usize; 64]>::new();
+                p64.extend_from_slice(&p);
+                let mut a64 = smallvec::SmallVec::<[u32; 64]>::new();
+                a64.extend_from_slice(&a);
+                (p64, a64, b, false, rej)
+            }
+            HybridTree::Tree32(tree) => {
+                let v_out = eng.forward_tree32(&tree.tokens, &tree.depths, &tree.masks)?;
+                let (p, a, b) = verify_ze_tree32(
+                    &tree,
+                    &v_out,
+                    block_start,
+                    &seq.job.params,
+                    spec_mode == SpecMode::TreeMze,
+                    gaad_step.as_ref(),
+                );
+                let rej = if burst_edit {
+                    collect_rejected_branch(&tree.tokens, &tree.children, &p)
+                } else {
+                    Default::default()
+                };
+                let mut p64 = smallvec::SmallVec::<[usize; 64]>::new();
+                p64.extend_from_slice(&p);
+                let mut a64 = smallvec::SmallVec::<[u32; 64]>::new();
+                a64.extend_from_slice(&a);
+                (p64, a64, b, true, rej)
+            }
+            HybridTree::Tree64(tree) => {
+                let v_out = eng.forward_tree64(&tree.tokens, &tree.depths, &tree.masks)?;
+                let (p, a, b) = verify_ze_tree64(
+                    &tree,
+                    &v_out,
+                    block_start,
+                    &seq.job.params,
+                    spec_mode == SpecMode::TreeMze,
+                    gaad_step.as_ref(),
+                );
+                let rej = if burst_edit {
+                    collect_rejected_branch(&tree.tokens, &tree.children, &p)
+                } else {
+                    Default::default()
+                };
+                (p, a, b, true, rej)
+            }
+        };
+        eng.commit_verified_tree_dflash(block_start, &acc_path)?;
+        let step_us = round.elapsed().as_micros() as f64;
+        if !used_suffix && !used_chain2 {
+            seq.cost_tracker.observe(used_tree32, step_us);
+        }
+        apply_tree_accept(
+            seq,
+            block_start,
+            &acc_path,
+            &acc_toks,
+            bonus_tok,
+            used_suffix,
+            &rej_seq,
+            burst_edit,
+            step_us,
+        );
+        return Ok(());
+    }
+
+    let mut blk = Vec::with_capacity(DFLASH_BLOCK_SIZE);
+    blk.push(seq.anchor);
+    blk.extend_from_slice(&draft_ids);
+    let v_out = eng.forward(&blk)?;
+
+    let mut n_acc = 0usize;
+    let mut bonus_tok = 0u32;
+    let mut rejected = false;
+    for j in 0..DFLASH_NUM_SLOTS {
+        let p_dist = target_dist(
+            &v_out[j],
+            seq.job.params.temperature,
+            seq.job.params.top_k,
+            seq.job.params.top_p,
+        );
+        let dt = draft_ids[j];
+        if seq.job.params.temperature <= 1e-5 || used_suffix {
+            if p_dist[0].0 == dt {
+                n_acc += 1;
+            } else {
+                bonus_tok = p_dist[0].0;
+                rejected = true;
+                break;
+            }
+        } else {
+            let p_val = p_dist.iter().find(|&&(id, _)| id == dt).map(|x| x.1).unwrap_or(0.0);
+            let mut q_val = 0.0f32;
+            for c in 0..DFLASH_TOP_K {
+                if cand_ids[j][c] == dt {
+                    q_val = q_probs[j][c];
+                    break;
+                }
+            }
+            let accept_p = if q_val > 0.0 { (p_val / q_val).min(1.0) } else { 0.0 };
+            if seq.rng.next_f32() < accept_p {
+                n_acc += 1;
+            } else {
+                bonus_tok = sample_residual(&p_dist, &cand_ids[j], &q_probs[j], seq.rng.next_f32());
+                rejected = true;
+                break;
+            }
+        }
+    }
+    if !rejected {
+        let p_last = target_dist(
+            &v_out[DFLASH_NUM_SLOTS],
+            seq.job.params.temperature,
+            seq.job.params.top_k,
+            seq.job.params.top_p,
+        );
+        bonus_tok = sample_from_dist(&p_last, seq.rng.next_f32());
+    }
+
+    eng.commit_verified_dflash(block_start, n_acc + 1)?;
+    seq.pos = eng.pos;
+    seq.history.push(seq.anchor);
+    seq.history.extend_from_slice(&draft_ids[..n_acc]);
+    seq.gov.observe_draft(n_acc + 1);
+    seq.n_steps += 1;
+
+    for &tok_id in &draft_ids[..n_acc] {
+        if seq.completion_tokens >= seq.max_tok || seq.emit_token(tok_id) {
+            seq.stopped = true;
+            break;
+        }
+        seq.completion_tokens += 1;
+    }
+    if !seq.stopped && seq.completion_tokens < seq.max_tok {
+        if seq.emit_token(bonus_tok) {
+            seq.stopped = true;
+        } else {
+            seq.completion_tokens += 1;
+            seq.anchor = bonus_tok;
+        }
+    }
     Ok(())
 }
 
@@ -1243,6 +1844,7 @@ async fn slots(State(st): State<Arc<AppState>>) -> Response {
         "spec_mode": if st.cfg.has_dflash2 { "dflash2" } else { "none" },
         "live": {
             "state": s.state,
+            "active_slots": s.active_slots,
             "prompt_tokens": s.prompt_tokens,
             "cached_prompt_tokens": s.cached_prompt_tokens,
             "decoded_tokens": s.decoded_tokens,
@@ -1251,6 +1853,9 @@ async fn slots(State(st): State<Arc<AppState>>) -> Response {
             "avg_tok_per_step": s.avg_tok_per_step,
             "total_tokens_served": s.total_tokens_served,
             "total_requests": s.total_requests,
+            "prefix_cache_entries": s.prefix_cache_entries,
+            "prefix_cache_hits": s.prefix_cache_hits,
+            "batch2_steps": s.batch2_steps,
         }
     }]))
     .into_response()

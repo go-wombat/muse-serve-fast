@@ -21,7 +21,8 @@
 // Supports Verify-16 & Verify-32 Tree via optional `tree_pos_off[M]` (RoPE uses base_pos + depth;
 // KV slot uses base_pos + t so all tree nodes coexist cleanly!).
 // Grid: (n_q + n_kv, T), Block: 128
-extern "C" __global__ void qk_norm_rope_kv_write(
+template<bool BATCH2>
+__device__ __forceinline__ void qk_norm_rope_kv_write_impl(
     const uint16_t* __restrict__ qkvg,
     uint16_t* __restrict__ q_out,
     void* __restrict__ k_cache,
@@ -29,13 +30,16 @@ extern "C" __global__ void qk_norm_rope_kv_write(
     half* __restrict__ k_scale,
     half* __restrict__ v_scale,
     const int32_t* __restrict__ pos_ptr,
-    const int32_t* __restrict__ tree_pos_off, // optional [16] depth offsets (nullptr => linear t)
+    const int32_t* __restrict__ tree_pos_off,
     int n_q,
     int n_kv,
     int ring_cap,
     int is_sliding,
     float rope_theta,
-    float eps
+    float eps,
+    uint64_t swa_slot_bytes,
+    uint64_t glob_slot_bytes,
+    uint64_t sc_slot_elems
 ) {
     int h = blockIdx.x;
     int t = blockIdx.y;
@@ -44,9 +48,24 @@ extern "C" __global__ void qk_norm_rope_kv_write(
     int kv_dim = n_kv * 128;
     int stride = 2 * q_dim + 2 * kv_dim;
     const uint16_t* row = qkvg + (size_t)t * stride;
-    int base_pos = pos_ptr[0];
-    int kv_pos = base_pos + t;
-    int rope_pos = base_pos + (tree_pos_off ? tree_pos_off[t] : t);
+    int seq = BATCH2 ? (t >> 4) : 0;
+    int lt = BATCH2 ? (t & 15) : t;
+    int base_pos = pos_ptr[seq];
+    int kv_pos = base_pos + lt;
+    int rope_pos = base_pos + (tree_pos_off ? tree_pos_off[t] : lt);
+    if constexpr (BATCH2) {
+        if (seq > 0) {
+            if (is_sliding) {
+                k_cache = reinterpret_cast<uint8_t*>(k_cache) + (size_t)seq * swa_slot_bytes;
+                v_cache = reinterpret_cast<uint8_t*>(v_cache) + (size_t)seq * swa_slot_bytes;
+            } else {
+                k_cache = reinterpret_cast<uint8_t*>(k_cache) + (size_t)seq * glob_slot_bytes;
+                v_cache = reinterpret_cast<uint8_t*>(v_cache) + (size_t)seq * glob_slot_bytes;
+                k_scale += (size_t)seq * sc_slot_elems;
+                v_scale += (size_t)seq * sc_slot_elems;
+            }
+        }
+    }
 
     __shared__ float s_vec[128];
     __shared__ float s_red[4];
@@ -146,6 +165,54 @@ extern "C" __global__ void qk_norm_rope_kv_write(
             }
         }
     }
+}
+
+extern "C" __global__ void qk_norm_rope_kv_write(
+    const uint16_t* __restrict__ qkvg,
+    uint16_t* __restrict__ q_out,
+    void* __restrict__ k_cache,
+    void* __restrict__ v_cache,
+    half* __restrict__ k_scale,
+    half* __restrict__ v_scale,
+    const int32_t* __restrict__ pos_ptr,
+    const int32_t* __restrict__ tree_pos_off,
+    int n_q,
+    int n_kv,
+    int ring_cap,
+    int is_sliding,
+    float rope_theta,
+    float eps
+) {
+    qk_norm_rope_kv_write_impl<false>(
+        qkvg, q_out, k_cache, v_cache, k_scale, v_scale, pos_ptr, tree_pos_off,
+        n_q, n_kv, ring_cap, is_sliding, rope_theta, eps, 0, 0, 0
+    );
+}
+
+extern "C" __global__ void qk_norm_rope_kv_write_b2(
+    const uint16_t* __restrict__ qkvg,
+    uint16_t* __restrict__ q_out,
+    void* __restrict__ k_cache,
+    void* __restrict__ v_cache,
+    half* __restrict__ k_scale,
+    half* __restrict__ v_scale,
+    const int32_t* __restrict__ pos_ptr,
+    const int32_t* __restrict__ tree_pos_off,
+    int n_q,
+    int n_kv,
+    int ring_cap,
+    int is_sliding,
+    float rope_theta,
+    float eps,
+    uint64_t swa_slot_bytes,
+    uint64_t glob_slot_bytes,
+    uint64_t sc_slot_elems
+) {
+    qk_norm_rope_kv_write_impl<true>(
+        qkvg, q_out, k_cache, v_cache, k_scale, v_scale, pos_ptr, tree_pos_off,
+        n_q, n_kv, ring_cap, is_sliding, rope_theta, eps,
+        swa_slot_bytes, glob_slot_bytes, sc_slot_elems
+    );
 }
 
 // The global attention kernels stage the next INT8 tile in registers during MMA.
@@ -764,7 +831,8 @@ extern "C" __global__ void attn_gqa16_tc_prefill2(
 // Processes 4 tokens (4 warps x 16 Q heads = 64 Q heads) per CTA sharing K/V tiles in SMEM:
 // 4x fewer KV reads than stage1 for M=16/32/64 verify & tree, 2x fewer than prefill2 for M=64..512!
 // Grid: (n_kv, ceil(M / 4), n_splits), Block: 128 (4 warps)
-extern "C" __global__ void attn_gqa16_tc_tree4(
+template<bool BATCH2>
+__device__ __forceinline__ void attn_gqa16_tc_tree4_impl(
     const uint16_t* __restrict__ q,          // [M, n_q, 128] BF16
     const void* __restrict__ k_cache,
     const void* __restrict__ v_cache,
@@ -781,7 +849,10 @@ extern "C" __global__ void attn_gqa16_tc_tree4(
     int ring_cap,
     int swa_window,
     int is_sliding,
-    float scale
+    float scale,
+    uint64_t swa_slot_bytes,
+    uint64_t glob_slot_bytes,
+    uint64_t sc_slot_elems
 ) {
     int kvh = blockIdx.x;
     // Longest-tiles-first scheduling: later tokens have larger k_end = base_pos + t + 1.
@@ -796,11 +867,14 @@ extern "C" __global__ void attn_gqa16_tc_tree4(
     int gid = lane >> 2;
     int tid = lane & 3;
 
-    int base_pos = pos_ptr[0];
+    int seq = BATCH2 ? (t_base >> 4) : 0;
+    int base_pos = pos_ptr[seq];
     int t_last = min(t_base + 3, M - 1);
+    int lt_base = BATCH2 ? (t_base & 15) : t_base;
+    int lt_last = BATCH2 ? (t_last & 15) : t_last;
     int cta_k_start = 0;
     if (is_sliding) {
-        int min_depth = tree_pos_off ? tree_pos_off[t_base] : t_base;
+        int min_depth = tree_pos_off ? tree_pos_off[t_base] : lt_base;
         if (tree_pos_off) {
             #pragma unroll
             for (int j = 1; j < 4; j++) {
@@ -810,7 +884,7 @@ extern "C" __global__ void attn_gqa16_tc_tree4(
         }
         cta_k_start = max(0, base_pos + min_depth - swa_window + 1);
     }
-    int cta_k_end = base_pos + t_last + 1;
+    int cta_k_end = base_pos + lt_last + 1;
     int cta_k_len = cta_k_end - cta_k_start;
 
     int per_split = (cta_k_len + n_splits - 1) / n_splits;
@@ -839,11 +913,26 @@ extern "C" __global__ void attn_gqa16_tc_tree4(
         return;
     }
 
+    if constexpr (BATCH2) {
+        if (seq > 0) {
+            if (is_sliding) {
+                k_cache = reinterpret_cast<const uint8_t*>(k_cache) + (size_t)seq * swa_slot_bytes;
+                v_cache = reinterpret_cast<const uint8_t*>(v_cache) + (size_t)seq * swa_slot_bytes;
+            } else {
+                k_cache = reinterpret_cast<const uint8_t*>(k_cache) + (size_t)seq * glob_slot_bytes;
+                v_cache = reinterpret_cast<const uint8_t*>(v_cache) + (size_t)seq * glob_slot_bytes;
+                k_scale += (size_t)seq * sc_slot_elems;
+                v_scale += (size_t)seq * sc_slot_elems;
+            }
+        }
+    }
+
     int tt_safe = has_t ? tt : t_last;
-    int my_depth = tree_pos_off ? tree_pos_off[tt_safe] : tt_safe;
+    int lt_safe = BATCH2 ? (tt_safe & 15) : tt_safe;
+    int my_depth = tree_pos_off ? tree_pos_off[tt_safe] : lt_safe;
     int my_cur_pos = base_pos + my_depth;
     int my_k_start = is_sliding ? max(0, my_cur_pos - swa_window + 1) : 0;
-    int my_k_end = base_pos + tt_safe + 1;
+    int my_k_end = base_pos + lt_safe + 1;
     uint64_t my_tmask = tree_mask ? tree_mask[tt_safe] : ~0ULL;
 
     __shared__ __align__(16) half s_K[32][136];
@@ -942,7 +1031,8 @@ extern "C" __global__ void attn_gqa16_tc_tree4(
                         bool ok = (key >= my_k_start) && (key < my_hi);
                         if (ok && tree_mask && key >= base_pos) {
                             int jj = key - base_pos;
-                            ok = (jj < 64) && (((my_tmask >> jj) & 1ULL) != 0ULL);
+                            constexpr int MAX_BIT = BATCH2 ? 16 : 64;
+                            ok = (jj < MAX_BIT) && (((my_tmask >> jj) & 1ULL) != 0ULL);
                         }
                         if (!ok) s_loc[c][j] = -1e30f;
                     }
@@ -1016,6 +1106,61 @@ extern "C" __global__ void attn_gqa16_tc_tree4(
             part_o[base_ml * 128 + 8 * n + 2 * tid + 1] = o[n][2 * u + 1];
         }
     }
+}
+
+extern "C" __global__ void attn_gqa16_tc_tree4(
+    const uint16_t* __restrict__ q,
+    const void* __restrict__ k_cache,
+    const void* __restrict__ v_cache,
+    const half* __restrict__ k_scale,
+    const half* __restrict__ v_scale,
+    float* __restrict__ part_o,
+    float* __restrict__ part_ml,
+    const int32_t* __restrict__ pos_ptr,
+    const int32_t* __restrict__ tree_pos_off,
+    const uint64_t* __restrict__ tree_mask,
+    int M,
+    int n_q,
+    int n_kv,
+    int ring_cap,
+    int swa_window,
+    int is_sliding,
+    float scale
+) {
+    attn_gqa16_tc_tree4_impl<false>(
+        q, k_cache, v_cache, k_scale, v_scale, part_o, part_ml,
+        pos_ptr, tree_pos_off, tree_mask, M, n_q, n_kv, ring_cap,
+        swa_window, is_sliding, scale, 0, 0, 0
+    );
+}
+
+extern "C" __global__ void attn_gqa16_tc_tree4_b2(
+    const uint16_t* __restrict__ q,
+    const void* __restrict__ k_cache,
+    const void* __restrict__ v_cache,
+    const half* __restrict__ k_scale,
+    const half* __restrict__ v_scale,
+    float* __restrict__ part_o,
+    float* __restrict__ part_ml,
+    const int32_t* __restrict__ pos_ptr,
+    const int32_t* __restrict__ tree_pos_off,
+    const uint64_t* __restrict__ tree_mask,
+    int M,
+    int n_q,
+    int n_kv,
+    int ring_cap,
+    int swa_window,
+    int is_sliding,
+    float scale,
+    uint64_t swa_slot_bytes,
+    uint64_t glob_slot_bytes,
+    uint64_t sc_slot_elems
+) {
+    attn_gqa16_tc_tree4_impl<true>(
+        q, k_cache, v_cache, k_scale, v_scale, part_o, part_ml,
+        pos_ptr, tree_pos_off, tree_mask, M, n_q, n_kv, ring_cap,
+        swa_window, is_sliding, scale, swa_slot_bytes, glob_slot_bytes, sc_slot_elems
+    );
 }
 
 // Compact Verify-16 Tree accepted path KV entries in-place:
