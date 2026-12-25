@@ -118,6 +118,7 @@ struct RankKernels {
     lm_head_nvfp4_f32: Kernel,
     lm_head_nvfp4_mma_bn64_topk: Kernel,
     lm_head_nvfp4_mma_bm32_bn64_topk: Kernel,
+    lm_head_nvfp4_mma_bm64_bn64_topk: Kernel,
     // Native Blackwell sm_120a Mixed-Precision GGML kernels
     rmsnorm_bf16: Kernel,
     swiglu_bf16: Kernel,
@@ -186,6 +187,7 @@ impl RankKernels {
             lm_head_nvfp4_f32: gpu.kernel("lm_head_nvfp4_f32")?,
             lm_head_nvfp4_mma_bn64_topk: gpu.kernel("lm_head_nvfp4_mma_bn64_topk")?,
             lm_head_nvfp4_mma_bm32_bn64_topk: gpu.kernel("lm_head_nvfp4_mma_bm32_bn64_topk")?,
+            lm_head_nvfp4_mma_bm64_bn64_topk: gpu.kernel("lm_head_nvfp4_mma_bm64_bn64_topk")?,
             rmsnorm_bf16: gpu.kernel("rmsnorm_bf16")?,
             swiglu_bf16: gpu.kernel("swiglu_bf16")?,
             attn_merge_gate_bf16: gpu.kernel("attn_merge_gate_bf16")?,
@@ -323,9 +325,9 @@ struct RankScratch {
     q2_gsum32: Buf,
     q2_cand_val: Buf,
     q2_cand_id: Buf,
-    tree_pos_off: Buf, // [32] i32
-    tree_mask: Buf,    // [32] u32
-    tree_path: Buf,    // [32] i32
+    tree_pos_off: Buf, // [64] i32
+    tree_mask: Buf,    // [64] u64
+    tree_path: Buf,    // [64] i32
     tap_buf: Buf,      // [tap_rows, 5 * H] bf16 (rank 0 only)
     tap_buf2: Buf,     // [tap_rows, 2 * H] bf16 (PP=2 compact taps 37 & 49 exchange)
 }
@@ -361,7 +363,7 @@ impl RankScratch {
             xq: if is_fq4 {
                 gpu.alloc_zeroed(MAX_CHUNK_M * max_k)?
             } else if is_nvfp4 {
-                gpu.alloc_zeroed(32 * h)?
+                gpu.alloc_zeroed(64 * h)?
             } else {
                 Buf::empty(gpu.ctx)
             },
@@ -399,18 +401,18 @@ impl RankScratch {
             partial_h: gpu.alloc_zeroed(MAX_CHUNK_M * h * 2)?,
             partial_peer: if has_pp { gpu.alloc_zeroed(pp_mb_max * h * 2)? } else { Buf::empty(gpu.ctx) },
             logits: gpu.alloc_zeroed(16 * v_loc * 4)?,
-            tk_part_val: gpu.alloc_zeroed(32 * Q2_SCREEN_CTAS * 4 * 4)?,
-            tk_part_id: gpu.alloc_zeroed(32 * Q2_SCREEN_CTAS * 4 * 4)?,
-            tk_val: gpu.alloc_zeroed(32 * TOPK_EXCHANGE * 4)?,
-            tk_id: gpu.alloc_zeroed(32 * TOPK_EXCHANGE * 4)?,
-            host_tk_val: HostBuf::new(32 * TOPK_EXCHANGE * 4, false)?,
-            host_tk_id: HostBuf::new(32 * TOPK_EXCHANGE * 4, false)?,
-            q2_gsum32: if is_fq4 || is_nvfp4 { gpu.alloc_zeroed(32 * (h / 32) * 4)? } else { Buf::empty(gpu.ctx) },
-            q2_cand_val: if is_fq4 || is_nvfp4 { gpu.alloc_zeroed(32 * Q2_SCREEN_CTAS * 2 * 4)? } else { Buf::empty(gpu.ctx) },
-            q2_cand_id: if is_fq4 || is_nvfp4 { gpu.alloc_zeroed(32 * Q2_SCREEN_CTAS * 2 * 4)? } else { Buf::empty(gpu.ctx) },
-            tree_pos_off: gpu.alloc_zeroed(32 * 4)?,
-            tree_mask: gpu.alloc_zeroed(32 * 4)?,
-            tree_path: gpu.alloc_zeroed(32 * 4)?,
+            tk_part_val: gpu.alloc_zeroed(64 * Q2_SCREEN_CTAS * 4 * 4)?,
+            tk_part_id: gpu.alloc_zeroed(64 * Q2_SCREEN_CTAS * 4 * 4)?,
+            tk_val: gpu.alloc_zeroed(64 * TOPK_EXCHANGE * 4)?,
+            tk_id: gpu.alloc_zeroed(64 * TOPK_EXCHANGE * 4)?,
+            host_tk_val: HostBuf::new(64 * TOPK_EXCHANGE * 4, false)?,
+            host_tk_id: HostBuf::new(64 * TOPK_EXCHANGE * 4, false)?,
+            q2_gsum32: if is_fq4 || is_nvfp4 { gpu.alloc_zeroed(64 * (h / 32) * 4)? } else { Buf::empty(gpu.ctx) },
+            q2_cand_val: if is_fq4 || is_nvfp4 { gpu.alloc_zeroed(64 * Q2_SCREEN_CTAS * 2 * 4)? } else { Buf::empty(gpu.ctx) },
+            q2_cand_id: if is_fq4 || is_nvfp4 { gpu.alloc_zeroed(64 * Q2_SCREEN_CTAS * 2 * 4)? } else { Buf::empty(gpu.ctx) },
+            tree_pos_off: gpu.alloc_zeroed(64 * 4)?,
+            tree_mask: gpu.alloc_zeroed(64 * 8)?,
+            tree_path: gpu.alloc_zeroed(64 * 4)?,
             tap_buf: if rank == 0 {
                 gpu.alloc_zeroed(tap_rows * 5 * h * 2)?
             } else {
@@ -1385,7 +1387,8 @@ impl MgxEngine {
         let mut swa_idx = 0usize;
         let mut glob_idx = 0usize;
 
-        let spec_commit = capture_taps && rs.w.rank == 0 && (m == 16 || m == 32) && dflash.is_some();
+        let max_multi_lm = if rs.w.is_nvfp4 { 64usize } else { 32usize };
+        let spec_commit = capture_taps && rs.w.rank == 0 && (m == 16 || m == 32 || (rs.w.is_nvfp4 && m == 64)) && dflash.is_some();
 
         for l in 0..n_layers {
             if capture_taps && rs.w.rank == 0 {
@@ -1465,7 +1468,7 @@ impl MgxEngine {
 
             // Basalt Layer-51 prefill skip (0-ULP exact!): Layer 51 is NOT a DFlash tap (max tap = 49),
             // so once KV is written for all M tokens, tokens 0..M-2 are dead on prefill chunks (M > 32)!
-            if l + 1 == n_layers && m > 32 {
+            if l + 1 == n_layers && m > max_multi_lm {
                 if !compute_logits {
                     break;
                 }
@@ -1839,7 +1842,7 @@ impl MgxEngine {
             let (next_norm_ptr, quant_last_only) = if l + 1 < n_layers {
                 (rs.w.layers[l + 1].input_norm.ptr, false)
             } else if compute_logits {
-                (rs.w.final_norm.ptr, m > 32)
+                (rs.w.final_norm.ptr, m > max_multi_lm)
             } else {
                 (0u64, false)
             };
@@ -1862,7 +1865,7 @@ impl MgxEngine {
 
         if compute_logits {
             // final_norm + INT8 quant was ALREADY fused into layer 51's epilogue!
-            let lm_m = if m <= 32 { m } else { 1 };
+            let lm_m = if m <= max_multi_lm { m } else { 1 };
             let out_val_ptr = if rs.w.rank == 1 {
                 ex.unwrap().topk_val_g1()
             } else {
@@ -2063,7 +2066,9 @@ impl MgxEngine {
                     )?;
                 } else {
                     let lm_ctas = rs.gpu.lm_head_ctas();
-                    let kern = if lm_m > 16 {
+                    let kern = if lm_m > 32 {
+                        rs.k.lm_head_nvfp4_mma_bm64_bn64_topk
+                    } else if lm_m > 16 {
                         rs.k.lm_head_nvfp4_mma_bm32_bn64_topk
                     } else {
                         rs.k.lm_head_nvfp4_mma_bn64_topk
@@ -2726,6 +2731,12 @@ impl MgxEngine {
         self.forward_chunk_impl(tokens, true, false)
     }
 
+    /// Verify a 64-token linear speculative burst (`tokens[0] = anchor`, `tokens[1..64] = 63 draft tokens`)
+    /// inside a dedicated `M=64` Dual-GPU CUDA Graph!
+    pub fn forward_linear64(&mut self, tokens: &[u32; 64]) -> Result<Vec<Vec<(u32, f32)>>> {
+        self.forward_chunk_impl(tokens, true, false)
+    }
+
     /// Verify a 16-node speculative draft tree (`tokens[0] = anchor`, `tokens[1..16]` in topological
     /// order `parent < node`) inside the exact same `M=16` Dual-GPU CUDA Graph!
     pub fn forward_tree16(
@@ -2734,21 +2745,37 @@ impl MgxEngine {
         depths: &[i32; 16],
         masks: &[u16; 16],
     ) -> Result<Vec<Vec<(u32, f32)>>> {
-        let masks32: [u32; 16] = masks.map(|m| m as u32);
+        let masks64: [u64; 16] = masks.map(|m| m as u64);
         for rs in &self.ranks {
             rs.gpu.htod_async(rs.s.tree_pos_off.ptr, depths)?;
-            rs.gpu.htod_async(rs.s.tree_mask.ptr, &masks32)?;
+            rs.gpu.htod_async(rs.s.tree_mask.ptr, &masks64)?;
         }
         self.forward_chunk_impl(tokens, true, true)
     }
 
     /// Verify a 32-node speculative draft tree (`tokens[0] = anchor`, `tokens[1..32]` in topological
-    /// order `parent < node`) inside a dedicated `M=32` Dual-GPU CUDA Graph with `u32` ancestor masks!
+    /// order `parent < node`) inside a dedicated `M=32` Dual-GPU CUDA Graph with `u64` ancestor masks!
     pub fn forward_tree32(
         &mut self,
         tokens: &[u32; 32],
         depths: &[i32; 32],
         masks: &[u32; 32],
+    ) -> Result<Vec<Vec<(u32, f32)>>> {
+        let masks64: [u64; 32] = masks.map(|m| m as u64);
+        for rs in &self.ranks {
+            rs.gpu.htod_async(rs.s.tree_pos_off.ptr, depths)?;
+            rs.gpu.htod_async(rs.s.tree_mask.ptr, &masks64)?;
+        }
+        self.forward_chunk_impl(tokens, true, true)
+    }
+
+    /// Verify a 64-node speculative draft tree (`tokens[0] = anchor`, `tokens[1..64]` in topological
+    /// order `parent < node`) inside a dedicated `M=64` Dual-GPU CUDA Graph with `u64` ancestor masks!
+    pub fn forward_tree64(
+        &mut self,
+        tokens: &[u32; 64],
+        depths: &[i32; 64],
+        masks: &[u64; 64],
     ) -> Result<Vec<Vec<(u32, f32)>>> {
         for rs in &self.ranks {
             rs.gpu.htod_async(rs.s.tree_pos_off.ptr, depths)?;
@@ -2757,7 +2784,7 @@ impl MgxEngine {
         self.forward_chunk_impl(tokens, true, true)
     }
 
-    /// Compact accepted Verify-16 or Verify-32 Tree path KV + DFlash-2 context!
+    /// Compact accepted Verify-16, Verify-32, or Verify-64 Tree path KV + DFlash-2 context!
     /// When the accepted path is contiguous (`path[i] == i`, e.g. canonical trunk accepted), this does ZERO GPU work!
     pub fn commit_verified_tree_dflash(
         &mut self,
@@ -2765,7 +2792,7 @@ impl MgxEngine {
         accepted_path: &[usize],
     ) -> Result<()> {
         let path_len = accepted_path.len();
-        assert!(path_len >= 1 && path_len <= 32 && accepted_path[0] == 0);
+        assert!(path_len >= 1 && path_len <= 64 && accepted_path[0] == 0);
         let contiguous = accepted_path.iter().enumerate().all(|(i, &node)| node == i);
         self.pos = block_start + path_len;
         let was_spec = self.spec_committed_block_start == Some(block_start);
@@ -2779,7 +2806,7 @@ impl MgxEngine {
         }
 
         // Side branch accepted: compact Target KV in-place (~15 us) + compact tap_buf & commit DFlash-2!
-        let mut path_i32 = [0i32; 32];
+        let mut path_i32 = [0i32; 64];
         for (i, &node) in accepted_path.iter().enumerate() {
             path_i32[i] = node as i32;
         }
@@ -3959,18 +3986,20 @@ impl MgxEngine {
         let pos_i32 = start_pos as i32;
         let pos_last_i32 = (start_pos + m - 1) as i32;
 
+        let is_nvfp4 = self.ranks[0].w.is_nvfp4;
+        let max_multi_lm = if is_nvfp4 { 64usize } else { 32usize };
         for rs in &self.ranks {
             rs.gpu.htod_ptr(rs.s.h.ptr, self.host_stage.host_ptr(), emb_bytes)?;
             rs.gpu.htod_async(rs.s.pos_dev.ptr, &[pos_i32])?;
-            if m > 32 {
+            if m > max_multi_lm {
                 rs.gpu.htod_async(rs.s.pos_dev_arr.ptr, &[pos_last_i32])?;
             }
         }
 
         let n_splits = Self::choose_splits(start_pos + m, m);
-        let can_graph = self.use_graphs && compute_logits && (m == 1 || m == 16 || m == 32);
+        let can_graph = self.use_graphs && compute_logits && (m == 1 || m == 16 || m == 32 || (is_nvfp4 && m == 64));
         let capture_taps = self.dflash.is_some();
-        let did_spec_commit = capture_taps && (m == 16 || m == 32);
+        let did_spec_commit = capture_taps && (m == 16 || m == 32 || (is_nvfp4 && m == 64));
 
         if can_graph {
             let key = (m, n_splits, tree_mode);
@@ -4029,7 +4058,7 @@ impl MgxEngine {
             return Ok(Vec::new());
         }
 
-        let lm_m = if m <= 32 { m } else { 1 };
+        let lm_m = if m <= max_multi_lm { m } else { 1 };
         let g0_val: &[f32] = &self.ranks[0].s.host_tk_val.as_slice()[..lm_m * TOPK_EXCHANGE];
         let g0_id: &[i32] = &self.ranks[0].s.host_tk_id.as_slice()[..lm_m * TOPK_EXCHANGE];
 

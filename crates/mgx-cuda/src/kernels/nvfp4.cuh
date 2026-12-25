@@ -1570,9 +1570,9 @@ __device__ __forceinline__ void lm_head_nvfp4_topk_impl(
     __shared__ float sm_tv[BM][4];
     __shared__ int32_t sm_ti[BM][4];
 
-    if (tid < BM * 4) {
-        sm_tv[tid >> 2][tid & 3] = -1e30f;
-        sm_ti[tid >> 2][tid & 3] = -1;
+    for (int i = tid; i < BM * 4; i += 128) {
+        sm_tv[i >> 2][i & 3] = -1e30f;
+        sm_ti[i >> 2][i & 3] = -1;
     }
     __syncthreads();
 
@@ -1618,7 +1618,7 @@ __device__ __forceinline__ void lm_head_nvfp4_topk_impl(
                     const void* src2 = (rm < M) ? (const void*)(x_sf + (size_t)rm * (K >> 4) + col_s) : (const void*)x_sf;
                     cp_async_16_ca(&sm.k.s_XS[stage][rm][0], src2, rm < M);
                 }
-            } else {
+            } else if constexpr (BM == 32) {
                 #pragma unroll
                 for (int wave = 0; wave < 2; wave++) {
                     int rm = wave * 16 + w_r;
@@ -1626,6 +1626,18 @@ __device__ __forceinline__ void lm_head_nvfp4_topk_impl(
                     cp_async_16_ca(&sm.k.s_X[stage][rm][(w_c ^ (rm & 7)) << 4], src, rm < M);
                 }
                 if (tid >= 64 && tid < 96) {
+                    int rm = tid - 64;
+                    const void* src2 = (rm < M) ? (const void*)(x_sf + (size_t)rm * (K >> 4) + col_s) : (const void*)x_sf;
+                    cp_async_16_ca(&sm.k.s_XS[stage][rm][0], src2, rm < M);
+                }
+            } else {
+                #pragma unroll
+                for (int wave = 0; wave < 4; wave++) {
+                    int rm = wave * 16 + w_r;
+                    const void* src = (rm < M) ? (const void*)(x_u8 + (size_t)rm * (K >> 1) + col_b + (w_c << 4)) : (const void*)x_u8;
+                    cp_async_16_ca(&sm.k.s_X[stage][rm][(w_c ^ (rm & 7)) << 4], src, rm < M);
+                }
+                if (tid >= 64) {
                     int rm = tid - 64;
                     const void* src2 = (rm < M) ? (const void*)(x_sf + (size_t)rm * (K >> 4) + col_s) : (const void*)x_sf;
                     cp_async_16_ca(&sm.k.s_XS[stage][rm][0], src2, rm < M);
@@ -1733,9 +1745,9 @@ __device__ __forceinline__ void lm_head_nvfp4_topk_impl(
         __syncthreads();
     }
 
-    if (tid < BM * 4) {
-        int tok = tid >> 2;
-        int slot = tid & 3;
+    for (int i = tid; i < BM * 4; i += 128) {
+        int tok = i >> 2;
+        int slot = i & 3;
         if (tok < M) {
             part_val[(size_t)tok * (n_ctas * 4) + blockIdx.x * 4 + slot] = sm_tv[tok][slot];
             part_id[(size_t)tok * (n_ctas * 4) + blockIdx.x * 4 + slot] = sm_ti[tok][slot];
@@ -1759,6 +1771,15 @@ extern "C" __global__ void __launch_bounds__(128, 3) lm_head_nvfp4_mma_bm32_bn64
     int M, int N, int K, int vocab_offset, float out_mult, float softcap
 ) {
     lm_head_nvfp4_topk_impl<32>(w_u8, w_sf_tm, tile_gscale, x_u8, x_sf, part_val, part_id, M, N, K, vocab_offset, out_mult, softcap);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 2) lm_head_nvfp4_mma_bm64_bn64_topk(
+    const uint8_t* __restrict__ w_u8, const uint8_t* __restrict__ w_sf_tm, const float* __restrict__ tile_gscale,
+    const uint8_t* __restrict__ x_u8, const uint8_t* __restrict__ x_sf,
+    float* __restrict__ part_val, int32_t* __restrict__ part_id,
+    int M, int N, int K, int vocab_offset, float out_mult, float softcap
+) {
+    lm_head_nvfp4_topk_impl<64>(w_u8, w_sf_tm, tile_gscale, x_u8, x_sf, part_val, part_id, M, N, K, vocab_offset, out_mult, softcap);
 }
 
 // ============================================================================

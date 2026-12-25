@@ -211,8 +211,8 @@ extern "C" __global__ void attn_gqa16_tc_stage1(
     float* __restrict__ part_o,          // [M, n_q, n_splits, 128]
     float* __restrict__ part_ml,         // [M, n_q, n_splits, 2]
     const int32_t* __restrict__ pos_ptr,
-    const int32_t* __restrict__ tree_pos_off, // optional [M<=32] depths (nullptr => linear)
-    const uint32_t* __restrict__ tree_mask,   // optional [M<=32] ancestor bitmasks (nullptr => causal)
+    const int32_t* __restrict__ tree_pos_off, // optional [M<=64] depths (nullptr => linear)
+    const uint64_t* __restrict__ tree_mask,   // optional [M<=64] ancestor bitmasks (nullptr => causal)
     int n_q,
     int n_kv,
     int ring_cap,
@@ -233,7 +233,7 @@ extern "C" __global__ void attn_gqa16_tc_stage1(
     // In topological tree order (parent < node), all ancestors of node t lie in [base_pos .. base_pos + t]!
     int k_end = base_pos + t + 1;
     int k_len = k_end - k_start;
-    uint32_t tmask = tree_mask ? tree_mask[t] : 0xFFFFFFFFu;
+    uint64_t tmask = tree_mask ? tree_mask[t] : ~0ULL;
 
     int per_split = (k_len + n_splits - 1) / n_splits;
     int lo = k_start + s * per_split;
@@ -348,7 +348,7 @@ extern "C" __global__ void attn_gqa16_tc_stage1(
         if (p0 + 32 > hi || (tree_mask && p0 + 32 > base_pos)) {
             auto masked = [&](int col) {
                 int j = p0 + col - base_pos;
-                return col >= tile_len || (tree_mask && j >= 0 && !(tmask & (1u << j)));
+                return col >= tile_len || (tree_mask && j >= 0 && (j >= 64 || !((tmask >> j) & 1ULL)));
             };
             if (masked(c0)) a = c = -1e30f;
             if (masked(c1)) b = d = -1e30f;
@@ -773,8 +773,8 @@ extern "C" __global__ void attn_gqa16_tc_tree4(
     float* __restrict__ part_o,              // [M, n_q, n_splits, 128]
     float* __restrict__ part_ml,             // [M, n_q, n_splits, 2]
     const int32_t* __restrict__ pos_ptr,
-    const int32_t* __restrict__ tree_pos_off,// optional [M] depths (nullptr => linear)
-    const uint32_t* __restrict__ tree_mask,  // optional [M] ancestor bitmasks (nullptr => causal)
+    const int32_t* __restrict__ tree_pos_off,// optional [M<=64] depths (nullptr => linear)
+    const uint64_t* __restrict__ tree_mask,  // optional [M<=64] ancestor bitmasks (nullptr => causal)
     int M,
     int n_q,
     int n_kv,
@@ -844,7 +844,7 @@ extern "C" __global__ void attn_gqa16_tc_tree4(
     int my_cur_pos = base_pos + my_depth;
     int my_k_start = is_sliding ? max(0, my_cur_pos - swa_window + 1) : 0;
     int my_k_end = base_pos + tt_safe + 1;
-    uint32_t my_tmask = tree_mask ? tree_mask[tt_safe] : 0xFFFFFFFFu;
+    uint64_t my_tmask = tree_mask ? tree_mask[tt_safe] : ~0ULL;
 
     __shared__ __align__(16) half s_K[32][136];
     __shared__ __align__(16) half s_V[32][136];
@@ -942,7 +942,7 @@ extern "C" __global__ void attn_gqa16_tc_tree4(
                         bool ok = (key >= my_k_start) && (key < my_hi);
                         if (ok && tree_mask && key >= base_pos) {
                             int jj = key - base_pos;
-                            ok = (jj < 32) && (((my_tmask >> jj) & 1u) != 0u);
+                            ok = (jj < 64) && (((my_tmask >> jj) & 1ULL) != 0ULL);
                         }
                         if (!ok) s_loc[c][j] = -1e30f;
                     }

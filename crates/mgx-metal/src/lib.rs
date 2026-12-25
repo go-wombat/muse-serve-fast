@@ -1188,6 +1188,15 @@ impl MgxEngine {
         self.forward_chunk_impl(tokens, &[], true, false, None, None)
     }
 
+    pub fn forward_tree64(
+        &mut self,
+        _tokens: &[u32; 64],
+        _depths: &[i32; 64],
+        _masks: &[u64; 64],
+    ) -> Result<Vec<Vec<(u32, f32)>>> {
+        bail!("forward_tree64 unsupported on Metal backend")
+    }
+
     pub fn draft_block_chained(
         &mut self,
         _anchor_2: u32,

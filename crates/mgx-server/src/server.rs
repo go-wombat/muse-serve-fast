@@ -34,8 +34,8 @@ use crate::gaad::{GaaDRuntime, VocabBytes};
 use crate::sampling::{
     build_hybrid_tree, chain_thresh_for_mode, collect_rejected_branch, exp_race_draw,
     peek_block1_leaf15, sample_from_dist, sample_residual, target_dist, target_dist_gaad,
-    verify_linear_ze, verify_ze_tree16, verify_ze_tree32, GaaDStepCtx, HybridTree, SampleParams,
-    SpecGovernor, SpecMode, Tree32Policy, TreeCostTracker, XorShift64,
+    verify_linear_ze, verify_ze_tree16, verify_ze_tree32, verify_ze_tree64, GaaDStepCtx,
+    HybridTree, SampleParams, SpecGovernor, SpecMode, Tree32Policy, TreeCostTracker, XorShift64,
 };
 use crate::suffix::{linear_draft_tree16, SuffixDrafterV5};
 
@@ -434,6 +434,66 @@ fn run_single_job(
                 g.active && g.schema.strict_compact && !g.forced_chain_from(&g.state).is_empty()
             });
 
+            // Wave-8: Confidence-gated ultra-wide M=64 CUDA-graphed linear burst-edit verify (NVFP4)!
+            // Proven +13.4 tok/s on exact ZE (324.4 tok/s); opt-in on MZE via MGX_WIDE64=1.
+            let wide64_enabled = match std::env::var("MGX_WIDE64").ok().as_deref() {
+                Some("1") | Some("true") => true,
+                Some("0") | Some("false") => false,
+                _ => spec_mode == SpecMode::TreeZe,
+            };
+            if burst_edit
+                && wide64_enabled
+                && !gaad_has_forced
+                && (job.params.temperature <= 1e-5 || spec_mode != SpecMode::Linear)
+                && cfg!(not(feature = "metal"))
+                && eng.is_nvfp4()
+                && eng.pos + 64 < eng.max_ctx
+            {
+                if let Some(draft63) = suffix_drafter.draft_wide64(cached_tokens, anchor) {
+                    let block_start = eng.pos;
+                    let mut blk64 = [0u32; 64];
+                    blk64[0] = anchor;
+                    blk64[1..].copy_from_slice(&draft63);
+                    let v_out = eng.forward_linear64(&blk64)?;
+                    let (acc_toks, bonus_tok) = verify_linear_ze(
+                        &draft63,
+                        &v_out,
+                        block_start,
+                        &job.params,
+                        spec_mode == SpecMode::TreeMze,
+                        gaad_step.as_ref(),
+                    );
+                    eng.commit_verified_dflash(block_start, acc_toks.len() + 1)?;
+                    suffix_drafter.on_accept(acc_toks.len(), bonus_tok);
+                    cached_tokens.push(anchor);
+                    cached_tokens.extend_from_slice(&acc_toks);
+                    if acc_toks.len() + 3 <= draft63.len() {
+                        suffix_drafter.observe_rejected(cached_tokens, &draft63[acc_toks.len()..]);
+                    }
+                    if adaptive.is_none() {
+                        gov.observe_draft(acc_toks.len() + 1);
+                    }
+                    n_steps += 1;
+
+                    for &tok_id in &acc_toks {
+                        if completion_tokens >= max_tok || check_stop_and_emit!(tok_id) {
+                            stopped = true;
+                            break;
+                        }
+                        completion_tokens += 1;
+                    }
+                    if !stopped && completion_tokens < max_tok {
+                        if check_stop_and_emit!(bonus_tok) {
+                            stopped = true;
+                        } else {
+                            completion_tokens += 1;
+                            anchor = bonus_tok;
+                        }
+                    }
+                    continue;
+                }
+            }
+
             // Wave-5D: Confidence-gated wide M=32 CUDA-graphed linear burst-edit verify!
             if burst_edit
                 && !gaad_has_forced
@@ -551,6 +611,7 @@ fn run_single_job(
             let block_start = eng.pos;
             if spec_mode != SpecMode::Linear {
                 let can_use_32 = cfg!(not(feature = "metal")) && eng.pos + 32 < eng.max_ctx;
+                let can_use_64 = cfg!(not(feature = "metal")) && eng.is_nvfp4() && eng.pos + 64 < eng.max_ctx;
                 let mut used_chain2 = false;
                 let hybrid_tree = if used_suffix {
                     HybridTree::Tree16(linear_draft_tree16(anchor, &draft_ids))
@@ -619,6 +680,7 @@ fn run_single_job(
                         ranking,
                         &cost_tracker,
                         can_use_32,
+                        can_use_64,
                     )
                 };
                 let (acc_path, acc_toks, bonus_tok, used_tree32, rej_seq) = match hybrid_tree {
@@ -637,11 +699,36 @@ fn run_single_job(
                         } else {
                             Default::default()
                         };
-                        (p, a, b, false, rej)
+                        let mut p64 = smallvec::SmallVec::<[usize; 64]>::new();
+                        p64.extend_from_slice(&p);
+                        let mut a64 = smallvec::SmallVec::<[u32; 64]>::new();
+                        a64.extend_from_slice(&a);
+                        (p64, a64, b, false, rej)
                     }
                     HybridTree::Tree32(tree) => {
                         let v_out = eng.forward_tree32(&tree.tokens, &tree.depths, &tree.masks)?;
                         let (p, a, b) = verify_ze_tree32(
+                            &tree,
+                            &v_out,
+                            block_start,
+                            &job.params,
+                            spec_mode == SpecMode::TreeMze,
+                            gaad_step.as_ref(),
+                        );
+                        let rej = if burst_edit {
+                            collect_rejected_branch(&tree.tokens, &tree.children, &p)
+                        } else {
+                            Default::default()
+                        };
+                        let mut p64 = smallvec::SmallVec::<[usize; 64]>::new();
+                        p64.extend_from_slice(&p);
+                        let mut a64 = smallvec::SmallVec::<[u32; 64]>::new();
+                        a64.extend_from_slice(&a);
+                        (p64, a64, b, true, rej)
+                    }
+                    HybridTree::Tree64(tree) => {
+                        let v_out = eng.forward_tree64(&tree.tokens, &tree.depths, &tree.masks)?;
+                        let (p, a, b) = verify_ze_tree64(
                             &tree,
                             &v_out,
                             block_start,

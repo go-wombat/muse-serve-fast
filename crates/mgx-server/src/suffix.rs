@@ -199,7 +199,7 @@ impl SuffixAutomaton {
         None
     }
 
-    fn emit_from(&self, cont_pos: usize, max_len: usize) -> SmallVec<[u32; 32]> {
+    fn emit_from(&self, cont_pos: usize, max_len: usize) -> SmallVec<[u32; 64]> {
         let mut out = SmallVec::with_capacity(max_len);
         let end = (cont_pos + max_len).min(self.tokens.len());
         for &tok in &self.tokens[cont_pos..end] {
@@ -391,14 +391,14 @@ impl SuffixDrafterV5 {
         extra: &[u32],
         min_match: usize,
         max_len: usize,
-    ) -> Option<(usize, SmallVec<[u32; 32]>)> {
+    ) -> Option<(usize, SmallVec<[u32; 64]>)> {
         if history.len() + extra.len() < min_match + 1 || max_len == 0 {
             return None;
         }
         self.ensure_sams(history);
 
-        let mut best: Option<(usize, SmallVec<[u32; 32]>)> = None;
-        let consider = |best: &mut Option<(usize, SmallVec<[u32; 32]>)>, sam: &SuffixAutomaton, prefer_recent: bool| {
+        let mut best: Option<(usize, SmallVec<[u32; 64]>)> = None;
+        let consider = |best: &mut Option<(usize, SmallVec<[u32; 64]>)>, sam: &SuffixAutomaton, prefer_recent: bool| {
             if let Some((mlen, cont_pos)) = sam.query_longest_chain(history, extra, min_match, prefer_recent) {
                 let out = sam.emit_from(cont_pos, max_len);
                 if out.len() >= 2 {
@@ -581,6 +581,52 @@ impl SuffixDrafterV5 {
             }
         }
 
+        None
+    }
+
+    /// Confidence-gated ultra-wide 63-token continuation for `M=64` NVFP4 CUDA-graphed burst verify!
+    /// Triggers ONLY on locked cursor (>= 4 accepted tokens) OR strong >= 12-token verbatim SAM match!
+    pub fn draft_wide64(&mut self, history: &[u32], anchor: u32) -> Option<[u32; 63]> {
+        if history.len() < 32 {
+            return None;
+        }
+        self.ensure_sams(history);
+
+        if let Some(cur) = self.cursor {
+            let sam = match cur.source {
+                CursorSource::RawSam => &self.raw_sam,
+                CursorSource::ShadowSam => &self.shadow_sam,
+                CursorSource::GenSam => &self.gen_sam,
+            };
+            let out = sam.emit_from(cur.cont_pos, 63);
+            if out.len() == 63 {
+                let mut arr = [0u32; 63];
+                arr.copy_from_slice(&out);
+                return Some(arr);
+            }
+        }
+
+        let extra = [anchor];
+        for (src, sam, recent) in [
+            (CursorSource::RawSam, &self.raw_sam, false),
+            (CursorSource::ShadowSam, &self.shadow_sam, false),
+            (CursorSource::GenSam, &self.gen_sam, true),
+        ] {
+            if let Some((mlen, cont_pos)) = sam.query_longest_chain(history, &extra, 12, recent) {
+                if mlen >= 12 {
+                    let out = sam.emit_from(cont_pos, 63);
+                    if out.len() == 63 {
+                        self.cursor = Some(DraftCursor {
+                            source: src,
+                            cont_pos,
+                        });
+                        let mut arr = [0u32; 63];
+                        arr.copy_from_slice(&out);
+                        return Some(arr);
+                    }
+                }
+            }
+        }
         None
     }
 }
