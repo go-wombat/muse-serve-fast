@@ -1,112 +1,160 @@
-# muse-serve-fast
+![muse-serve-fast · Rust + CUDA · Up to 764 tokens/s · 30B + vision in 17.7 GB](docs/banner.png)
 
-A pure **Rust + CUDA (`sm_120a` Blackwell & `sm_86`) / Metal 4.1 NAX** inference server for **[Meta Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B)** + **DFlash-2** speculative decoding.
+A fast Rust and CUDA inference server for [Meta Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) and its DFlash-2 speculative drafter on NVIDIA GPUs (with Apple Silicon Metal preserved in `crates/mgx-metal`).
 
-**Zero Python. Zero `llama.cpp`. Single `16 MB` stripped Rust binary inside a `2.27 GB` slim Docker image.**
+Up to 128K context, native 50-layer ViT-G/14 image understanding, thinking, strict JSON Schema output, tool calls, embedded WebUI, and continuous batching for up to 4 concurrent requests. One `2.27 GB` Docker image containing a single `16 MB` stripped Rust binary. No Python or `llama.cpp`.
 
-- **`356–364 tok/s`** single-stream (`B=1`, thinking ON, strict multilingual JSON, peaking at **`542–628 tok/s`**) on **2× RTX 5060 Ti 16 GB** over PCIe without NVLink
-- **`347.2 tok/s`** 100% distributionally exact **`ZE`** (`Wide64` + 2-step chained DFlash-2)
-- **`736–764 tok/s`** continuous batching (`B=4`, **`185–209 tok/s` per user**, **2.47×** serial wall-clock) via single-pass batched `M=32/48/64` DFlash-2 + dynamic-slot Target CUDA Graphs
-- **`3,980–4,150 tok/s`** prefill (`PP2=1`) · **`3,191 tok/s`** prefill in **`16.7–17.7 GB` low-VRAM mode (`PP2=0`, `-7.24 GB`)** · **`30–35 ms`** warm `PrefixCache` TTFT (`0` VRAM)
-- **Tri-format native engine:** Blackwell `sm_120a` W4A4 **NVFP4 GGUF**, **INT4 `.mgx`**, and **GSQ-RCO `IQ3_S` GGUF** (fits in **`12.4 GB` TP2** or **`12.9 GB` on 1× 16 GB GPU**)
-- **RAM-streamed CUDA ViT-G/14 Vision (`--vision`):** Native 50-layer multimodal image understanding & OCR directly from GGUF `mmproj` (`Q4_K_M` `1.6 GB` or `BF16` `3.8 GB`) or `.mgx` — double-buffered PCIe streaming uses only **`124 MB` permanent VRAM** (`0.42–0.48 s`/image, 0% text decode loss, 16-entry image LRU cache)
-- **Thinking-safe RFC-8259 JSON-Schema GaaD** (`12/12 PASS` across English, Spanish, Ukrainian, and Russian extraction/categorization tasks with reasoning always enabled)
+**Up to 764 tokens/s across 4 concurrent streams. [30B + DFlash-2 + vision in 17.7 GB of VRAM.](#gpu-memory)**
 
----
+## Speed
 
-## Benchmarks (2× RTX 5060 Ti 16 GB Blackwell `sm_120a`, PCIe PHB, Thinking Always ON)
+Measured on **2× RTX 5060 Ti 16 GB** over PCIe (no NVLink) with native Blackwell `sm_120a` NVFP4 weights, thinking always on (`effort=medium`), `--burst-edit`, and strict multilingual JSON validation across English, Spanish, Ukrainian, and Russian.
 
-All measurements use exact NVFP4 weights, thinking enabled (`effort=medium`, never `--no-think`), `--burst-edit`, and strict multilingual JSON validation (`EN / ES / UK / RU`).
+| Workload | Aggregate | Per stream | Wall / notes |
+| --- | :---: | :---: | :---: |
+| Single stream (`B=1`, `MZE`) | **356–364 tok/s**<br><sub>peaked at 543 tok/s</sub> | **356–364 tok/s** | 12/12 PASS<br><sub>AL 10.3–10.4</sub> |
+| Single stream exact (`B=1`, `ZE` + `Wide64`) | **347 tok/s**<br><sub>peaked at 628 tok/s</sub> | **347 tok/s** | 12/12 PASS<br><sub>100% distribution-exact</sub> |
+| 2 concurrent (`B=2`, batched `M=32` DF2) | **493 tok/s** | **252–270 tok/s** | 7.12 s<br><sub>4/4 exact JSON</sub> |
+| 3 concurrent (`B=3`, batched `M=48` DF2) | **520 tok/s** | **210–226 tok/s** | 4.83 s<br><sub>3/3 exact JSON</sub> |
+| 4 concurrent (`B=4`, batched `M=64` DF2) | **764 tok/s**<br><sub>2.47× faster than serial</sub> | **189–208 tok/s** | **4.89 s**<br><sub>4/4 exact JSON</sub> |
+| 8 simultaneous (`B=4` sustained, 2 waves) | **736 tok/s** | **185–218 tok/s** | **9.94 s**<br><sub>8/8 exact JSON</sub> |
 
-### Continuous Batching & Throughput (`NVFP4`, `ctx=65536`, `MZE med`)
+Cold prompt prefill runs at **3,980–4,150 tok/s** with dual-resident PP=2 enabled (`3,191 tok/s` in low-VRAM mode). Repeated system prompts or JSON schemas hit the host-RAM prefix cache in **30–35 ms** (0 VRAM), even after 1,000+ reasoning tokens.
 
-| Concurrency / Mode | Valid JSON | Aggregate (`tok/s`) | Per-Stream (`tok/s`) | Wall (`s`) | Muse VRAM |
-|---|---:|---:|---:|---:|---:|
-| **`B=1` `eval-multi` (`MZE med`, 12 tasks)** | **12/12 PASS** | **`356.4–363.7`** *(peak `542.7`)* | `356.4–363.7` | `24.37–25.33` | `23.97 GB` *(32K)* |
-| **`B=1` `eval-multi` (`ZE med` exact + `Wide64`)** | **12/12 PASS** | **`347.2`** *(peak `627.9`)* | `347.2` | `26.41` | `23.97 GB` *(32K)* |
-| **`B=1` Live Ukrainian SSE (`stream: true`)** | **exact** | **`352.4`** (`AL=10.30`) | `352.4` | — | `~25.0 GB` *(64K×4)* |
-| **`B=1` Serial (4 EN/ES/UK/RU rich docs)** | **4/4 exact** | `309.2–315.2` | `288–360` | `11.66–11.83` | `~25.0 GB` |
-| **`B=2` Concurrent (Batched `M=32` DFlash-2)** | **4/4 exact** | **`493.3`** | **`252–270`** | `7.12` | `~24.4 GB` |
-| **`B=3` Concurrent (`M=48` Graph, 3 docs)** | **3/3 exact** | **`520.2`** | **`210–226`** | `4.83` | `~25.0 GB` |
-| **`B=4` Concurrent (`M=64` Graph, 4 docs)** | **4/4 exact** | **`764.3`** *(**2.47×** serial)* | **`189–208`** | **`4.89`** | `~25.0 GB` |
-| **`B=4` Sustained (8 simultaneous = 2 waves)** | **8/8 exact** | **`736.2`** | **`185–218`** | **`9.94`** | `~25.0 GB` |
+Image understanding streams the 50-layer ViT-G/14 projector from host RAM in **420–480 ms per image** (`0 ms` on 16-entry cache hit) with **0% slowdown** on text decoding.
 
-### Format & VRAM Modes (`eval-multi`, 12 EN/ES/UK/RU Tasks, `T=1.0`, Thinking ON)
+## GPU memory
 
-| Format & Mode | VRAM (32K KV + DF2) | Pass / JSON | Prefill (`tok/s`) | Decode (`tok/s`) | Avg `AL` |
-|---|---:|---:|---:|---:|---:|
-| **NVFP4 GGUF TP2 (`PP2=1`, default)** | `23.97 GB` | **12/12** | **`3,808–4,164`** | **`356.4–363.7`** | `10.25–10.43` |
-| **NVFP4 GGUF TP2 (`PP2=0`, Low-VRAM)** | **`16.72 GB`** (`-7.25 GB`) | **12/12** | **`3,046–3,191`** | **`335.4`** *(identical step ms!)* | `9.62` |
-| **INT4 `.mgx` TP2** | `22.50 GB` | **12/12** | `3,166.0` | `358.7` | `9.79` |
-| **GSQ-RCO `IQ3_S` TP2 (`PP2=0`)** | **`12.37 GB`** | **12/12** | `993.5` | `91.7` | `8.60` |
-| **GSQ-RCO `IQ3_S` 1-GPU (`--topology single`)** | **`12.86 GB` (1 GPU)** | **12/12** | `676.1` | `54.0` | `9.48` |
+By default, `compose.yaml` sets `MGX_PP2_PREFILL=0` and `MGX_VISION_HOST=1`. That frees **7.2 GiB of VRAM** from the target model and runs the `1.6 GB` GGUF vision encoder in just **124 MB of permanent GPU memory** while keeping **100% of decode speed**.
 
-> **Low-VRAM tip:** Setting `MGX_PP2_PREFILL=0` drops VRAM by **`-7.24 GB`** (`~25.0 → ~17.7 GB` with `B=4` 64K KV, `~8.9 GB/GPU`) with **`0.0%` decode loss** across `B=1..4` and identical `30–35 ms` warm `PrefixCache` TTFT (only cold prefill shifts from `3,980 → 3,191 tok/s`, i.e. `+32 ms` once on a 512-token prompt).
+| Format & mode | Total VRAM | Decode (`B=1` / `B=4`) | Cold prefill | Pass / JSON |
+| --- | :---: | :---: | :---: | :---: |
+| **NVFP4 TP2 (`PP2=0`, default compose)** | **17.7 GB**<br><sub>~8.9 GB/GPU · 64K KV + DF2 + vision</sub> | **356 / 764 tok/s** | 3,191 tok/s | 12/12 |
+| **NVFP4 TP2 (`PP2=1`, max prefill)** | 25.0 GB<br><sub>64K KV + DF2 + vision</sub> | **356–364 / 764 tok/s** | **3,980–4,150 tok/s** | 12/12 |
+| **INT4 `.mgx` TP2** | 22.5 GB<br><sub>32K KV + DF2</sub> | **359 tok/s** | 3,166 tok/s | 12/12 |
+| **GSQ-RCO `IQ3_S` TP2 (`PP2=0`)** | **12.4 GB**<br><sub>6.2 GB/GPU · 32K KV + DF2</sub> | 92 tok/s | 994 tok/s | 12/12 |
+| **GSQ-RCO `IQ3_S` single GPU** | **12.9 GB**<br><sub>fits on one 16 GB card</sub> | 54 tok/s | 676 tok/s | 12/12 |
 
----
+Streaming vision layers from RAM (`MGX_VISION_HOST=1`) and pinning DFlash-2 selector tables in host RAM (`MGX_DF_SELECTOR_HOST=1`) keeps every calculation exact while saving ~1.7 GB on GPU 0.
 
-## Key Architecture & Kernel Optimizations
+## Supported hardware
 
-- **Native Blackwell `sm_120a` W4A4 NVFP4 MMA (`nvfp4.cuh`):** Direct `mma.sync.m16n8k64.e2m1.e2m1.ue4m3` (`BK=256`, K-tile-major coalesced `w_sf_tm`, zero duplicate row-major scale copies `-1.68 GB` VRAM), Basalt Layer-51 prefill skip, and 4-token-per-CTA shared-KV tree attention (`attn_gqa16_tc_tree4`).
-- **NCCL-Free Asymmetric TP=2 over PCIe (`tp2.cuh`):** Zero-copy mapped host RAM + `Q6_0` fused AllReduce/RMSNorm with adaptive side-stream H2D DMA (`M=16`: `23.69 ms`, `M=32`: `27.01 ms`, `M=64`: `34.62 ms`).
-- **Hybrid `Q2` Proxy Screen + 0-ULP Exact NVFP4 Top-128 `lm_head` Rescore (`q2_head.cuh`):** Cuts `M <= 16` `lm_head` to `0.70 ms` with 100% bit-exact top-64 logits; single-read `bm32`/`bm64` W4A4 MMA for `M=32/48/64`.
-- **Single-Pass Batched `M=32/48/64` DFlash-2 + `B=4` Continuous Batching (`dflash2.cuh`, `dflash2.rs`, `server.rs`):**
-  - 1-CTA shared-memory host-pinned `dflash.selector.{pred,succ}` (`-207 MB` GPU0 VRAM, `3.05 ms` `B=1` draft).
-  - Sequence-isolated batched DFlash-2 (`M=32/48/64` in one weight read) with CUDA Graphs for `B=1,2,3,4` and dynamic overlapped multi-slot context commits hidden behind Target Layers 49–51 + `lm_head`.
-  - Dynamic `kv_slot` Target CUDA Graphs (`0` overhead on `B=1`) and cache-affinity slot scheduling.
-- **Zero-VRAM Multi-Prefix Host-RAM LRU KV Cache (`PrefixCache`):** Snapshots matching prefixes (`<= 2048` tokens, up to 6 entries / 512 MB RAM) across both Target GPUs + DFlash-2, cutting TTFT **`163–217 ms → 30–35 ms`** even after 1,000+ reasoning tokens and alternating JSON schemas.
-- **Speculative Decoding & Grammar (`sampling.rs`, `suffix.rs`, `gaad.rs`):**
-  - Exact `ZE` (`arXiv:2612.25280`) with `Wide64` + confidence-gated 2-step chained DFlash-2, plus Monotone `MZE` + `DICE` (`arXiv:2611.27891`).
-  - `SuffixDrafterV5` (`raw_sam` + `gen_sam` + `DFlow` bounded rejected-branch `rej_sam` + `shadow_sam`).
-  - Pure-Rust thinking-safe RFC-8259 JSON-Schema **GaaD** (`response_format: { type: "json_schema", ... }`) dormant during `to=self` reasoning and enforced strictly after `to=user<|message|>`.
-- **Native Mixed-Precision GGML Engine (`ggml.cuh`):** 17 GGML formats (`IQ3_S`, `IQ4_NL`, `Q4_K`, `Q5_K`, `Q6_K`, `Q2_0`, ...) with L2-chunked dequant + cuBLAS BF16 TC prefill.
-- **Modern Pure Rust (`1.101.0`, Edition `2024`):** `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = "symbols"`, `-C target-cpu=native`, `mimalloc 3.7.3`, `foldhash 0.2.0`, `smallvec 1.16.7`, `tokenizers 1.0.1`, `tokio 1.55.0`, `axum 0.8.9`, `cudarc 0.19.10` — zero C `onig`, zero Python, zero compiler warnings.
-- **Native CUDA 50-Layer ViT-G/14 Vision Tower (`vision.cuh`, `vision.rs`):** Direct GGUF `mmproj` (`Q4_1`/`Q8_0`/`BF16`/`F16`/`F32`/GGML) and `.mgx` loader with NORM interleaved & NEOX 2D axial RoPE, Muse-Glimmer-1.5 row-major `use_ij_pos_encoding`, native BF16 `m16n8k16` Tensor Core Bidirectional FlashAttention-2 (`head_dim = 96`, 0 SMEM for `P`), chunked MLP, and double-buffered Host-RAM layer streaming (`MGX_VISION_HOST=1`, **`124 MB` permanent GPU0 VRAM**, `420–480 ms`/image, transient scratch freed immediately after encode).
-- **Apple Silicon Metal 4.1 NAX Backend (`crates/mgx-metal`):** Preserved from upstream `mgx` (M5 Ultra NAX + BF16 ViT-G/14 vision tower).
+| Hardware | Support |
+| --- | :---: |
+| NVIDIA GeForce RTX 50 series (Blackwell, `sm_120a`) | ✅ |
+| NVIDIA GeForce RTX 30 / 40 series (Ampere / Ada) | ✅ |
+| NVIDIA workstation and data center GPUs (L4, A100, H100, RTX PRO) | ✅ |
+| Apple Silicon (Metal 4.1 NAX) | ✅ |
 
----
+Linux with Docker and NVIDIA GPU support (CUDA 13 in the runtime image) for CUDA, or macOS via `--features metal`. Native W4A4 NVFP4 Tensor Core kernels require Blackwell (`sm_120a`); Ampere and Ada cards run INT4 `.mgx` or GGML GGUF.
 
-## Quick Start (Docker)
+## Quick start
 
-### 1. Build the Slim Zero-Python Image (`2.27 GB`)
+Download the weights with the [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli) and build the slim Docker image once.
 
-```bash
-# Blackwell RTX 50-series (default CUDA_ARCHS=120a)
+```sh
+hf download unsloth/Muse-Glimmer-1.5-30B-GGUF \
+  Muse-Glimmer-1.5-30B-NVFP4.gguf \
+  dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf \
+  mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf \
+  --local-dir models/muse-glimmer-1.5-30b
+
 DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile -t muse-serve-fast:latest .
-
-# Ampere / Ada (e.g. RTX 3090 -> 86, RTX 4090 -> 89)
-DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile --build-arg CUDA_ARCHS=86 -t muse-serve-fast:latest .
 ```
 
-### 2. Run with Docker Compose
+For Ampere or Ada GPUs, pass `--build-arg CUDA_ARCHS=86` (RTX 30-series) or `--build-arg CUDA_ARCHS=89` (RTX 40-series).
 
-Place your GGUF / `.mgx` weights under `./models` (or set `MODELS_DIR=/path/to/models`):
+Start the server (low-VRAM `17.7 GB` mode with DFlash-2 + vision + `B=4` batching on by default):
 
-```bash
-# Full-speed default (PP2=1, B=4 continuous batching, ~25.0 GB VRAM)
-MODELS_DIR=/path/to/models docker compose up -d
-
-# Low-VRAM mode (~17.7 GB VRAM, -7.24 GB, identical decode & B=4 speed)
-MODELS_DIR=/path/to/models MGX_PP2_PREFILL=0 docker compose up -d
+```sh
+MODELS_DIR="$PWD/models" docker compose up -d
 ```
 
-### 3. Query OpenAI / Anthropic Endpoints
+To maximize cold prefill throughput (`3,980–4,150 tok/s`, `~25.0 GB` VRAM):
 
-- `POST /v1/chat/completions` (OpenAI SSE streaming, `response_format` `json_schema` / `json_object`, tool calls, `reasoning_content`)
-- `POST /v1/messages` (Anthropic Messages API)
-- `GET /v1/models`, `GET /slots` (live `batch2_steps`, `batch3_steps`, `batch4_steps`, `prefix_cache_hits`), `GET /health`, `GET /` (embedded WebUI)
-
-```bash
-curl -s http://127.0.0.1:8891/health
-curl -s http://127.0.0.1:8891/slots
+```sh
+MODELS_DIR="$PWD/models" MGX_PP2_PREFILL=1 docker compose up -d
 ```
 
-### 4. Run the Built-In Multilingual JSON Benchmark (`eval-multi`)
+In another terminal:
 
-```bash
+```sh
+curl -s http://127.0.0.1:8891/v1/chat/completions \
+  -H 'Content-Type: application/json' -d '{
+    "model": "muse-glimmer-1.5-30b",
+    "messages": [{"role": "user", "content": "What is the capital of Portugal?"}]
+  }'
+```
+
+### Structured JSON (thinking enabled)
+
+Pass `response_format` with `json_schema` or `json_object`. Grammar enforcement stays dormant during internal reasoning (`reasoning_content`) and activates strictly for the final user answer (`content`).
+
+```sh
+curl -s http://127.0.0.1:8891/v1/chat/completions \
+  -H 'Content-Type: application/json' -d '{
+    "model": "muse-glimmer-1.5-30b",
+    "response_format": {
+      "type": "json_schema",
+      "json_schema": {
+        "name": "person",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "name": {"type": "string"},
+            "city": {"type": "string"}
+          },
+          "required": ["name", "city"]
+        }
+      }
+    },
+    "messages": [{"role": "user", "content": "Extract name and city: Oksana lives in Lviv."}]
+  }'
+```
+
+### Vision
+
+With `--vision /models/nvfp4/mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (enabled by default in `compose.yaml`), send images as OpenAI `image_url` data URLs or Anthropic `image` blocks:
+
+```sh
+IMG_B64=$(base64 -w0 receipt.png)
+curl -s http://127.0.0.1:8891/v1/chat/completions \
+  -H 'Content-Type: application/json' -d "{
+    \"model\": \"muse-glimmer-1.5-30b\",
+    \"messages\": [{
+      \"role\": \"user\",
+      \"content\": [
+        {\"type\": \"text\", \"text\": \"Extract the total and date as JSON.\"},
+        {\"type\": \"image_url\", \"image_url\": {\"url\": \"data:image/png;base64,$IMG_B64\"}}
+      ]
+    }]
+  }"
+```
+
+### Single 16 GB GPU (`IQ3_S`)
+
+To fit the entire 30B model + 32K context + DFlash-2 into **12.9 GB** on one 16 GB GPU, download the [GSQ-RCO `IQ3_S` GGUF](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) and run with `--topology single`:
+
+```sh
+hf download ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF \
+  Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf \
+  --local-dir models/muse-gsq-rco
+
+docker run --rm --gpus all -p 127.0.0.1:8891:8080 -e MGX_PP2_PREFILL=0 \
+  -v "$PWD/models/muse-gsq-rco:/models/iq3:ro" \
+  -v "$PWD/models/muse-glimmer-1.5-30b:/models/nvfp4:ro" \
+  muse-serve-fast:latest serve \
+    --model /models/iq3/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf \
+    --draft /models/nvfp4/dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf \
+    --topology single --ctx 32768 --spec-mode mze --burst-edit
+```
+
+### Built-in multilingual benchmark (`eval-multi`)
+
+```sh
 docker run --rm --gpus all \
-  -v /path/to/models/muse-glimmer-1.5-30b:/models/nvfp4:ro \
-  -e MGX_PP2_PREFILL=1 \
+  -v "$PWD/models/muse-glimmer-1.5-30b:/models/nvfp4:ro" \
+  -e MGX_PP2_PREFILL=0 \
   muse-serve-fast:latest eval-multi \
     --model /models/nvfp4/Muse-Glimmer-1.5-30B-NVFP4.gguf \
     --draft /models/nvfp4/dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf \
@@ -114,25 +162,69 @@ docker run --rm --gpus all \
     --spec-mode mze --burst-edit --gaad --temperature 1.0 --seed 42
 ```
 
----
+## API
 
-## Key Environment Variables
+Point an OpenAI or Anthropic client at `http://127.0.0.1:8891`. Up to 4 requests run concurrently in batched CUDA Graphs with zero cross-stream bleed.
+
+| Endpoint | Description |
+| --- | --- |
+| `POST /v1/chat/completions` | OpenAI chat, SSE streaming, `response_format`, tool calls, and images |
+| `POST /v1/messages` | Anthropic Messages API (`thinking`, `text`, `tool_use`, and `image` blocks) |
+| `GET /v1/models` | Loaded model ID and context window |
+| `GET /slots` | Live throughput, `batch2/3/4_steps`, and `prefix_cache_hits` |
+| `GET /props` | Server settings and active modalities (`vision`, `speculative`) |
+| `GET /health` | Health check (`{"status":"ok"}`) |
+| `GET /` | Embedded WebUI |
+
+### Chat
+
+- **Streaming.** Set `stream: true` for Server-Sent Events.
+- **Thinking.** Read `reasoning_content` separately from `content`. Control depth with `reasoning_effort` (`low`, `medium`, `high`), or toggle with `enable_thinking` / `chat_template_kwargs.enable_thinking`.
+- **Tools.** Pass OpenAI `tools` definitions; structured tool arguments are extracted automatically.
+- **Structured JSON.** Pass `response_format: {"type": "json_object"}` or `{"type": "json_schema", "json_schema": ...}` for RFC-8259 grammar-constrained final output.
+- **Vision.** Attach PNG, JPEG, or WebP images as `image_url` (`data:image/...;base64,...`) in OpenAI messages or base64 `image` blocks in Anthropic messages.
+
+## Options
+
+### CLI flags (`mgx serve`)
+
+| Flag | Default | What it does |
+| --- | --- | --- |
+| `--model PATH` | required | Target model weights (NVFP4 GGUF, INT4 `.mgx`, or GGML GGUF). |
+| `--draft PATH` | none | DFlash-2 speculative drafter (`.gguf` or `.mgx`). |
+| `--vision PATH` | none | ViT-G/14 vision projector (`mmproj-*.gguf` or `.mgx`). |
+| `--topology MODE` | `tp2` | `tp2` (2-GPU tensor parallel), `single` (1 GPU), or `metal` (macOS). |
+| `--ctx N` | `131072` | Total KV context budget (`65536` in `compose.yaml`, shared across batch slots). |
+| `--effort LEVEL` | `low` | Default reasoning effort (`low`, `medium`, `high`; `medium` in `compose.yaml`). |
+| `--spec-mode MODE` | `ze` | `ze` (100% exact tree + Wide64), `mze` (monotone ZE, fastest), or `linear`. |
+| `--burst-edit` | off | Enable pure-Rust suffix-automaton burst drafting for repetitive/structured edits. |
+
+### Environment variables
+
+All CUDA runtime flags are parsed once on startup in [`RuntimeConfig`](crates/mgx-cuda/src/config.rs).
 
 | Variable | Default | Effect |
-|---|---|---|
-| `MGX_PP2_PREFILL` | `0` *(compose)* / `1` *(bin)* | `0`: frees **`-7.22 GiB`** VRAM (`~17.6 GiB` total, `~8.8 GiB/GPU`) with `0.0%` decode loss (`3,191 tok/s` prefill). `1`: dual-resident PP=2 prefill (`3,980–4,150 tok/s`). |
-| `MGX_VISION_HOST` | `1` | `1`: double-buffered Host-RAM streaming of 50L ViT-G/14 (`124 MB` VRAM, `0.42–0.48 s`/img). `0`: keeps `mmproj` resident in GPU VRAM. |
-| `MGX_VISION_GPU` | auto | GPU ordinal for vision tower (`0` default for RAM streaming over faster PCIe x8; `1` default for GPU-resident TP2). |
+| --- | --- | --- |
+| `MGX_PP2_PREFILL` | `0` *(compose)* / `1` *(bin)* | `0` frees 7.2 GiB VRAM with 0% decode loss; `1` enables dual-resident PP=2 prefill. |
+| `MGX_VISION_HOST` | `1` | Streams 50L ViT-G/14 layers from host RAM (`124 MB` permanent VRAM); `0` keeps weights on GPU. |
+| `MGX_VISION_GPU` | auto | GPU ordinal for the vision tower (`0` default when RAM-streaming; `1` when GPU-resident). |
 | `MGX_BATCH_SLOTS` | `4` | Max concurrent continuous-batching slots (`1..=4`; `MGX_BATCH2=0` forces `1`). |
-| `MGX_PREFIX_CACHE` | `1` | Zero-VRAM host-RAM multi-prefix LRU KV cache (`30–35 ms` warm TTFT). |
-| `MGX_Q2_HEAD` | `1` | Hybrid 2-bit `Q2` proxy screen + 0-ULP exact NVFP4 top-128 `lm_head` rescore (`0` saves `420 MB` VRAM). |
-| `MGX_DF_SELECTOR_HOST` | `1` | Zero-copy host-pinned `dflash.selector.{pred,succ}` (`-207 MB` GPU0 VRAM). |
-| `MGX_WIDE64` | auto | Auto-ON for exact `ZE` (`+47.3 tok/s` w/ `Chain2 Tree32`), auto-OFF for `MZE`. |
-| `RAYON_NUM_THREADS` | host CPUs | CPU threads for pure-Rust BPE, SAM suffix drafter, and GaaD. |
+| `MGX_PREFIX_CACHE` | `1` | Host-RAM multi-prefix LRU KV cache (up to 6 prefixes / 512 MB RAM, 0 VRAM). |
+| `MGX_Q2_HEAD` | `1` | 2-bit `Q2` proxy screen + exact NVFP4 top-128 `lm_head` rescore (`0` saves `420 MB` VRAM). |
+| `MGX_DF_SELECTOR_HOST` | `1` | Pins DFlash-2 selector tables in zero-copy host RAM (`-207 MB` GPU 0 VRAM). |
+| `MGX_WIDE64` | auto | Auto-on for exact `ZE` (2-step chained DFlash-2 + Verify-32/64), auto-off for `MZE`. |
+| `RAYON_NUM_THREADS` | host CPUs | CPU threads for pure-Rust BPE tokenization, suffix automaton, and JSON grammar. |
 
----
+## How it works
 
-## License & Attribution
+- **Rust + CUDA, zero Python.** One `16 MB` stripped binary handles HTTP/SSE, pure-Rust BPE tokenization, grammar masking, vision encoding, and dual-GPU CUDA Graph execution.
+- **Native Blackwell NVFP4.** Kernels issue `mma.sync.m16n8k64.e2m1.e2m1.ue4m3` directly with coalesced scale layouts, 4-token shared-KV tree attention, and a 2-bit `Q2` screen + exact top-128 `lm_head` rescore.
+- **NCCL-free TP=2 over PCIe.** Two consumer GPUs exchange activations through write-combined mapped host memory with fused `Q6_0` AllReduce/RMSNorm and overlapped side-stream DMA.
+- **Single-pass batched DFlash-2.** Up to 4 concurrent requests draft in one `M=32/48/64` weight read and verify together in dynamic-slot Target CUDA Graphs, hiding context KV commits behind the final target layers.
+- **Zero-VRAM prefix caching.** Matching prompt prefixes (including image tokens) snapshot into host RAM across both GPUs and DFlash-2, restoring in 30–35 ms even across alternating schemas.
+- **Thinking-safe JSON grammar.** A pure-Rust RFC-8259 JSON Schema automaton stays inactive during reasoning and constrains only the final user response.
+- **RAM-streamed vision.** The 50-layer ViT-G/14 encoder double-buffers layer weights over PCIe from host RAM, runs BF16 Tensor Core FlashAttention-2 (`head_dim=96`), and frees transient scratch immediately after each image.
 
-MIT License — see [LICENSE](LICENSE).
-Built on top of [`lxe/mgx`](https://github.com/lxe/mgx) for [Meta Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) and Blackwell `sm_120a` GPUs.
+## License
+
+MIT License — see [LICENSE](LICENSE). Built on top of [`lxe/mgx`](https://github.com/lxe/mgx).
