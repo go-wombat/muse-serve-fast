@@ -1,18 +1,32 @@
 # Multi-stage Docker build for muse-serve-fast (pure Rust + CUDA, ZERO Python, ZERO llama.cpp).
-# Serves both native Blackwell W4A4 NVFP4 GGUF and INT4 MGX Muse-Glimmer-1.5-30B + DFlash-2.
+# Serves native Blackwell W4A4 NVFP4 GGUF, INT4 .mgx, and GSQ-RCO IQ3_S GGUF for Muse-Glimmer-1.5-30B + DFlash-2.
 #
-#   Fast build using local dev toolchain image:
-#     docker build -f docker/Dockerfile -t muse-serve-fast:latest .
+#   Standalone build (RTX 50-series / Blackwell sm_120a):
+#     DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile -t muse-serve-fast:latest .
 #
-#   Override CUDA SM target (default: 120a for RTX 5060 Ti / Blackwell):
-#     docker build -f docker/Dockerfile --build-arg CUDA_ARCHS=120a -t muse-serve-fast:latest .
-ARG DEV_IMAGE=muse-dev:latest
+#   Override CUDA SM target (e.g. 86 for RTX 3090, 89 for RTX 4090, 120a for Blackwell):
+#     DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile --build-arg CUDA_ARCHS=120a -t muse-serve-fast:latest .
+#
+#   Fast rebuild using a pre-baked dev image (with CUDA 13.5 + Rust 1.101):
+#     DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile --build-arg BUILD_IMAGE=muse-dev:latest -t muse-serve-fast:latest .
+ARG BUILD_IMAGE=nvidia/cuda:13.5.0-devel-ubuntu24.04
 
-FROM ${DEV_IMAGE} AS build
+FROM ${BUILD_IMAGE} AS build
 ARG CUDA_ARCHS=120a
 ARG RUST_CPU=native
+ARG RUST_TOOLCHAIN=1.101.0
 ENV CUDA_ARCHS=${CUDA_ARCHS}
 ENV RUSTFLAGS="-C target-cpu=${RUST_CPU}"
+ENV CARGO_HOME=/usr/local/cargo
+ENV RUSTUP_HOME=/usr/local/rustup
+ENV PATH="/usr/local/cargo/bin:${PATH}"
+
+RUN if ! command -v cargo >/dev/null 2>&1; then \
+        apt-get update && apt-get install -y --no-install-recommends curl ca-certificates build-essential pkg-config \
+        && curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "${RUST_TOOLCHAIN}" \
+        && rm -rf /var/lib/apt/lists/*; \
+    fi
+
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates

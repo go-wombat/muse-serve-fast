@@ -1,9 +1,13 @@
 services:
   muse:
     image: muse-serve-fast:latest
-    pull_policy: never
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        CUDA_ARCHS: ${CUDA_ARCHS:-120a}
+        RUST_CPU: ${RUST_CPU:-native}
     restart: unless-stopped
-    user: "1000:1000"
     gpus: all
     read_only: true
     tmpfs:
@@ -11,25 +15,25 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     ports:
-      - "192.168.1.195:8891:8080"
+      - "${MUSE_BIND:-127.0.0.1}:${MUSE_PORT:-8891}:8080"
     volumes:
-      - /home/inlanger/models/muse-glimmer-1.5-30b:/models/nvfp4:ro
-      - /home/inlanger/models/muse-mgx:/models/int4:ro
-      - /home/inlanger/models/muse-gsq-rco:/models/iq3:ro
+      - ${MODELS_DIR:-./models}/muse-glimmer-1.5-30b:/models/nvfp4:ro
+      - ${MODELS_DIR:-./models}/muse-mgx:/models/int4:ro
+      - ${MODELS_DIR:-./models}/muse-gsq-rco:/models/iq3:ro
     environment:
       HOME: /tmp
-      RAYON_NUM_THREADS: "10"
-      # MGX_PP2_PREFILL=1: 3,800-4,150 tok/s prefill, 356-364 tok/s B=1 MZE / 347 tok/s ZE, B=4 continuous batching (736-764 tok/s), Multi-Prefix LRU cache (~25.0 GB total VRAM)
-      # MGX_PP2_PREFILL=0: 3,046-3,191 tok/s prefill, 335 tok/s MZE decode (16.7 GB total VRAM)
-      MGX_PP2_PREFILL: "1"
-      MGX_PP2_MB: "128"
+      RAYON_NUM_THREADS: ${RAYON_NUM_THREADS:-10}
+      # MGX_PP2_PREFILL=1: 3,980-4,150 tok/s prefill, 356-364 tok/s B=1 MZE / 347 tok/s ZE, 736-764 tok/s B=4 (~25.0 GB VRAM)
+      # MGX_PP2_PREFILL=0: 3,191 tok/s prefill, identical decode & B=4 speed (~17.7 GB VRAM, -7.24 GB!)
+      MGX_PP2_PREFILL: ${MGX_PP2_PREFILL:-1}
+      MGX_PP2_MB: ${MGX_PP2_MB:-128}
     command:
       - serve
-      # Mode 1 (Default): Blackwell W4A4 NVFP4 GGUF (exact NVFP4, 3,980 tok/s pp=512, 357-364 tok/s MZE decode, 24.0 GB VRAM)
-      # Mode 2 (Max decode 350-359 tok/s): swap to INT4 MGX:
+      # Mode 1 (Default): Native Blackwell W4A4 NVFP4 GGUF (exact NVFP4, 356-364 tok/s B=1, 736-764 tok/s B=4)
+      # Mode 2 (INT4 .mgx):
       #   /models/int4/muse-glimmer-1.5-30b-int4.mgx
       #   /models/int4/muse-glimmer-1.5-30b-dflash2-int4.mgx
-      # Mode 3 (Ultra-compact 12.4 GB TP2 or 12.8 GB 1-GPU with --topology single, set MGX_PP2_PREFILL=0):
+      # Mode 3 (Ultra-compact 12.4 GB TP2 or 12.9 GB 1-GPU with --topology single, set MGX_PP2_PREFILL=0):
       #   /models/iq3/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf
       #   /models/nvfp4/dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf
       - --model
@@ -39,19 +43,15 @@ services:
       - --model-name
       - muse-glimmer-1.5-30b
       - --topology
-      - tp2
+      - ${MUSE_TOPOLOGY:-tp2}
       - --ctx
-      - "65536"
+      - "${MUSE_CTX:-65536}"
       - --effort
-      - medium
+      - ${MUSE_EFFORT:-medium}
       - --spec-mode
-      - mze
+      - ${MUSE_SPEC_MODE:-mze}
       - --burst-edit
       - --host
       - 0.0.0.0
       - --port
       - "8080"
-networks:
-  default:
-    name: strata_default
-    external: true
