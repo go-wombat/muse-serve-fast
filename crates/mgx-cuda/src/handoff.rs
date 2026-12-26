@@ -85,9 +85,7 @@ pub struct Tp2Exchange {
 #[cfg(feature = "cuda")]
 impl Tp2Exchange {
     pub fn new() -> Result<Self> {
-        let use_wc = std::env::var("MGX_TP2_WC")
-            .map(|v| v != "0")
-            .unwrap_or(true);
+        let use_wc = crate::config::RuntimeConfig::global().tp2_wc;
         // Flags + small top-k results stay in coherent non-WC pinned host memory;
         // bulk activation payloads use Write-Combined pinned host memory for full 128B PCIe bursts!
         let flags_buf = HostBuf::new(FLAGS_TOTAL_BYTES, false)?;

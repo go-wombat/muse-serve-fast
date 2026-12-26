@@ -21,6 +21,8 @@ use mgx_core::vision::{
 };
 use mgx_core::{DType, GgufFile, GgufValue, MgxFile};
 
+use cudarc::driver::sys as cu;
+use crate::config::RuntimeConfig;
 use crate::gpu::{Arg, Buf, Event, Gpu, HostBuf, Kernel};
 
 const MLP_CHUNK_M: usize = 2048;
@@ -148,11 +150,26 @@ pub struct CudaVisionTower {
     mm2: MmProjMat,
     // Double-buffered layer H2D staging (only allocated when host_stream == true)
     stage: [Option<Buf>; 2],
+    ctx: cu::CUcontext,
     ev_copy: [Event; 2],
     ev_use: [Event; 2],
     // Single reusable BF16 dequant/staging buffer for any quantized matrix or streamed mm.0/1/2
     deq_bf16: Buf,
     cache: Mutex<VecDeque<(u64, usize, Arc<EncodedImage>)>>,
+}
+
+// Safety: `ctx` is an immutable CUDA context handle; all mutations require `&mut self` or hold `cache`.
+unsafe impl Send for CudaVisionTower {}
+
+impl Drop for CudaVisionTower {
+    fn drop(&mut self) {
+        for &e in &self.ev_copy {
+            Gpu::destroy_event_in_ctx(self.ctx, e);
+        }
+        for &e in &self.ev_use {
+            Gpu::destroy_event_in_ctx(self.ctx, e);
+        }
+    }
 }
 
 fn align64(x: usize) -> usize {
@@ -246,12 +263,10 @@ fn store_blob(gpu: &Gpu, data: &[u8], host_stream: bool) -> Result<(BlobStore, u
 
 impl CudaVisionTower {
     pub fn pick_gpu_and_mode(n_ranks: usize) -> (usize, bool) {
-        let host_stream = std::env::var("MGX_VISION_HOST")
-            .map(|v| v != "0")
-            .unwrap_or(true);
-        let gpu_idx = std::env::var("MGX_VISION_GPU")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
+        let rcfg = RuntimeConfig::global();
+        let host_stream = rcfg.vision_host;
+        let gpu_idx = rcfg
+            .vision_gpu
             .filter(|&i| i < n_ranks)
             .unwrap_or_else(|| {
                 if host_stream {
@@ -263,6 +278,118 @@ impl CudaVisionTower {
                 }
             });
         (gpu_idx, host_stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_tower(
+        gpu: &Gpu,
+        gpu_ordinal: usize,
+        host_stream: bool,
+        interleaved_rope: bool,
+        swap_pos_wh: bool,
+        fmt_tag: &str,
+        hidden_size: usize,
+        intermediate_size: usize,
+        num_hidden_layers: usize,
+        num_attention_heads: usize,
+        head_dim: usize,
+        out_hidden_size: usize,
+        projector_hidden_size: usize,
+        text_hidden_size: usize,
+        layer_norm_eps: f32,
+        text_rms_norm_eps: f32,
+        is_full_attn: Vec<bool>,
+        k: VisionKernels,
+        patch_img_w: Buf,
+        pos_embed: Buf,
+        ln_pre_w: Buf,
+        ln_pre_b: Buf,
+        ln_post_w: Buf,
+        ln_post_b: Buf,
+        layers: Vec<VisionLayer>,
+        mm0: MmProjMat,
+        mm1: MmProjMat,
+        mm2: MmProjMat,
+        mut vram_bytes: usize,
+        host_bytes: usize,
+        max_layer_blob: usize,
+        max_deq_elems: usize,
+    ) -> Result<Self> {
+        let max_deq_elems = max_deq_elems
+            .max(projector_hidden_size * out_hidden_size)
+            .max(projector_hidden_size * projector_hidden_size)
+            .max(text_hidden_size * projector_hidden_size);
+        let max_quant_mm_bytes = [&mm0, &mm1, &mm2]
+            .iter()
+            .filter(|m| m.ggml_type != 30)
+            .map(|m| m.bytes)
+            .max()
+            .unwrap_or(0);
+        let max_stage_bytes = max_layer_blob.max(max_quant_mm_bytes);
+
+        let stage = if host_stream {
+            let s0 = gpu.alloc(max_stage_bytes)?;
+            let s1 = gpu.alloc(max_stage_bytes)?;
+            vram_bytes += s0.bytes + s1.bytes;
+            [Some(s0), Some(s1)]
+        } else {
+            [None, None]
+        };
+        let deq_bf16 = gpu.alloc(max_deq_elems * 2)?;
+        vram_bytes += deq_bf16.bytes;
+
+        let ev_copy = [gpu.event()?, gpu.event()?];
+        let ev_use = [gpu.event()?, gpu.event()?];
+
+        let mode_str = if host_stream {
+            format!(
+                "Host-RAM double-buffered stream ({:.2} GB RAM, {:.0} MB permanent GPU{gpu_ordinal} VRAM)",
+                host_bytes as f64 / 1e9,
+                vram_bytes as f64 / 1e6
+            )
+        } else {
+            format!("GPU{gpu_ordinal}-resident ({:.2} GB VRAM)", vram_bytes as f64 / 1e9)
+        };
+        eprintln!(
+            "[mgx-cuda] Vision tower loaded ({fmt_tag}): {num_hidden_layers}L ViT-G/14 ({mode_str}, swap_pos_wh={swap_pos_wh})"
+        );
+
+        Ok(Self {
+            gpu_ordinal,
+            host_stream,
+            vram_bytes,
+            host_bytes,
+            interleaved_rope,
+            swap_pos_wh,
+            hidden_size,
+            intermediate_size,
+            num_hidden_layers,
+            num_attention_heads,
+            head_dim,
+            out_hidden_size,
+            projector_hidden_size,
+            text_hidden_size,
+            layer_norm_eps,
+            text_rms_norm_eps,
+            is_full_attn,
+            k,
+            patch_img_w,
+            pos_embed,
+            ln_pre_w,
+            ln_pre_b,
+            ln_post_w,
+            ln_post_b,
+            layers,
+            mm0,
+            mm1,
+            mm2,
+            stage,
+            ctx: gpu.ctx,
+            ev_copy,
+            ev_use,
+            deq_bf16,
+            cache: Mutex::new(VecDeque::with_capacity(16)),
+        })
     }
 
     pub fn load_gguf(
@@ -447,56 +574,17 @@ impl CudaVisionTower {
         vram_bytes += vb0 + vb1 + vb2;
         host_bytes += hb0 + hb1 + hb2;
 
-        max_deq_elems = max_deq_elems
-            .max(projector_hidden_size * out_hidden_size)
-            .max(projector_hidden_size * projector_hidden_size)
-            .max(text_hidden_size * projector_hidden_size);
-        let max_quant_mm_bytes = [&mm0, &mm1, &mm2]
-            .iter()
-            .filter(|m| m.ggml_type != 30)
-            .map(|m| m.bytes)
-            .max()
-            .unwrap_or(0);
-        let max_stage_bytes = max_layer_blob.max(max_quant_mm_bytes);
-
-        let stage = if host_stream {
-            let s0 = gpu.alloc(max_stage_bytes)?;
-            let s1 = gpu.alloc(max_stage_bytes)?;
-            vram_bytes += s0.bytes + s1.bytes;
-            [Some(s0), Some(s1)]
-        } else {
-            [None, None]
-        };
-        let deq_bf16 = gpu.alloc(max_deq_elems * 2)?;
-        vram_bytes += deq_bf16.bytes;
-
-        let ev_copy = [gpu.event()?, gpu.event()?];
-        let ev_use = [gpu.event()?, gpu.event()?];
-
-        let mode_str = if host_stream {
-            format!(
-                "Host-RAM double-buffered stream ({:.2} GB RAM, {:.0} MB permanent GPU{gpu_ordinal} VRAM)",
-                host_bytes as f64 / 1e9,
-                vram_bytes as f64 / 1e6
-            )
-        } else {
-            format!("GPU{gpu_ordinal}-resident ({:.2} GB VRAM)", vram_bytes as f64 / 1e9)
-        };
         let swap_pos_wh = matches!(
             gf.metadata.get("clip.vision.projector_type"),
             Some(GgufValue::Str(s)) if s == "muse-glimmer"
         );
-        eprintln!(
-            "[mgx-cuda] Vision tower loaded (GGUF): {num_hidden_layers}L ViT-G/14 ({mode_str}, swap_pos_wh={swap_pos_wh})"
-        );
-
-        Ok(Self {
+        Self::finalize_tower(
+            gpu,
             gpu_ordinal,
             host_stream,
-            vram_bytes,
-            host_bytes,
-            interleaved_rope: true,
+            true,
             swap_pos_wh,
+            "GGUF",
             hidden_size,
             intermediate_size,
             num_hidden_layers,
@@ -519,12 +607,11 @@ impl CudaVisionTower {
             mm0,
             mm1,
             mm2,
-            stage,
-            ev_copy,
-            ev_use,
-            deq_bf16,
-            cache: Mutex::new(VecDeque::with_capacity(16)),
-        })
+            vram_bytes,
+            host_bytes,
+            max_layer_blob,
+            max_deq_elems,
+        )
     }
 
     pub fn load_mgx(
@@ -676,43 +763,17 @@ impl CudaVisionTower {
         vram_bytes += vb0 + vb1 + vb2;
         host_bytes += hb0 + hb1 + hb2;
 
-        max_deq_elems = max_deq_elems
-            .max(projector_hidden_size * out_hidden_size)
-            .max(projector_hidden_size * projector_hidden_size)
-            .max(text_hidden_size * projector_hidden_size);
-        let max_stage_bytes = max_layer_blob;
-
-        let stage = if host_stream {
-            let s0 = gpu.alloc(max_stage_bytes)?;
-            let s1 = gpu.alloc(max_stage_bytes)?;
-            vram_bytes += s0.bytes + s1.bytes;
-            [Some(s0), Some(s1)]
-        } else {
-            [None, None]
-        };
-        let deq_bf16 = gpu.alloc(max_deq_elems * 2)?;
-        vram_bytes += deq_bf16.bytes;
-
-        let ev_copy = [gpu.event()?, gpu.event()?];
-        let ev_use = [gpu.event()?, gpu.event()?];
-
         let swap_pos_wh = !vc
             .get("use_ij_pos_encoding")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
-        eprintln!(
-            "[mgx-cuda] Vision tower loaded (MGX): {num_hidden_layers}L BF16 ViT-G/14 (host_stream={host_stream}, {:.0} MB GPU{gpu_ordinal} VRAM, {:.2} GB RAM, swap_pos_wh={swap_pos_wh})",
-            vram_bytes as f64 / 1e6,
-            host_bytes as f64 / 1e9
-        );
-
-        Ok(Self {
+        Self::finalize_tower(
+            gpu,
             gpu_ordinal,
             host_stream,
-            vram_bytes,
-            host_bytes,
-            interleaved_rope: false,
+            false,
             swap_pos_wh,
+            "MGX",
             hidden_size,
             intermediate_size,
             num_hidden_layers,
@@ -735,12 +796,11 @@ impl CudaVisionTower {
             mm0,
             mm1,
             mm2,
-            stage,
-            ev_copy,
-            ev_use,
-            deq_bf16,
-            cache: Mutex::new(VecDeque::with_capacity(16)),
-        })
+            vram_bytes,
+            host_bytes,
+            max_layer_blob,
+            max_deq_elems,
+        )
     }
 
     fn dequant_to_bf16_ptr(&self, gpu: &Gpu, src_ptr: u64, ggml_type: u32, n: usize, k_in: usize) -> Result<u64> {

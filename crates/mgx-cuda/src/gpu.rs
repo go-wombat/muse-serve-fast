@@ -299,10 +299,8 @@ impl Gpu {
 
     /// Optimal CTA grid count for strided `lm_head_fq4_i8_mma_bn64_topk` (avoids 36-SM wave tails!).
     pub fn lm_head_ctas(&self) -> usize {
-        if let Ok(v) = std::env::var("MGX_LM_CTAS") {
-            if let Ok(n) = v.parse::<usize>() {
-                return n.clamp(36, crate::weights::Q2_SCREEN_CTAS);
-            }
+        if let Some(n) = crate::config::RuntimeConfig::global().lm_ctas {
+            return n.clamp(36, crate::weights::Q2_SCREEN_CTAS);
         }
         // 36 SMs (RTX 5060 Ti): 108 CTAs = 1 persistent wave (3 CTAs/SM), zero tail wave!
         // 82 SMs (RTX 3090): 328 CTAs = 4 * 82 SMs.
@@ -630,6 +628,13 @@ impl Gpu {
     pub fn destroy_event(&self, e: Event) {
         self.bind();
         unsafe {
+            let _ = cu::cuEventDestroy_v2(e.0);
+        }
+    }
+
+    pub fn destroy_event_in_ctx(ctx: cu::CUcontext, e: Event) {
+        unsafe {
+            let _ = cu::cuCtxSetCurrent(ctx);
             let _ = cu::cuEventDestroy_v2(e.0);
         }
     }

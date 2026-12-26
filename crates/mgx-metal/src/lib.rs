@@ -1281,17 +1281,6 @@ impl MgxEngine {
         bail!("B=2..4 batching is CUDA-only")
     }
 
-    #[allow(clippy::type_complexity)]
-    pub fn forward_batch2_tree16(
-        &mut self,
-        _pos0: usize,
-        _t0: (&[u32; 16], &[i32; 16], &[u16; 16]),
-        _pos1: usize,
-        _t1: (&[u32; 16], &[i32; 16], &[u16; 16]),
-    ) -> Result<Vec<Vec<(u32, f32)>>> {
-        bail!("batch2 unsupported on Metal backend")
-    }
-
     pub fn commit_verified_tree_dflash_slot(
         &mut self,
         _slot: usize,

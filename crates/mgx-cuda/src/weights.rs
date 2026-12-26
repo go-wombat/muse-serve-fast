@@ -730,8 +730,7 @@ impl RankWeights {
         }
 
         let pp_split = cfg.num_hidden_layers / 2;
-        let enable_pp2 = tp_size == 2
-            && std::env::var("MGX_PP2_PREFILL").ok().as_deref() != Some("0");
+        let enable_pp2 = tp_size == 2 && crate::config::RuntimeConfig::global().pp2_prefill;
         let mut pp_peer = Vec::new();
         if enable_pp2 {
             let peer_rank = 1 - rank;
@@ -788,9 +787,7 @@ impl RankWeights {
         let final_norm = load_f32_buf(gpu, mgx, "norm.weight")?;
         let (qw_lm, so_lm) = repack_fq4_slice(mgx, "lm_head.weight", rank * v_loc, v_loc, 0, h)?;
         let lm_head = upload_fq4(gpu, &qw_lm, &so_lm, v_loc, h)?;
-        let use_q2 = std::env::var("MGX_Q2_HEAD")
-            .map(|v| v == "1")
-            .unwrap_or(false);
+        let use_q2 = crate::config::RuntimeConfig::global().q2_head_fq4;
         let q2_head = if use_q2 {
             Some(Q2LmHead::pack_from_fq4(gpu, &lm_head)?)
         } else {
@@ -908,8 +905,7 @@ impl RankWeights {
         }
 
         let pp_split = cfg.num_hidden_layers / 2;
-        let enable_pp2 = tp_size == 2
-            && std::env::var("MGX_PP2_PREFILL").ok().as_deref() != Some("0");
+        let enable_pp2 = tp_size == 2 && crate::config::RuntimeConfig::global().pp2_prefill;
         let mut pp_peer = Vec::new();
         if enable_pp2 {
             let peer_rank = 1 - rank;
@@ -938,9 +934,7 @@ impl RankWeights {
         let (w_lm, s_lm, g_lm) = repack_nvfp4_slice(gf, "output.weight", "output.scale", rank * v_loc, v_loc, 0, h, 0)?;
         let tgs_lm = vec![g_lm; v_loc.div_ceil(16)];
         let lm_head = upload_nvfp4(gpu, &w_lm, &s_lm, &tgs_lm, v_loc, h)?;
-        let use_q2 = std::env::var("MGX_Q2_HEAD")
-            .map(|v| v != "0")
-            .unwrap_or(true);
+        let use_q2 = crate::config::RuntimeConfig::global().q2_head_nvfp4;
         let q2_head = if use_q2 {
             Some(Q2LmHead::pack_from_nvfp4(gpu, &lm_head)?)
         } else {
@@ -1108,8 +1102,7 @@ impl RankWeights {
         }
 
         let pp_split = cfg.num_hidden_layers / 2;
-        let enable_pp2 = tp_size == 2
-            && std::env::var("MGX_PP2_PREFILL").ok().as_deref() != Some("0");
+        let enable_pp2 = tp_size == 2 && crate::config::RuntimeConfig::global().pp2_prefill;
         let mut pp_peer = Vec::new();
         if enable_pp2 {
             let peer_rank = 1 - rank;
