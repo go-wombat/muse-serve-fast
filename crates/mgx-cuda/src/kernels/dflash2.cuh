@@ -347,17 +347,18 @@ extern "C" __global__ void dflash_conv_finish_add_rmsnorm(
     }
 }
 
-// Copy anchor_emb [H] into res[0] and static mask_emb [H] into res[1..15] on GPU!
-// Cuts per-draft H2D upload 16x (213 KB -> 13 KB)!
-// Grid: (16, 1, 1), Block: 256
+// Copy anchor_emb [B, H] into res[seq*16 + 0] and static mask_emb [H] into res[seq*16 + 1..15] on GPU!
+// Supports B=1..4 in ONE launch (Grid: (B*16, 1, 1), Block: 256).
 extern "C" __global__ void dflash_init_block_res(
-    const uint16_t* __restrict__ anchor_emb, // [H] BF16
+    const uint16_t* __restrict__ anchor_emb, // [B, H] BF16
     const uint16_t* __restrict__ mask_emb,   // [H] BF16 (uploaded once at load!)
-    uint16_t* __restrict__ res,              // [16, H] BF16
+    uint16_t* __restrict__ res,              // [B*16, H] BF16
     int H
 ) {
     int t = blockIdx.x;
-    const uint4* src = reinterpret_cast<const uint4*>((t == 0) ? anchor_emb : mask_emb);
+    int seq = t >> 4;
+    int lt = t & 15;
+    const uint4* src = reinterpret_cast<const uint4*>((lt == 0) ? (anchor_emb + (size_t)seq * H) : mask_emb);
     uint4* dst = reinterpret_cast<uint4*>(res + (size_t)t * H);
     int n8 = H >> 3;
     for (int v = threadIdx.x; v < n8; v += 256) {
@@ -425,6 +426,64 @@ extern "C" __global__ void dflash_ctx_kv_write(
     v_ring[off] = __float2half(v);
 }
 
+// Dynamic-slot version of dflash_ctx_kv_write for CUDA-Graphed overlapped commit of arbitrary batch slots!
+extern "C" __global__ void dflash_ctx_kv_write_dyn(
+    const uint16_t* __restrict__ kv_cat,
+    const float* __restrict__ k_norm_w,
+    half* __restrict__ k_ring,
+    half* __restrict__ v_ring,
+    const int32_t* __restrict__ pos_ptr,
+    const int32_t* __restrict__ slot_ptr,
+    uint64_t ring_slot_elems,
+    int n_kv,
+    int ring_cap,
+    float rope_theta,
+    float eps
+) {
+    int kvh = blockIdx.x;
+    int t = blockIdx.y;
+    int d = threadIdx.x;
+    int kv_dim = n_kv * 128;
+    const uint16_t* row = kv_cat + (size_t)t * (2 * kv_dim);
+    int pos = pos_ptr[0] + t;
+    size_t ring_base = (size_t)slot_ptr[0] * ring_slot_elems;
+
+    float x = bf16_to_f32(row[kvh * 128 + d]);
+    float v = bf16_to_f32(row[kv_dim + kvh * 128 + d]);
+
+    __shared__ float s_vec[128];
+    __shared__ float s_red[4];
+    __shared__ float s_inv;
+    int wid = d >> 5;
+    int lane = d & 31;
+    float ss = warp_sum(x * x);
+    if (lane == 0) s_red[wid] = ss;
+    __syncthreads();
+    if (wid == 0) {
+        float s = (lane < 4) ? s_red[lane] : 0.0f;
+        s = warp_sum(s);
+        if (lane == 0) s_inv = rsqrtf(s / 128.0f + eps);
+    }
+    __syncthreads();
+    float y = bf16_to_f32(f32_to_bf16(x * s_inv * k_norm_w[d]));
+    s_vec[d] = y;
+    __syncthreads();
+
+    int half_d = d & 63;
+    float inv_freq = rope_inv_freq(half_d, rope_theta);
+    float ang = (float)pos * inv_freq;
+    float cs, sn;
+    __sincosf(ang, &sn, &cs);
+    float x1 = s_vec[half_d];
+    float x2 = s_vec[half_d + 64];
+    float k_rot = (d < 64) ? (x1 * cs - x2 * sn) : (x2 * cs + x1 * sn);
+
+    int slot = pos % ring_cap;
+    size_t off = ring_base + ((size_t)slot * n_kv + kvh) * 128 + d;
+    k_ring[off] = __float2half(k_rot);
+    v_ring[off] = __float2half(v);
+}
+
 // Copy `n_copy` (15) block K/V slots from `k_blk`/`v_blk` [16, n_kv, 128] FP16 into
 // `k_ring`/`v_ring` [ring_cap, n_kv, 128] FP16 at `(start_pos + t) % ring_cap` for
 // 2-step confidence-gated chained DFlash-2 (breaks depth-15 ceiling -> depth-30!).
@@ -470,7 +529,9 @@ extern "C" __global__ void dflash_block_qk_norm_rope(
     int q_dim = n_q * 128;
     int kv_dim = n_kv * 128;
     const uint16_t* row = qkv + (size_t)t * (q_dim + 2 * kv_dim);
-    int pos = pos_ptr[0] + t;
+    int seq = t >> 4;
+    int lt = t & 15;
+    int pos = pos_ptr[seq] + lt;
 
     __shared__ float s_vec[128];
     __shared__ float s_red[4];
@@ -534,30 +595,43 @@ extern "C" __global__ void dflash_block_qk_norm_rope(
 // Packs 4 GQA heads x 4 consecutive block tokens = 16 Q rows per CTA -> 16x less KV HBM reads!
 // Uses mma.sync.m16n8k16.f32.f16.f16.f32 for BOTH Q@K^T and P@V with exact per-row SWA-2048 mask!
 // Grid: (n_kv=8, 4, n_splits=4), Block: 128 (4 warps) -> 128 CTAs/layer!
-extern "C" __global__ void __launch_bounds__(128, 4) dflash_bidir_attn_tc_s1(
-    const half* __restrict__ q,          // [16, 32, 128] FP16
-    const half* __restrict__ k_ring,     // [ring_cap, 8, 128] FP16
-    const half* __restrict__ v_ring,     // [ring_cap, 8, 128] FP16
-    const half* __restrict__ k_blk,      // [16, 8, 128] FP16
-    const half* __restrict__ v_blk,      // [16, 8, 128] FP16
-    float* __restrict__ part_o,          // [16, 32, n_splits, 128] F32
-    float* __restrict__ part_ml,         // [16, 32, n_splits, 2] F32
-    const int32_t* __restrict__ pos_ptr, // ctx_len
+template<bool BATCHED>
+__device__ __forceinline__ void dflash_bidir_attn_tc_s1_impl(
+    const half* __restrict__ q,          // [B*16, 32, 128] FP16
+    const half* __restrict__ k_ring,     // [slots, ring_cap, 8, 128] FP16
+    const half* __restrict__ v_ring,     // [slots, ring_cap, 8, 128] FP16
+    const half* __restrict__ k_blk,      // [B*16, 8, 128] FP16
+    const half* __restrict__ v_blk,      // [B*16, 8, 128] FP16
+    float* __restrict__ part_o,          // [B*16, 32, n_splits, 128] F32
+    float* __restrict__ part_ml,         // [B*16, 32, n_splits, 2] F32
+    const int32_t* __restrict__ pos_ptr, // [pos0..3, slot0..3]
     int n_q,
     int n_kv,
     int ring_cap,
     int swa_window,
-    float scale
+    float scale,
+    uint64_t ring_slot_elems
 ) {
     int kvh = blockIdx.x;    // 0..7
-    int t_blk = blockIdx.y;  // 0..3 -> tokens t0..t0+3
+    int t_blk = blockIdx.y;  // 0..4*B-1 -> tokens t0..t0+3
     int sp = blockIdx.z;     // 0..n_splits-1
     int n_splits = gridDim.z;
+    int seq = BATCHED ? (t_blk >> 2) : 0;
+    int lt_blk = BATCHED ? (t_blk & 3) : t_blk;
     int t0 = t_blk * 4;
+    int lt0 = lt_blk * 4;
     int h0 = kvh * 4;
 
-    int ctx_len = pos_ptr[0];
-    int k_start = max(0, (ctx_len + t0) - swa_window + 1);
+    int ctx_len = pos_ptr[seq];
+    if constexpr (BATCHED) {
+        size_t ring_off = (size_t)pos_ptr[4 + seq] * ring_slot_elems;
+        k_ring += ring_off;
+        v_ring += ring_off;
+        size_t blk_off = (size_t)seq * 16 * n_kv * 128;
+        k_blk += blk_off;
+        v_blk += blk_off;
+    }
+    int k_start = max(0, (ctx_len + lt0) - swa_window + 1);
     if (k_start > ctx_len) k_start = ctx_len;
     int n_ctx = ctx_len - k_start;
     int total_kv = n_ctx + 16;
@@ -668,7 +742,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) dflash_bidir_attn_tc_s1(
         if (base_k < 3 || tile_len < 32) {
             auto masked = [&](int qr, int col) {
                 int idx = base_k + col;
-                int first = ctx_len + t0 + (qr >> 2) - swa_window + 1;
+                int first = ctx_len + lt0 + (qr >> 2) - swa_window + 1;
                 return col >= tile_len || (idx < n_ctx && k_start + idx < first);
             };
             if (masked(gid, c0)) a = -1e30f;
@@ -763,6 +837,49 @@ extern "C" __global__ void __launch_bounds__(128, 4) dflash_bidir_attn_tc_s1(
         part_o[o8_base + dc0]     = o_acc[ni][2];
         part_o[o8_base + dc0 + 1] = o_acc[ni][3];
     }
+}
+
+extern "C" __global__ void __launch_bounds__(128, 4) dflash_bidir_attn_tc_s1(
+    const half* __restrict__ q,
+    const half* __restrict__ k_ring,
+    const half* __restrict__ v_ring,
+    const half* __restrict__ k_blk,
+    const half* __restrict__ v_blk,
+    float* __restrict__ part_o,
+    float* __restrict__ part_ml,
+    const int32_t* __restrict__ pos_ptr,
+    int n_q,
+    int n_kv,
+    int ring_cap,
+    int swa_window,
+    float scale
+) {
+    dflash_bidir_attn_tc_s1_impl<false>(
+        q, k_ring, v_ring, k_blk, v_blk, part_o, part_ml,
+        pos_ptr, n_q, n_kv, ring_cap, swa_window, scale, 0
+    );
+}
+
+extern "C" __global__ void __launch_bounds__(128, 4) dflash_bidir_attn_tc_s1_b(
+    const half* __restrict__ q,
+    const half* __restrict__ k_ring,
+    const half* __restrict__ v_ring,
+    const half* __restrict__ k_blk,
+    const half* __restrict__ v_blk,
+    float* __restrict__ part_o,
+    float* __restrict__ part_ml,
+    const int32_t* __restrict__ pos_ptr,
+    int n_q,
+    int n_kv,
+    int ring_cap,
+    int swa_window,
+    float scale,
+    uint64_t ring_slot_elems
+) {
+    dflash_bidir_attn_tc_s1_impl<true>(
+        q, k_ring, v_ring, k_blk, v_blk, part_o, part_ml,
+        pos_ptr, n_q, n_kv, ring_cap, swa_window, scale, ring_slot_elems
+    );
 }
 
 // Fused DFlash-2 Stage-2: Merge n_splits + Dynamic INT8 Quant + Group-256 Sum!
@@ -1037,6 +1154,50 @@ extern "C" __global__ void dflash_selector_scores(
             dot = __fmaf_rn(s_P[p][k], bf16_to_f32(s_S[c][k]), dot);
         }
         scores[(e * 16 + p) * 16 + c] = uvals[e * 16 + c] + dot;
+    }
+}
+
+// Batched CandidateSelector lattice for B in 1..4 sequences!
+// proj_h is [B*16, 256] (reads row seq*16 + 1 + e directly, skipping anchor row 0 of each block!).
+// Grid: (15, B, 1), Block: 256
+extern "C" __global__ void dflash_selector_scores_b(
+    const uint16_t* __restrict__ pred_cb,
+    const uint16_t* __restrict__ succ_cb,
+    const float* __restrict__ proj_h,
+    const int32_t* __restrict__ cids,
+    const float* __restrict__ uvals,
+    const int32_t* __restrict__ anchor_ptr,
+    float* __restrict__ scores
+) {
+    int e = blockIdx.x;   // 0..14
+    int seq = blockIdx.y; // 0..B-1
+    int g_e = seq * 15 + e;
+    int t = threadIdx.x;  // 0..255
+    int n_p = (e == 0) ? 1 : 16;
+
+    __shared__ float s_P[16][258];
+    __shared__ uint16_t s_S[16][258];
+
+    float hv = proj_h[(size_t)(seq * 16 + 1 + e) * 256 + t];
+    for (int p = 0; p < n_p; p++) {
+        int pred_id = (e == 0) ? anchor_ptr[seq] : cids[(g_e - 1) * 16 + p];
+        s_P[p][t] = bf16_to_f32(pred_cb[(size_t)pred_id * 256 + t]) * hv;
+    }
+    for (int c = 0; c < 16; c++) {
+        int cid = cids[g_e * 16 + c];
+        s_S[c][t] = succ_cb[(size_t)cid * 256 + t];
+    }
+    __syncthreads();
+
+    int p = t >> 4;
+    int c = t & 15;
+    if (p < n_p) {
+        float dot = 0.0f;
+        #pragma unroll 8
+        for (int k = 0; k < 256; k++) {
+            dot = __fmaf_rn(s_P[p][k], bf16_to_f32(s_S[c][k]), dot);
+        }
+        scores[(g_e * 16 + p) * 16 + c] = uvals[g_e * 16 + c] + dot;
     }
 }
 

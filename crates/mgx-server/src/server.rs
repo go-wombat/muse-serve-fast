@@ -75,6 +75,8 @@ struct LiveStats {
     prefix_cache_entries: usize,
     prefix_cache_hits: usize,
     batch2_steps: usize,
+    batch3_steps: usize,
+    batch4_steps: usize,
 }
 
 enum StreamEvent {
@@ -377,10 +379,12 @@ impl<'a> ActiveSeq<'a> {
     }
 }
 
-fn can_run_concurrent(
+const MAX_BATCH_SLOTS: usize = 4;
+
+fn can_run_concurrent_multi(
     eng: &MgxEngine,
     spec_mode: SpecMode,
-    existing: &ActiveSeq<'_>,
+    active: &[Option<ActiveSeq<'_>>; MAX_BATCH_SLOTS],
     incoming: &GenJob,
 ) -> bool {
     if eng.batch_slots() < 2 || !eng.has_dflash2() || spec_mode == SpecMode::Linear {
@@ -390,11 +394,43 @@ fn can_run_concurrent(
         return false;
     }
     let lim = eng.slot_max_ctx();
-    incoming.prompt_ids.len() + 64 < lim && existing.pos + 64 < lim
+    if incoming.prompt_ids.len() + 64 >= lim {
+        return false;
+    }
+    active
+        .iter()
+        .flatten()
+        .all(|other| other.pos + 64 < lim)
+}
+
+fn pick_best_free_slot(
+    n_slots: usize,
+    active: &[Option<ActiveSeq<'_>>; MAX_BATCH_SLOTS],
+    slot_cached: &[Vec<u32>; MAX_BATCH_SLOTS],
+    prompt_ids: &[u32],
+) -> Option<usize> {
+    let max_rollback: usize = if cfg!(feature = "metal") { 2048 } else { 512 };
+    let mut best_slot = None;
+    let mut best_score = 0usize;
+    for s in 0..n_slots {
+        if active[s].is_some() {
+            continue;
+        }
+        let c = common_prefix_len(&slot_cached[s], prompt_ids)
+            .min(prompt_ids.len().saturating_sub(1));
+        let rb = slot_cached[s].len().saturating_sub(c);
+        let usable = if c > 0 && rb <= max_rollback { c } else { 0 };
+        if best_slot.is_none() || usable > best_score {
+            best_slot = Some(s);
+            best_score = usable;
+        }
+    }
+    best_slot
 }
 
 /// Spawn the dedicated OS thread owning `MgxEngine` (CUDA contexts are thread-affine).
-/// Supports Multi-Prefix LRU Host-RAM KV Cache + True `B=2` Continuous Batching!
+/// Supports Multi-Prefix LRU Host-RAM KV Cache + True `B in 1..=4` Continuous Batching
+/// with single-pass Batched DFlash-2 (`M=32/48/64`) & overlapped multi-slot DFlash commit!
 fn spawn_engine_worker(
     mut eng: MgxEngine,
     tok: Arc<Tokenizer>,
@@ -405,15 +441,19 @@ fn spawn_engine_worker(
 ) -> mpsc::UnboundedSender<GenJob> {
     let (tx, mut rx) = mpsc::unbounded_channel::<GenJob>();
     std::thread::spawn(move || {
-        let mut slot_cached: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
+        let n_slots = eng.batch_slots().clamp(1, MAX_BATCH_SLOTS);
+        let mut slot_cached: [Vec<u32>; MAX_BATCH_SLOTS] =
+            [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
         let mut prefix_cache = PrefixCache::default();
-        let mut active: [Option<ActiveSeq<'_>>; 2] = [None, None];
+        let mut active: [Option<ActiveSeq<'_>>; MAX_BATCH_SLOTS] = [None, None, None, None];
         let mut pending: Option<GenJob> = None;
         let has_dflash2 = eng.has_dflash2();
 
         loop {
+            let n_active = active[..n_slots].iter().filter(|s| s.is_some()).count();
+
             // 1. When completely idle, block on next incoming job (or pull pending).
-            if active[0].is_none() && active[1].is_none() {
+            if n_active == 0 {
                 if let Ok(mut st) = stats.lock() {
                     st.state = "idle";
                     st.active_slots = 0;
@@ -443,7 +483,9 @@ fn spawn_engine_worker(
                             let over_half = seq.history.len() > eng.slot_max_ctx();
                             seq.finish(&mut slot_cached[0], &stats);
                             if over_half {
-                                slot_cached[1].clear();
+                                for sc in &mut slot_cached[1..n_slots] {
+                                    sc.clear();
+                                }
                             }
                         } else {
                             active[0] = Some(seq);
@@ -456,135 +498,151 @@ fn spawn_engine_worker(
                 continue;
             }
 
-            // 2. Continuous-batching admission: fill any free slot immediately from queue!
-            if (active[0].is_none() || active[1].is_none()) && pending.is_none() {
-                if let Ok(j) = rx.try_recv() {
-                    pending = Some(j);
-                }
-            }
-            if let Some(next_job) = pending.take() {
-                let free_slot = if active[0].is_none() {
-                    Some(0usize)
-                } else if active[1].is_none() {
-                    Some(1usize)
-                } else {
-                    None
+            // 2. Continuous-batching admission: fill ALL free slots (up to `n_slots`) immediately!
+            while active[..n_slots].iter().any(|s| s.is_none()) {
+                let next_job = match pending.take() {
+                    Some(j) => j,
+                    None => match rx.try_recv() {
+                        Ok(j) => j,
+                        Err(_) => break,
+                    },
                 };
-                if let Some(slot) = free_slot {
-                    let other_slot = 1 - slot;
-                    let can_join = active[other_slot]
-                        .as_ref()
-                        .is_some_and(|other| can_run_concurrent(&eng, spec_mode, other, &next_job));
-                    if can_join {
-                        match admit_job_into_slot(
-                            slot,
-                            &mut eng,
-                            &tok,
-                            &vocab,
-                            burst_edit,
-                            spec_mode,
-                            &mut slot_cached[slot],
-                            &mut prefix_cache,
-                            &stats,
-                            next_job,
-                        ) {
-                            Ok(seq) => {
-                                let lim = if slot == 0 { eng.max_ctx } else { eng.slot_max_ctx() };
-                                if seq.is_done(has_dflash2, lim) {
-                                    seq.finish(&mut slot_cached[slot], &stats);
-                                } else {
-                                    active[slot] = Some(seq);
-                                }
-                            }
-                            Err((job, e)) => {
-                                let _ = job.tx.send(StreamEvent::Error(format!("{e:#}")));
-                            }
-                        }
-                    } else {
-                        pending = Some(next_job);
-                    }
-                } else {
+                if !can_run_concurrent_multi(&eng, spec_mode, &active, &next_job) {
                     pending = Some(next_job);
+                    break;
+                }
+                let Some(slot) = pick_best_free_slot(n_slots, &active, &slot_cached, &next_job.prompt_ids) else {
+                    pending = Some(next_job);
+                    break;
+                };
+                match admit_job_into_slot(
+                    slot,
+                    &mut eng,
+                    &tok,
+                    &vocab,
+                    burst_edit,
+                    spec_mode,
+                    &mut slot_cached[slot],
+                    &mut prefix_cache,
+                    &stats,
+                    next_job,
+                ) {
+                    Ok(seq) => {
+                        let lim = if slot == 0 { eng.max_ctx } else { eng.slot_max_ctx() };
+                        if seq.is_done(has_dflash2, lim) {
+                            seq.finish(&mut slot_cached[slot], &stats);
+                        } else {
+                            active[slot] = Some(seq);
+                        }
+                    }
+                    Err((job, e)) => {
+                        let _ = job.tx.send(StreamEvent::Error(format!("{e:#}")));
+                    }
                 }
             }
 
-            // 3. Step active request(s): packed B=2 M=32 CUDA Graph OR full-speed B=1 solo!
-            let (a0, a1) = active.split_at_mut(1);
-            match (&mut a0[0], &mut a1[0]) {
-                (Some(s0), Some(s1)) => {
-                    let slot_lim = eng.slot_max_ctx();
-                    if s1.pos + DFLASH_BLOCK_SIZE >= slot_lim {
-                        s1.finish_reason = "length";
-                        s1.stopped = true;
-                    } else if s0.pos + DFLASH_BLOCK_SIZE >= slot_lim {
-                        if let Err(e) = step_slot1_solo(&mut eng, burst_edit, spec_mode, s1) {
-                            let _ = s1.job.tx.send(StreamEvent::Error(format!("{e:#}")));
-                            s1.had_error = true;
-                            s1.stopped = true;
-                        }
+            // 3. Step active request(s): packed B in {2,3,4} M=32/48/64 CUDA Graph OR full-speed B=1 solo!
+            let active_ids: smallvec::SmallVec<[usize; MAX_BATCH_SLOTS]> = (0..n_slots)
+                .filter(|&s| active[s].is_some())
+                .collect();
+
+            match active_ids.len() {
+                0 => {}
+                1 => {
+                    let slot = active_ids[0];
+                    if let Ok(mut st) = stats.lock() {
+                        st.state = "decode";
+                        st.active_slots = 1;
+                        st.prefix_cache_entries = prefix_cache.entries.len();
+                    }
+                    let seq = active[slot].as_mut().unwrap();
+                    let res = if slot == 0 {
+                        step_slot0_solo(&mut eng, burst_edit, spec_mode, seq)
                     } else {
-                        if let Ok(mut st) = stats.lock() {
-                            st.state = "decode(B=2)";
-                            st.active_slots = 2;
-                            st.batch2_steps += 1;
-                            st.prefix_cache_entries = prefix_cache.entries.len();
+                        step_slot_n_solo(slot, &mut eng, burst_edit, spec_mode, seq)
+                    };
+                    if let Err(e) = res {
+                        let _ = seq.job.tx.send(StreamEvent::Error(format!("{e:#}")));
+                        seq.had_error = true;
+                        seq.stopped = true;
+                    }
+                }
+                b => {
+                    let slot_lim = eng.slot_max_ctx();
+                    // Guard non-zero slots from overflowing their slice; hold slot 0 if near slot_lim.
+                    let mut drained_limit = false;
+                    for &s in &active_ids {
+                        if s > 0 && active[s].as_ref().unwrap().pos + DFLASH_BLOCK_SIZE >= slot_lim {
+                            let seq = active[s].as_mut().unwrap();
+                            seq.finish_reason = "length";
+                            seq.stopped = true;
+                            drained_limit = true;
                         }
-                        if let Err(e) = step_batch2(&mut eng, burst_edit, spec_mode, s0, s1) {
-                            let msg = format!("{e:#}");
-                            let _ = s0.job.tx.send(StreamEvent::Error(msg.clone()));
-                            let _ = s1.job.tx.send(StreamEvent::Error(msg));
-                            s0.had_error = true;
-                            s1.had_error = true;
-                            s0.stopped = true;
-                            s1.stopped = true;
+                    }
+                    if !drained_limit {
+                        let step_ids: smallvec::SmallVec<[usize; MAX_BATCH_SLOTS]> =
+                            if active[0].as_ref().is_some_and(|s0| s0.pos + DFLASH_BLOCK_SIZE >= slot_lim) {
+                                active_ids.iter().copied().filter(|&s| s != 0).collect()
+                            } else {
+                                active_ids.clone()
+                            };
+                        if step_ids.len() == 1 {
+                            let s = step_ids[0];
+                            let seq = active[s].as_mut().unwrap();
+                            if let Err(e) = step_slot_n_solo(s, &mut eng, burst_edit, spec_mode, seq) {
+                                let _ = seq.job.tx.send(StreamEvent::Error(format!("{e:#}")));
+                                seq.had_error = true;
+                                seq.stopped = true;
+                            }
+                        } else if step_ids.len() >= 2 {
+                            let sb = step_ids.len();
+                            if let Ok(mut st) = stats.lock() {
+                                st.state = match sb {
+                                    2 => "decode(B=2)",
+                                    3 => "decode(B=3)",
+                                    _ => "decode(B=4)",
+                                };
+                                st.active_slots = sb;
+                                match sb {
+                                    2 => st.batch2_steps += 1,
+                                    3 => st.batch3_steps += 1,
+                                    _ => st.batch4_steps += 1,
+                                }
+                                st.prefix_cache_entries = prefix_cache.entries.len();
+                            }
+                            if let Err(e) = step_batch_n(&mut eng, burst_edit, spec_mode, &mut active, &step_ids) {
+                                let msg = format!("{e:#}");
+                                for &s in &step_ids {
+                                    if let Some(seq) = active[s].as_mut() {
+                                        let _ = seq.job.tx.send(StreamEvent::Error(msg.clone()));
+                                        seq.had_error = true;
+                                        seq.stopped = true;
+                                    }
+                                }
+                            }
+                        } else {
+                            let _ = b;
                         }
                     }
                 }
-                (Some(s0), None) => {
-                    if let Ok(mut st) = stats.lock() {
-                        st.state = "decode";
-                        st.active_slots = 1;
-                        st.prefix_cache_entries = prefix_cache.entries.len();
-                    }
-                    if let Err(e) = step_slot0_solo(&mut eng, burst_edit, spec_mode, s0) {
-                        let _ = s0.job.tx.send(StreamEvent::Error(format!("{e:#}")));
-                        s0.had_error = true;
-                        s0.stopped = true;
-                    }
-                }
-                (None, Some(s1)) => {
-                    if let Ok(mut st) = stats.lock() {
-                        st.state = "decode";
-                        st.active_slots = 1;
-                        st.prefix_cache_entries = prefix_cache.entries.len();
-                    }
-                    if let Err(e) = step_slot1_solo(&mut eng, burst_edit, spec_mode, s1) {
-                        let _ = s1.job.tx.send(StreamEvent::Error(format!("{e:#}")));
-                        s1.had_error = true;
-                        s1.stopped = true;
-                    }
-                }
-                (None, None) => {}
             }
 
             // 4. Immediately drain any finished slot so the next step can refill it!
-            if active[0]
-                .as_ref()
-                .is_some_and(|s| s.is_done(has_dflash2, eng.max_ctx))
-            {
-                let s0 = active[0].take().unwrap();
-                let over_half = s0.history.len() > eng.slot_max_ctx();
-                s0.finish(&mut slot_cached[0], &stats);
-                if over_half {
-                    slot_cached[1].clear();
+            for slot in 0..n_slots {
+                let lim = if slot == 0 { eng.max_ctx } else { eng.slot_max_ctx() };
+                if active[slot]
+                    .as_ref()
+                    .is_some_and(|s| s.is_done(has_dflash2, lim))
+                {
+                    let seq = active[slot].take().unwrap();
+                    let over_half = slot == 0 && seq.history.len() > eng.slot_max_ctx();
+                    seq.finish(&mut slot_cached[slot], &stats);
+                    if over_half {
+                        for sc in &mut slot_cached[1..n_slots] {
+                            sc.clear();
+                        }
+                    }
                 }
-            }
-            if active[1]
-                .as_ref()
-                .is_some_and(|s| s.is_done(has_dflash2, eng.slot_max_ctx()))
-            {
-                let s1 = active[1].take().unwrap();
-                s1.finish(&mut slot_cached[1], &stats);
             }
         }
     });
@@ -941,91 +999,184 @@ fn apply_tree_accept(
     }
 }
 
-/// True `B=2` Continuous-Batching Step: packs Slot 0 + Slot 1 (`2 x 16` draft trees)
-/// into ONE `M=32` Dual-GPU CUDA Graph (`~27 ms` verify for BOTH requests simultaneously)!
-fn step_batch2(
+fn build_tree16_from_draft(
+    burst_edit: bool,
+    seq: &mut ActiveSeq<'_>,
+    dr: &crate::backend::DraftBlockResult,
+) -> DraftTree16 {
+    let gaad_step = seq.gaad.as_ref().map(|rt| GaaDStepCtx {
+        rt,
+        gate: seq.parser.user_gate(),
+    });
+    let ranking = if let Some(policy) = &mut seq.adaptive {
+        let r = policy.pick_ranking(&seq.history);
+        policy.record_candidates(seq.history.len(), seq.anchor, dr, seq.pos, &seq.job.params);
+        r
+    } else {
+        (0.36, 1.0, 0.0)
+    };
+    let sd_arg = if burst_edit {
+        Some(&mut seq.suffix_drafter)
+    } else {
+        None
+    };
+    let ht = build_hybrid_tree(
+        seq.anchor,
+        dr,
+        None,
+        &seq.history,
+        sd_arg,
+        gaad_step.as_ref(),
+        seq.pos,
+        seq.job.params.temperature,
+        seq.job.params.seed,
+        ranking,
+        &seq.cost_tracker,
+        false,
+        false,
+    );
+    match ht {
+        HybridTree::Tree16(t) => t,
+        _ => unreachable!("can_use_32=false always produces Tree16"),
+    }
+}
+
+/// True `B in {2, 3, 4}` Continuous-Batching Step:
+/// 1. High-confidence suffix slots draft in `0.00 ms` on CPU!
+/// 2. Remaining active slots draft together in ONE single-pass Batched DFlash-2 (`M=32/48/64`) CUDA Graph!
+/// 3. All `B` trees verify simultaneously in ONE `M=32/48/64` Dual-GPU Target CUDA Graph
+///    with overlapped DFlash-2 context commit for ALL `B` slots!
+fn step_batch_n(
     eng: &mut MgxEngine,
     burst_edit: bool,
     spec_mode: SpecMode,
-    s0: &mut ActiveSeq<'_>,
-    s1: &mut ActiveSeq<'_>,
+    active: &mut [Option<ActiveSeq<'_>>; MAX_BATCH_SLOTS],
+    active_ids: &[usize],
 ) -> Result<()> {
     let round = Instant::now();
-    let b0 = s0.pos;
-    let b1 = s1.pos;
-    let (t0, suf0) = draft_slot_tree16(0, eng, burst_edit, s0)?;
-    let (t1, suf1) = draft_slot_tree16(1, eng, burst_edit, s1)?;
+    let b = active_ids.len();
+    let mut b_pos = [0usize; MAX_BATCH_SLOTS];
+    let mut trees: Vec<Option<DraftTree16>> = vec![None; b];
+    let mut used_suf = [false; MAX_BATCH_SLOTS];
+    let mut need_idx: Vec<usize> = Vec::with_capacity(b);
+    let mut draft_req: Vec<(usize, u32, usize, f32, [f32; DFLASH_NUM_SLOTS])> = Vec::with_capacity(b);
 
-    let v_out = eng.forward_batch2_tree16(
-        b0,
-        (&t0.tokens, &t0.depths, &t0.masks),
-        b1,
-        (&t1.tokens, &t1.depths, &t1.masks),
-    )?;
+    for (bi, &slot) in active_ids.iter().enumerate() {
+        let seq = active[slot].as_mut().unwrap();
+        b_pos[bi] = seq.pos;
+        let gaad_has_forced = seq.gaad.as_ref().is_some_and(|g| {
+            g.active && g.schema.strict_compact && !g.forced_chain_from(&g.state).is_empty()
+        });
+        if burst_edit && !gaad_has_forced {
+            if let Some(m) = seq.suffix_drafter.draft_high_conf(&seq.history, seq.anchor) {
+                trees[bi] = Some(linear_draft_tree16(seq.anchor, &m));
+                used_suf[bi] = true;
+                continue;
+            }
+        }
+        let mut uniforms = [0.0f32; DFLASH_NUM_SLOTS];
+        for u in &mut uniforms {
+            *u = seq.rng.next_f32();
+        }
+        need_idx.push(bi);
+        draft_req.push((slot, seq.anchor, seq.pos, seq.job.params.temperature, uniforms));
+    }
+
+    // Single-pass Batched DFlash-2 for 2..4 slots (1 weight read!), or 1-slot fast path!
+    if draft_req.len() >= 2 {
+        let drs = eng.draft_block_batch(&draft_req)?;
+        for (k, dr) in drs.iter().enumerate() {
+            let bi = need_idx[k];
+            let slot = active_ids[bi];
+            let seq = active[slot].as_mut().unwrap();
+            trees[bi] = Some(build_tree16_from_draft(burst_edit, seq, dr));
+        }
+    } else if draft_req.len() == 1 {
+        let (slot, anc, pos, temp, ref uniforms) = draft_req[0];
+        let dr = eng.draft_block_slot(slot, anc, pos, temp, uniforms)?;
+        let bi = need_idx[0];
+        let seq = active[slot].as_mut().unwrap();
+        trees[bi] = Some(build_tree16_from_draft(burst_edit, seq, &dr));
+    }
+
+    let final_trees: Vec<DraftTree16> = trees.into_iter().map(|t| t.unwrap()).collect();
+    let mut batch_items: Vec<(usize, usize, &[u32; 16], &[i32; 16], &[u16; 16])> = Vec::with_capacity(b);
+    for (bi, &slot) in active_ids.iter().enumerate() {
+        let t = &final_trees[bi];
+        batch_items.push((slot, b_pos[bi], &t.tokens, &t.depths, &t.masks));
+    }
+    let v_out = eng.forward_batch_tree16(&batch_items)?;
 
     let is_mze = spec_mode == SpecMode::TreeMze;
-    let g0 = s0.gaad.as_ref().map(|rt| GaaDStepCtx {
-        rt,
-        gate: s0.parser.user_gate(),
-    });
-    let (p0, a0, bonus0) = verify_ze_tree16(&t0, &v_out[0..16], b0, &s0.job.params, is_mze, g0.as_ref());
-    let rej0 = if burst_edit {
-        collect_rejected_branch(&t0.tokens, &t0.children, &p0)
-    } else {
-        Default::default()
-    };
+    let mut verified = Vec::with_capacity(b);
+    for (bi, &slot) in active_ids.iter().enumerate() {
+        let seq = active[slot].as_ref().unwrap();
+        let t = &final_trees[bi];
+        let g = seq.gaad.as_ref().map(|rt| GaaDStepCtx {
+            rt,
+            gate: seq.parser.user_gate(),
+        });
+        let (p, a, bonus) = verify_ze_tree16(
+            t,
+            &v_out[bi * 16..(bi + 1) * 16],
+            b_pos[bi],
+            &seq.job.params,
+            is_mze,
+            g.as_ref(),
+        );
+        let rej = if burst_edit {
+            collect_rejected_branch(&t.tokens, &t.children, &p)
+        } else {
+            Default::default()
+        };
+        verified.push((p, a, bonus, rej));
+    }
 
-    let g1 = s1.gaad.as_ref().map(|rt| GaaDStepCtx {
-        rt,
-        gate: s1.parser.user_gate(),
-    });
-    let (p1, a1, bonus1) = verify_ze_tree16(&t1, &v_out[16..32], b1, &s1.job.params, is_mze, g1.as_ref());
-    let rej1 = if burst_edit {
-        collect_rejected_branch(&t1.tokens, &t1.children, &p1)
-    } else {
-        Default::default()
-    };
-
-    eng.commit_verified_tree_dflash_slot(0, b0, 0, &p0, true)?;
-    eng.commit_verified_tree_dflash_slot(1, b1, 16, &p1, true)?;
+    for (bi, &slot) in active_ids.iter().enumerate() {
+        eng.commit_verified_tree_dflash_slot(slot, b_pos[bi], bi * 16, &verified[bi].0, true)?;
+    }
 
     let step_us = round.elapsed().as_micros() as f64;
-    apply_tree_accept(s0, b0, &p0, &a0, bonus0, suf0, &rej0, burst_edit, step_us);
-    apply_tree_accept(s1, b1, &p1, &a1, bonus1, suf1, &rej1, burst_edit, step_us);
+    for (bi, &slot) in active_ids.iter().enumerate() {
+        let seq = active[slot].as_mut().unwrap();
+        let (ref p, ref a, bonus, ref rej) = verified[bi];
+        apply_tree_accept(seq, b_pos[bi], p, a, bonus, used_suf[bi], rej, burst_edit, step_us);
+    }
     Ok(())
 }
 
-/// Solo decode step for Slot 1 when Slot 0 just drained and no replacement job is waiting.
-fn step_slot1_solo(
+/// Solo decode step for any non-zero slot when all other slots just drained.
+fn step_slot_n_solo(
+    slot: usize,
     eng: &mut MgxEngine,
     burst_edit: bool,
     spec_mode: SpecMode,
-    s1: &mut ActiveSeq<'_>,
+    seq: &mut ActiveSeq<'_>,
 ) -> Result<()> {
     let round = Instant::now();
-    let b1 = s1.pos;
-    let (t1, suf1) = draft_slot_tree16(1, eng, burst_edit, s1)?;
-    let v_out = eng.forward_tree16_slot(1, b1, &t1.tokens, &t1.depths, &t1.masks)?;
-    let g1 = s1.gaad.as_ref().map(|rt| GaaDStepCtx {
+    let b_pos = seq.pos;
+    let (tree, used_suf) = draft_slot_tree16(slot, eng, burst_edit, seq)?;
+    let v_out = eng.forward_tree16_slot(slot, b_pos, &tree.tokens, &tree.depths, &tree.masks)?;
+    let g = seq.gaad.as_ref().map(|rt| GaaDStepCtx {
         rt,
-        gate: s1.parser.user_gate(),
+        gate: seq.parser.user_gate(),
     });
-    let (p1, a1, bonus1) = verify_ze_tree16(
-        &t1,
+    let (p, a, bonus) = verify_ze_tree16(
+        &tree,
         &v_out,
-        b1,
-        &s1.job.params,
+        b_pos,
+        &seq.job.params,
         spec_mode == SpecMode::TreeMze,
-        g1.as_ref(),
+        g.as_ref(),
     );
-    let rej1 = if burst_edit {
-        collect_rejected_branch(&t1.tokens, &t1.children, &p1)
+    let rej = if burst_edit {
+        collect_rejected_branch(&tree.tokens, &tree.children, &p)
     } else {
         Default::default()
     };
-    eng.commit_verified_tree_dflash_slot(1, b1, 0, &p1, true)?;
+    eng.commit_verified_tree_dflash_slot(slot, b_pos, 0, &p, true)?;
     let step_us = round.elapsed().as_micros() as f64;
-    apply_tree_accept(s1, b1, &p1, &a1, bonus1, suf1, &rej1, burst_edit, step_us);
+    apply_tree_accept(seq, b_pos, &p, &a, bonus, used_suf, &rej, burst_edit, step_us);
     Ok(())
 }
 
@@ -1856,6 +2007,8 @@ async fn slots(State(st): State<Arc<AppState>>) -> Response {
             "prefix_cache_entries": s.prefix_cache_entries,
             "prefix_cache_hits": s.prefix_cache_hits,
             "batch2_steps": s.batch2_steps,
+            "batch3_steps": s.batch3_steps,
+            "batch4_steps": s.batch4_steps,
         }
     }]))
     .into_response()

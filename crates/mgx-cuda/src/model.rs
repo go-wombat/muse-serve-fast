@@ -651,7 +651,12 @@ impl MgxEngine {
                 && max_ctx >= 4096
                 && std::env::var("MGX_BATCH2").ok().as_deref() != Some("0")
             {
-                2
+                let default_slots = if max_ctx >= 8192 { 4usize } else { 2usize };
+                std::env::var("MGX_BATCH_SLOTS")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(default_slots)
+                    .clamp(1, if max_ctx >= 8192 { 4 } else { 2 })
             } else {
                 1
             };
@@ -785,7 +790,7 @@ impl MgxEngine {
             });
             let rx_mode: u8 = if rx_override >= 0 {
                 rx_override as u8
-            } else if m >= 64 {
+            } else if m >= 48 {
                 1
             } else if m == 16 {
                 2
@@ -1478,7 +1483,7 @@ impl MgxEngine {
         let max_multi_lm = if rs.w.is_nvfp4 { 64usize } else { 32usize };
         let spec_commit = capture_taps
             && rs.w.rank == 0
-            && (m == 16 || m == 32 || (rs.w.is_nvfp4 && m == 64))
+            && (m == 16 || m == 32 || (rs.w.is_nvfp4 && (m == 48 || m == 64)))
             && dflash.is_some();
 
         for l in 0..n_layers {
@@ -1504,10 +1509,14 @@ impl MgxEngine {
                         rs.gpu.record(df.ev_taps_ready, false)?;
                         rs.gpu.wait_event(df.ev_taps_ready, true)?;
                         if batch2 {
-                            // Overlap BOTH Slot 0 & Slot 1 DFlash-2 commits behind Target L49-51 + lm_head!
-                            df.enqueue_commit_context_side_slot(&rs.gpu, rs.s.tap_buf.ptr, rs.s.pos_dev_arr.ptr, 16, 0)?;
-                            let tap1_ptr = rs.s.tap_buf.ptr + (16 * DFLASH_TAPS.len() * h * 2) as u64;
-                            df.enqueue_commit_context_side_slot(&rs.gpu, tap1_ptr, rs.s.pos_dev_arr.ptr + 4, 16, 1)?;
+                            // Overlap ALL B in {2,3,4} active slots' DFlash-2 commits behind Target L49-51 + lm_head!
+                            let batch_n = m / 16;
+                            for bi in 0..batch_n {
+                                let tap_bi = rs.s.tap_buf.ptr + (bi * 16 * DFLASH_TAPS.len() * h * 2) as u64;
+                                let pos_bi = rs.s.pos_dev_arr.ptr + (bi * 4) as u64;
+                                let slot_bi = rs.s.pos_dev_arr.ptr + ((4 + bi) * 4) as u64;
+                                df.enqueue_commit_context_side_dyn(&rs.gpu, tap_bi, pos_bi, slot_bi, 16)?;
+                            }
                         } else {
                             df.enqueue_commit_context_side_slot(&rs.gpu, rs.s.tap_buf.ptr, rs.s.pos_dev.ptr, m, kv_slot)?;
                         }
@@ -2919,7 +2928,38 @@ impl MgxEngine {
         )
     }
 
-    /// Verify a 16-node draft tree for batch slot `slot` (`0` or `1`) at `start_pos` (`M=16` CUDA Graph).
+    /// Batched DFlash-2 drafting for `B in 2..=4` active slots in ONE single weight pass!
+    #[allow(clippy::type_complexity)]
+    pub fn draft_block_batch(
+        &mut self,
+        items: &[(usize, u32, usize, f32, [f32; DFLASH_NUM_SLOTS])],
+    ) -> Result<Vec<DraftBlockResult>> {
+        let df = self
+            .dflash
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("DFlash-2 drafter not attached"))?;
+        let gpu0 = &self.ranks[0].gpu;
+        let gpu1 = self.ranks.get(1).map(|r| &r.gpu);
+        let lm_lo = &self.ranks[0].w.lm_head;
+        let (lm_hi, voff_hi) = if let Some(r1) = self.ranks.get(1) {
+            (Some(&r1.w.lm_head), r1.w.vocab_offset)
+        } else {
+            (None, 0)
+        };
+        df.draft_block_batch(
+            gpu0,
+            gpu1,
+            &self.embed,
+            lm_lo,
+            lm_hi,
+            voff_hi,
+            self.exchange.as_mut(),
+            items,
+            self.use_graphs,
+        )
+    }
+
+    /// Verify a 16-node draft tree for batch slot `slot` (`0..batch_slots`) at `start_pos` (`M=16` CUDA Graph).
     pub fn forward_tree16_slot(
         &mut self,
         slot: usize,
@@ -2940,8 +2980,52 @@ impl MgxEngine {
         self.forward_chunk_impl_at(tokens, start_pos, true, true, slot, false, None)
     }
 
-    /// True `B=2` Continuous Batching: pack two independent 16-node speculative trees (Slot 0 + Slot 1)
-    /// into ONE single `M=32` Dual-GPU CUDA Graph (`27.0 ms` for BOTH requests simultaneously!!).
+    /// True `B in {2, 3, 4}` Continuous Batching: pack `B` independent 16-node speculative trees
+    /// (for ANY arbitrary subset of active slots!) into ONE single `M=32/48/64` Dual-GPU CUDA Graph!
+    #[allow(clippy::type_complexity)]
+    pub fn forward_batch_tree16(
+        &mut self,
+        items: &[(usize, usize, &[u32; 16], &[i32; 16], &[u16; 16])],
+    ) -> Result<Vec<Vec<(u32, f32)>>> {
+        let b = items.len();
+        anyhow::ensure!((2..=4).contains(&b) && b <= self.batch_slots(), "invalid batch size {b}");
+        let m = b * 16;
+        let mut toks = [0u32; 64];
+        let mut depths = [0i32; 64];
+        let mut masks = [0u64; 64];
+        let mut pos_slot = [0i32; 8];
+        let mut max_pos = 0usize;
+        for (bi, &(slot, pos, t_toks, t_depths, t_masks)) in items.iter().enumerate() {
+            anyhow::ensure!(slot < self.batch_slots(), "invalid slot {slot}");
+            let base = bi * 16;
+            toks[base..base + 16].copy_from_slice(t_toks);
+            depths[base..base + 16].copy_from_slice(t_depths);
+            for i in 0..16 {
+                masks[base + i] = t_masks[i] as u64;
+            }
+            pos_slot[bi] = pos as i32;
+            pos_slot[4 + bi] = slot as i32;
+            max_pos = max_pos.max(pos);
+            if slot == 0 {
+                self.pp_synced = self.pp_synced.min(pos);
+            }
+        }
+        for rs in &self.ranks {
+            rs.gpu.htod_async(rs.s.tree_pos_off.ptr, &depths[..m])?;
+            rs.gpu.htod_async(rs.s.tree_mask.ptr, &masks[..m])?;
+        }
+        self.spec_committed_block_start = None;
+        self.forward_chunk_impl_at(
+            &toks[..m],
+            max_pos,
+            true,
+            true,
+            0,
+            true,
+            Some(pos_slot),
+        )
+    }
+
     #[allow(clippy::type_complexity)]
     pub fn forward_batch2_tree16(
         &mut self,
@@ -2950,34 +3034,7 @@ impl MgxEngine {
         pos1: usize,
         t1: (&[u32; 16], &[i32; 16], &[u16; 16]),
     ) -> Result<Vec<Vec<(u32, f32)>>> {
-        anyhow::ensure!(self.batch_slots() >= 2, "B=2 batching disabled");
-        let mut toks = [0u32; 32];
-        toks[..16].copy_from_slice(t0.0);
-        toks[16..].copy_from_slice(t1.0);
-        let mut depths = [0i32; 32];
-        depths[..16].copy_from_slice(t0.1);
-        depths[16..].copy_from_slice(t1.1);
-        let mut masks = [0u64; 32];
-        for i in 0..16 {
-            masks[i] = t0.2[i] as u64;
-            masks[16 + i] = t1.2[i] as u64;
-        }
-        for rs in &self.ranks {
-            rs.gpu.htod_async(rs.s.tree_pos_off.ptr, &depths)?;
-            rs.gpu.htod_async(rs.s.tree_mask.ptr, &masks)?;
-        }
-        self.pp_synced = self.pp_synced.min(pos0);
-        self.spec_committed_block_start = None;
-        let out = self.forward_chunk_impl_at(
-            &toks,
-            pos0.max(pos1),
-            true,
-            true,
-            0,
-            true,
-            Some([pos0 as i32, pos1 as i32]),
-        )?;
-        Ok(out)
+        self.forward_batch_tree16(&[(0, pos0, t0.0, t0.1, t0.2), (1, pos1, t1.0, t1.1, t1.2)])
     }
 
     /// Compact accepted tree path KV + DFlash-2 context for batch slot `slot` (`0` or `1`)!
@@ -4491,7 +4548,7 @@ impl MgxEngine {
         tree_mode: bool,
         kv_slot: usize,
         batch2: bool,
-        b2_pos: Option<[i32; 2]>,
+        b2_pos: Option<[i32; 8]>,
     ) -> Result<Vec<Vec<(u32, f32)>>> {
         let m = tokens.len();
         let h = self.cfg.hidden_size;
@@ -4525,9 +4582,13 @@ impl MgxEngine {
         }
 
         let n_splits = Self::choose_splits(start_pos + m, m);
-        let can_graph = self.use_graphs && compute_logits && (m == 1 || m == 16 || m == 32 || (is_nvfp4 && m == 64));
+        let can_graph = self.use_graphs
+            && compute_logits
+            && (m == 1 || m == 16 || m == 32 || (is_nvfp4 && (m == 48 || m == 64)));
         let capture_taps = self.dflash.is_some();
-        let did_spec_commit = capture_taps && kv_slot == 0 && (m == 16 || m == 32 || (is_nvfp4 && m == 64));
+        let did_spec_commit = capture_taps
+            && kv_slot == 0
+            && (m == 16 || m == 32 || (is_nvfp4 && (m == 48 || m == 64)));
 
         if can_graph {
             let key = (m, n_splits, tree_mode, kv_slot, batch2);

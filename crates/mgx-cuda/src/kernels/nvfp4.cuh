@@ -708,9 +708,10 @@ extern "C" __global__ void dflash_conv_prepare_quant_nvfp4(
     int H
 ) {
     int t = blockIdx.x;
+    int lt = t & 15;
     int ng = H >> 4;
     const uint16_t* x_cur = x + (size_t)t * H;
-    const uint16_t* x_prev = (t > 0) ? (x + (size_t)(t - 1) * H) : nullptr;
+    const uint16_t* x_prev = (lt > 0) ? (x + (size_t)(t - 1) * H) : nullptr;
     const float* d_tap0 = coeffs + (size_t)t * (4 * ng);
     const float* d_tap1 = d_tap0 + ng;
     const uint16_t* b_tap0 = base0;
@@ -723,13 +724,13 @@ extern "C" __global__ void dflash_conv_prepare_quant_nvfp4(
     for (int g = threadIdx.x; g < ng; g += 256) {
         int off = g * 16;
         float dt0 = d_tap0[g];
-        float dt1 = (t > 0) ? d_tap1[g] : 0.0f;
+        float dt1 = (lt > 0) ? d_tap1[g] : 0.0f;
         float v[16];
         #pragma unroll
         for (int i = 0; i < 16; i++) {
             float c0 = bf16_to_f32(b_tap0[off + i]) + dt0;
             float val = c0 * bf16_to_f32(x_cur[off + i]);
-            if (t > 0) {
+            if (lt > 0) {
                 float c1 = bf16_to_f32(b_tap1[off + i]) + dt1;
                 val = __fmaf_rn(c1, bf16_to_f32(x_prev[off + i]), val);
             }
@@ -753,9 +754,11 @@ extern "C" __global__ void dflash_conv_finish_add_rmsnorm_nvfp4(
     int quant_mode
 ) {
     int t = blockIdx.x;
+    int seq = t >> 4;
+    int lt = t & 15;
     int ng = H >> 4;
     const uint16_t* x_cur = sub_out + (size_t)t * H;
-    const uint16_t* x_prev = (t > 0) ? (sub_out + (size_t)(t - 1) * H) : nullptr;
+    const uint16_t* x_prev = (lt > 0) ? (sub_out + (size_t)(t - 1) * H) : nullptr;
     const float* d_tap0 = coeffs + (size_t)t * (4 * ng) + 2 * ng;
     const float* d_tap1 = d_tap0 + ng;
     const uint16_t* b_tap0 = base1;
@@ -775,7 +778,7 @@ extern "C" __global__ void dflash_conv_finish_add_rmsnorm_nvfp4(
         int g = i >> 4;
         float c0 = bf16_to_f32(b_tap0[i]) + d_tap0[g];
         float cv = c0 * bf16_to_f32(x_cur[i]);
-        if (t > 0) {
+        if (lt > 0) {
             float c1 = bf16_to_f32(b_tap1[i]) + d_tap1[g];
             cv = __fmaf_rn(c1, bf16_to_f32(x_prev[i]), cv);
         }
@@ -803,9 +806,9 @@ extern "C" __global__ void dflash_conv_finish_add_rmsnorm_nvfp4(
         y_row[i] = yb;
         s_v[i] = yb;
     }
-    if (quant_mode == 0 || (quant_mode == 1 && t == 0)) return;
+    if (quant_mode == 0 || (quant_mode == 1 && lt == 0)) return;
     __syncthreads();
-    int slot = (quant_mode == 1) ? (t - 1) : t;
+    int slot = (quant_mode == 1) ? (seq * 15 + (lt - 1)) : t;
     uint8_t* du = x_u8_slots + (size_t)slot * (H >> 1);
     uint8_t* ds = x_sf_slots + (size_t)slot * ng;
     for (int b = threadIdx.x; b < ng; b += 256) {
@@ -1375,6 +1378,14 @@ extern "C" __global__ void __launch_bounds__(128, 3) gemm_nvfp4_mma_m32_bn64(
     int M, int N, int K
 ) {
     nvfp4_mma_bn64<32, 0, false>(w_u8, w_sf_tm, tile_gscale, x_u8, x_sf, y, M, N, K, nullptr, nullptr, nullptr);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 3) gemm_nvfp4_mma_m32_bn64_f32(
+    const uint8_t* __restrict__ w_u8, const uint8_t* __restrict__ w_sf_tm, const float* __restrict__ tile_gscale,
+    const uint8_t* __restrict__ x_u8, const uint8_t* __restrict__ x_sf, float* __restrict__ y,
+    int M, int N, int K
+) {
+    nvfp4_mma_bn64<32, 0, true>(w_u8, w_sf_tm, tile_gscale, x_u8, x_sf, y, M, N, K, nullptr, nullptr, nullptr);
 }
 
 extern "C" __global__ void __launch_bounds__(128, 3) gemm_nvfp4_mma_m32_bn64_q8(

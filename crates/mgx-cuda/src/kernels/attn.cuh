@@ -51,18 +51,19 @@ __device__ __forceinline__ void qk_norm_rope_kv_write_impl(
     int seq = BATCH2 ? (t >> 4) : 0;
     int lt = BATCH2 ? (t & 15) : t;
     int base_pos = pos_ptr[seq];
+    int kv_slot = BATCH2 ? pos_ptr[4 + seq] : 0;
     int kv_pos = base_pos + lt;
     int rope_pos = base_pos + (tree_pos_off ? tree_pos_off[t] : lt);
     if constexpr (BATCH2) {
-        if (seq > 0) {
+        if (kv_slot > 0) {
             if (is_sliding) {
-                k_cache = reinterpret_cast<uint8_t*>(k_cache) + (size_t)seq * swa_slot_bytes;
-                v_cache = reinterpret_cast<uint8_t*>(v_cache) + (size_t)seq * swa_slot_bytes;
+                k_cache = reinterpret_cast<uint8_t*>(k_cache) + (size_t)kv_slot * swa_slot_bytes;
+                v_cache = reinterpret_cast<uint8_t*>(v_cache) + (size_t)kv_slot * swa_slot_bytes;
             } else {
-                k_cache = reinterpret_cast<uint8_t*>(k_cache) + (size_t)seq * glob_slot_bytes;
-                v_cache = reinterpret_cast<uint8_t*>(v_cache) + (size_t)seq * glob_slot_bytes;
-                k_scale += (size_t)seq * sc_slot_elems;
-                v_scale += (size_t)seq * sc_slot_elems;
+                k_cache = reinterpret_cast<uint8_t*>(k_cache) + (size_t)kv_slot * glob_slot_bytes;
+                v_cache = reinterpret_cast<uint8_t*>(v_cache) + (size_t)kv_slot * glob_slot_bytes;
+                k_scale += (size_t)kv_slot * sc_slot_elems;
+                v_scale += (size_t)kv_slot * sc_slot_elems;
             }
         }
     }
@@ -914,15 +915,16 @@ __device__ __forceinline__ void attn_gqa16_tc_tree4_impl(
     }
 
     if constexpr (BATCH2) {
-        if (seq > 0) {
+        int kv_slot = pos_ptr[4 + seq];
+        if (kv_slot > 0) {
             if (is_sliding) {
-                k_cache = reinterpret_cast<const uint8_t*>(k_cache) + (size_t)seq * swa_slot_bytes;
-                v_cache = reinterpret_cast<const uint8_t*>(v_cache) + (size_t)seq * swa_slot_bytes;
+                k_cache = reinterpret_cast<const uint8_t*>(k_cache) + (size_t)kv_slot * swa_slot_bytes;
+                v_cache = reinterpret_cast<const uint8_t*>(v_cache) + (size_t)kv_slot * swa_slot_bytes;
             } else {
-                k_cache = reinterpret_cast<const uint8_t*>(k_cache) + (size_t)seq * glob_slot_bytes;
-                v_cache = reinterpret_cast<const uint8_t*>(v_cache) + (size_t)seq * glob_slot_bytes;
-                k_scale += (size_t)seq * sc_slot_elems;
-                v_scale += (size_t)seq * sc_slot_elems;
+                k_cache = reinterpret_cast<const uint8_t*>(k_cache) + (size_t)kv_slot * glob_slot_bytes;
+                v_cache = reinterpret_cast<const uint8_t*>(v_cache) + (size_t)kv_slot * glob_slot_bytes;
+                k_scale += (size_t)kv_slot * sc_slot_elems;
+                v_scale += (size_t)kv_slot * sc_slot_elems;
             }
         }
     }

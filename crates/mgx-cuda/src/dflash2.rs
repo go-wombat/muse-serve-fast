@@ -153,12 +153,15 @@ struct DFlashKernels {
     dflash_conv_prepare_quant_i8_g256: Kernel,
     dflash_conv_finish_add_rmsnorm: Kernel,
     dflash_ctx_kv_write: Kernel,
+    dflash_ctx_kv_write_dyn: Kernel,
     dflash_copy_blk_kv_to_ring: Kernel,
     dflash_block_qk_norm_rope: Kernel,
     dflash_bidir_attn_tc_s1: Kernel,
+    dflash_bidir_attn_tc_s1_b: Kernel,
     dflash_attn_merge_quant_i8_g256: Kernel,
     dflash_merge_two_halves_top16: Kernel,
     dflash_selector_scores: Kernel,
+    dflash_selector_scores_b: Kernel,
     // Blackwell sm_120a NVFP4 kernels
     quant_bf16_to_nvfp4: Kernel,
     rmsnorm_quant_nvfp4: Kernel,
@@ -167,8 +170,11 @@ struct DFlashKernels {
     gemm_nvfp4_mma_m16_bn64: Kernel,
     gemm_nvfp4_mma_m16_bn64_f32: Kernel,
     gemm_nvfp4_mma_m32_bn64: Kernel,
+    gemm_nvfp4_mma_m32_bn64_f32: Kernel,
     gemm_nvfp4_mma_m64_bn64: Kernel,
     lm_head_nvfp4_mma_bn64_topk: Kernel,
+    lm_head_nvfp4_mma_bm32_bn64_topk: Kernel,
+    lm_head_nvfp4_mma_bm64_bn64_topk: Kernel,
     q2_prep_nvfp4_to_i8_gsum32: Kernel,
     lm_head_nvfp4_rescore_top128: Kernel,
     tp2_publish_df_nvfp4_wc: Kernel,
@@ -204,12 +210,15 @@ impl DFlashKernels {
             dflash_conv_prepare_quant_i8_g256: gpu.kernel("dflash_conv_prepare_quant_i8_g256")?,
             dflash_conv_finish_add_rmsnorm: gpu.kernel("dflash_conv_finish_add_rmsnorm")?,
             dflash_ctx_kv_write: gpu.kernel("dflash_ctx_kv_write")?,
+            dflash_ctx_kv_write_dyn: gpu.kernel("dflash_ctx_kv_write_dyn")?,
             dflash_copy_blk_kv_to_ring: gpu.kernel("dflash_copy_blk_kv_to_ring")?,
             dflash_block_qk_norm_rope: gpu.kernel("dflash_block_qk_norm_rope")?,
             dflash_bidir_attn_tc_s1: gpu.kernel("dflash_bidir_attn_tc_s1")?,
+            dflash_bidir_attn_tc_s1_b: gpu.kernel("dflash_bidir_attn_tc_s1_b")?,
             dflash_attn_merge_quant_i8_g256: gpu.kernel("dflash_attn_merge_quant_i8_g256")?,
             dflash_merge_two_halves_top16: gpu.kernel("dflash_merge_two_halves_top16")?,
             dflash_selector_scores: gpu.kernel("dflash_selector_scores")?,
+            dflash_selector_scores_b: gpu.kernel("dflash_selector_scores_b")?,
             quant_bf16_to_nvfp4: gpu.kernel("quant_bf16_to_nvfp4")?,
             rmsnorm_quant_nvfp4: gpu.kernel("rmsnorm_quant_nvfp4")?,
             swiglu_quant_nvfp4: gpu.kernel("swiglu_quant_nvfp4")?,
@@ -217,8 +226,11 @@ impl DFlashKernels {
             gemm_nvfp4_mma_m16_bn64: gpu.kernel("gemm_nvfp4_mma_m16_bn64")?,
             gemm_nvfp4_mma_m16_bn64_f32: gpu.kernel("gemm_nvfp4_mma_m16_bn64_f32")?,
             gemm_nvfp4_mma_m32_bn64: gpu.kernel("gemm_nvfp4_mma_m32_bn64")?,
+            gemm_nvfp4_mma_m32_bn64_f32: gpu.kernel("gemm_nvfp4_mma_m32_bn64_f32")?,
             gemm_nvfp4_mma_m64_bn64: gpu.kernel("gemm_nvfp4_mma_m64_bn64")?,
             lm_head_nvfp4_mma_bn64_topk: gpu.kernel("lm_head_nvfp4_mma_bn64_topk")?,
+            lm_head_nvfp4_mma_bm32_bn64_topk: gpu.kernel("lm_head_nvfp4_mma_bm32_bn64_topk")?,
+            lm_head_nvfp4_mma_bm64_bn64_topk: gpu.kernel("lm_head_nvfp4_mma_bm64_bn64_topk")?,
             q2_prep_nvfp4_to_i8_gsum32: gpu.kernel("q2_prep_nvfp4_to_i8_gsum32")?,
             lm_head_nvfp4_rescore_top128: gpu.kernel("lm_head_nvfp4_rescore_top128")?,
             tp2_publish_df_nvfp4_wc: gpu.kernel("tp2_publish_df_nvfp4_wc")?,
@@ -252,10 +264,16 @@ struct DFlashG1Kernels {
     topk64_stage2: Kernel,
     // Blackwell sm_120a NVFP4 kernels
     tp2_pull_df_nvfp4_to_vram: Kernel,
+    tp2_publish_q8_wc: Kernel,
     gemm_nvfp4_mma_m16_bn64: Kernel,
     gemm_nvfp4_mma_m16_bn64_q8: Kernel,
+    gemm_nvfp4_mma_m32_bn64: Kernel,
+    gemm_nvfp4_mma_m32_bn64_q8: Kernel,
+    gemm_nvfp4_mma_m64_bn64: Kernel,
     swiglu_quant_nvfp4: Kernel,
     lm_head_nvfp4_mma_bn64_topk: Kernel,
+    lm_head_nvfp4_mma_bm32_bn64_topk: Kernel,
+    lm_head_nvfp4_mma_bm64_bn64_topk: Kernel,
     q2_prep_nvfp4_to_i8_gsum32: Kernel,
     lm_head_nvfp4_rescore_top128: Kernel,
     tp2_pull_bf16_to_vram: Kernel,
@@ -275,10 +293,16 @@ impl DFlashG1Kernels {
             lm_head_fq4_i8_mma_bn64_topk: gpu.kernel("lm_head_fq4_i8_mma_bn64_topk")?,
             topk64_stage2: gpu.kernel("topk64_stage2")?,
             tp2_pull_df_nvfp4_to_vram: gpu.kernel("tp2_pull_df_nvfp4_to_vram")?,
+            tp2_publish_q8_wc: gpu.kernel("tp2_publish_q8_wc")?,
             gemm_nvfp4_mma_m16_bn64: gpu.kernel("gemm_nvfp4_mma_m16_bn64")?,
             gemm_nvfp4_mma_m16_bn64_q8: gpu.kernel("gemm_nvfp4_mma_m16_bn64_q8")?,
+            gemm_nvfp4_mma_m32_bn64: gpu.kernel("gemm_nvfp4_mma_m32_bn64")?,
+            gemm_nvfp4_mma_m32_bn64_q8: gpu.kernel("gemm_nvfp4_mma_m32_bn64_q8")?,
+            gemm_nvfp4_mma_m64_bn64: gpu.kernel("gemm_nvfp4_mma_m64_bn64")?,
             swiglu_quant_nvfp4: gpu.kernel("swiglu_quant_nvfp4")?,
             lm_head_nvfp4_mma_bn64_topk: gpu.kernel("lm_head_nvfp4_mma_bn64_topk")?,
+            lm_head_nvfp4_mma_bm32_bn64_topk: gpu.kernel("lm_head_nvfp4_mma_bm32_bn64_topk")?,
+            lm_head_nvfp4_mma_bm64_bn64_topk: gpu.kernel("lm_head_nvfp4_mma_bm64_bn64_topk")?,
             q2_prep_nvfp4_to_i8_gsum32: gpu.kernel("q2_prep_nvfp4_to_i8_gsum32")?,
             lm_head_nvfp4_rescore_top128: gpu.kernel("lm_head_nvfp4_rescore_top128")?,
             tp2_pull_bf16_to_vram: gpu.kernel("tp2_pull_bf16_to_vram")?,
@@ -451,9 +475,11 @@ pub struct DFlash2Engine {
     g1_q2_cand_id: Option<Buf>,
     g1_tk_part_v: Option<Buf>,
     g1_tk_part_i: Option<Buf>,
-    // Captured Dual-GPU CUDA Graphs for the full draft step (one per batch slot)!
-    draft_graph_g0: [Option<GraphExec>; 2],
+    // Captured Dual-GPU CUDA Graphs for solo B=1 (one per batch slot) AND batched B=2,3,4!
+    draft_graph_g0: [Option<GraphExec>; 4],
     draft_graph_g1: Option<GraphExec>,
+    draft_batch_g0: [Option<GraphExec>; 3],
+    draft_batch_g1: [Option<GraphExec>; 3],
     // Wave-4 Host Ring Log: stores BF16 `ctx_h` per position for instant multi-turn ring restore!
     pub ring_log_ctx_h: Vec<u16>, // [pos * H] BF16 (compact ring history for >512 rollback restore)
     pub ring_log_len: usize,
@@ -753,8 +779,10 @@ impl DFlash2Engine {
             g1_q2_cand_id,
             g1_tk_part_v,
             g1_tk_part_i,
-            draft_graph_g0: [None, None],
+            draft_graph_g0: [None, None, None, None],
             draft_graph_g1: None,
+            draft_batch_g0: [None, None, None],
+            draft_batch_g1: [None, None, None],
             ring_log_ctx_h: Vec::new(),
             ring_log_len: 0,
         };
@@ -821,11 +849,20 @@ impl DFlash2Engine {
         let sel_pred = load_selector_gguf(gpu0, draft_gf, "selector_predecessor.weight", sel_pin_host)?;
         let sel_succ = load_selector_gguf(gpu0, draft_gf, "selector_successor.weight", sel_pin_host)?;
 
+        let batch_slots: usize = if std::env::var("MGX_BATCH2").ok().as_deref() == Some("0") {
+            1
+        } else {
+            std::env::var("MGX_BATCH_SLOTS")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(4)
+                .clamp(1, 4)
+        };
         let mut mask_host = vec![0u16; h];
         embed.gather_into(&[DFLASH_MASK_TOKEN_ID], &mut mask_host);
         let mask_emb_dev = gpu0.upload(&mask_host)?;
-        let anchor_emb_dev = gpu0.alloc_zeroed(h * 2)?;
-        let host_anchor_emb = HostBuf::new(h * 2, false)?;
+        let anchor_emb_dev = gpu0.alloc_zeroed(batch_slots * h * 2)?;
+        let host_anchor_emb = HostBuf::new(batch_slots * h * 2, false)?;
 
         let mut vram_bytes = fc.vram_bytes()
             + hidden_norm.bytes
@@ -836,7 +873,6 @@ impl DFlash2Engine {
             + mask_emb_dev.bytes;
 
         let ring_bytes = SWA_RING_CAP * cfg.num_key_value_heads * cfg.head_dim * 2;
-        let batch_slots: usize = if std::env::var("MGX_BATCH2").ok().as_deref() != Some("0") { 2 } else { 1 };
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for l in 0..cfg.num_hidden_layers {
             let lp = format!("blk.{l}");
@@ -919,8 +955,8 @@ impl DFlash2Engine {
 
             let k_ring = gpu0.alloc_zeroed(ring_bytes * batch_slots)?;
             let v_ring = gpu0.alloc_zeroed(ring_bytes * batch_slots)?;
-            let k_blk = gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * kv_full * 2)?;
-            let v_blk = gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * kv_full * 2)?;
+            let k_blk = gpu0.alloc_zeroed(batch_slots * DFLASH_BLOCK_SIZE * kv_full * 2)?;
+            let v_blk = gpu0.alloc_zeroed(batch_slots * DFLASH_BLOCK_SIZE * kv_full * 2)?;
 
             let kp_bytes = attn_kproj.as_ref().map(|b| b.bytes).unwrap_or(0)
                 + attn_kproj_q.as_ref().map(|m| m.vram_bytes()).unwrap_or(0)
@@ -962,13 +998,16 @@ impl DFlash2Engine {
         let max_blk_k = h.max(i_full);
         let ng_conv = h / 16;
 
+        let max_b = batch_slots;
+        let max_blk = max_b * DFLASH_BLOCK_SIZE;
+        let max_sl = max_b * DFLASH_NUM_SLOTS;
         let (g1_gu_out, g1_dn_x_u8, g1_dn_x_sf, g1_sub_out) = if let Some(g1) = gpu1 {
             g1.bind();
             (
-                Some(g1.alloc_zeroed(DFLASH_BLOCK_SIZE * 2 * peer_i * 2)?),
-                Some(g1.alloc_zeroed(DFLASH_BLOCK_SIZE * (peer_i / 2))?),
-                Some(g1.alloc_zeroed(DFLASH_BLOCK_SIZE * (peer_i / 16))?),
-                Some(g1.alloc_zeroed(DFLASH_BLOCK_SIZE * h * 2)?),
+                Some(g1.alloc_zeroed(max_blk * 2 * peer_i * 2)?),
+                Some(g1.alloc_zeroed(max_blk * (peer_i / 2))?),
+                Some(g1.alloc_zeroed(max_blk * (peer_i / 16))?),
+                Some(g1.alloc_zeroed(max_blk * h * 2)?),
             )
         } else {
             (None, None, None, None)
@@ -978,13 +1017,13 @@ impl DFlash2Engine {
             g1.bind();
             (
                 Some(g1.alloc_zeroed(DFLASH_NUM_SLOTS * h)?),
-                Some(g1.alloc_zeroed(DFLASH_BLOCK_SIZE * (h / 2))?),
-                Some(g1.alloc_zeroed(DFLASH_BLOCK_SIZE * (h / 16))?),
+                Some(g1.alloc_zeroed(max_blk * (h / 2))?),
+                Some(g1.alloc_zeroed(max_blk * (h / 16))?),
                 Some(g1.alloc_zeroed(DFLASH_NUM_SLOTS * (h / 32) * 4)?),
                 Some(g1.alloc_zeroed(DFLASH_NUM_SLOTS * Q2_SCREEN_CTAS * 2 * 4)?),
                 Some(g1.alloc_zeroed(DFLASH_NUM_SLOTS * Q2_SCREEN_CTAS * 2 * 4)?),
-                Some(g1.alloc_zeroed(DFLASH_NUM_SLOTS * Q2_SCREEN_CTAS * 4 * 4)?),
-                Some(g1.alloc_zeroed(DFLASH_NUM_SLOTS * Q2_SCREEN_CTAS * 4 * 4)?),
+                Some(g1.alloc_zeroed(max_sl * Q2_SCREEN_CTAS * 4 * 4)?),
+                Some(g1.alloc_zeroed(max_sl * Q2_SCREEN_CTAS * 4 * 4)?),
             )
         } else {
             (None, None, None, None, None, None, None, None)
@@ -1022,22 +1061,22 @@ impl DFlash2Engine {
             ctx_x_bf16: gpu0.alloc_zeroed(4 * h * 2)?,
             ctx_h: gpu0.alloc_zeroed(MAX_CHUNK_M * h * 2)?,
             ctx_kv: gpu0.alloc_zeroed(MAX_CHUNK_M * 2 * kv_full * 2)?,
-            pos_dev: gpu0.alloc_zeroed(4)?,
-            anchor_dev: gpu0.alloc_zeroed(4)?,
+            pos_dev: gpu0.alloc_zeroed(8 * 4)?,
+            anchor_dev: gpu0.alloc_zeroed(4 * 4)?,
             xq: gpu0.alloc_zeroed(DFLASH_NUM_SLOTS * h)?,
             x_scale: Buf::empty(gpu0.ctx),
             x_gsum: Buf::empty(gpu0.ctx),
-            x_u8: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * (max_blk_k / 2))?,
-            x_sf: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * (max_blk_k / 16))?,
-            res: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * h * 2)?,
-            x_norm: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * h * 2)?,
-            conv_coeff: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * 4 * ng_conv * 4)?,
-            qkv_blk: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * (q_full + 2 * kv_full) * 2)?,
-            q_rot: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * q_full * 2)?,
-            df_part_o: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * n_q * DFLASH_ATTN_SPLITS * 128 * 4)?,
-            df_part_ml: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * n_q * DFLASH_ATTN_SPLITS * 2 * 4)?,
-            sub_out: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * h * 2)?,
-            mlp_gu_out: gpu0.alloc_zeroed(DFLASH_BLOCK_SIZE * gu_cols * 2)?,
+            x_u8: gpu0.alloc_zeroed(max_blk * (max_blk_k / 2))?,
+            x_sf: gpu0.alloc_zeroed(max_blk * (max_blk_k / 16))?,
+            res: gpu0.alloc_zeroed(max_blk * h * 2)?,
+            x_norm: gpu0.alloc_zeroed(max_blk * h * 2)?,
+            conv_coeff: gpu0.alloc_zeroed(max_blk * 4 * ng_conv * 4)?,
+            qkv_blk: gpu0.alloc_zeroed(max_blk * (q_full + 2 * kv_full) * 2)?,
+            q_rot: gpu0.alloc_zeroed(max_blk * q_full * 2)?,
+            df_part_o: gpu0.alloc_zeroed(max_blk * n_q * DFLASH_ATTN_SPLITS * 128 * 4)?,
+            df_part_ml: gpu0.alloc_zeroed(max_blk * n_q * DFLASH_ATTN_SPLITS * 2 * 4)?,
+            sub_out: gpu0.alloc_zeroed(max_blk * h * 2)?,
+            mlp_gu_out: gpu0.alloc_zeroed(max_blk * gu_cols * 2)?,
             g1_gu_out,
             g1_dn_xq: None,
             g1_dn_x_scale: None,
@@ -1049,16 +1088,16 @@ impl DFlash2Engine {
             q2_gsum32: gpu0.alloc_zeroed(DFLASH_NUM_SLOTS * (h / 32) * 4)?,
             q2_cand_val: gpu0.alloc_zeroed(DFLASH_NUM_SLOTS * Q2_SCREEN_CTAS * 2 * 4)?,
             q2_cand_id: gpu0.alloc_zeroed(DFLASH_NUM_SLOTS * Q2_SCREEN_CTAS * 2 * 4)?,
-            tk_part_v: gpu0.alloc_zeroed(DFLASH_NUM_SLOTS * Q2_SCREEN_CTAS * 4 * 4)?,
-            tk_part_i: gpu0.alloc_zeroed(DFLASH_NUM_SLOTS * Q2_SCREEN_CTAS * 4 * 4)?,
-            tk_v0: gpu0.alloc_zeroed(DFLASH_NUM_SLOTS * DFLASH_TOP_K * 4)?,
-            tk_i0: gpu0.alloc_zeroed(DFLASH_NUM_SLOTS * DFLASH_TOP_K * 4)?,
-            cand_v: gpu0.alloc_zeroed(DFLASH_NUM_SLOTS * DFLASH_TOP_K * 4)?,
-            cand_i: gpu0.alloc_zeroed(DFLASH_NUM_SLOTS * DFLASH_TOP_K * 4)?,
-            proj_h: gpu0.alloc_zeroed(DFLASH_NUM_SLOTS * 256 * 4)?,
-            scores: gpu0.alloc_zeroed(DFLASH_NUM_SLOTS * DFLASH_TOP_K * DFLASH_TOP_K * 4)?,
-            host_cand_i: HostBuf::new(DFLASH_NUM_SLOTS * DFLASH_TOP_K * 4, false)?,
-            host_scores: HostBuf::new(DFLASH_NUM_SLOTS * DFLASH_TOP_K * DFLASH_TOP_K * 4, false)?,
+            tk_part_v: gpu0.alloc_zeroed(max_sl * Q2_SCREEN_CTAS * 4 * 4)?,
+            tk_part_i: gpu0.alloc_zeroed(max_sl * Q2_SCREEN_CTAS * 4 * 4)?,
+            tk_v0: gpu0.alloc_zeroed(max_sl * DFLASH_TOP_K * 4)?,
+            tk_i0: gpu0.alloc_zeroed(max_sl * DFLASH_TOP_K * 4)?,
+            cand_v: gpu0.alloc_zeroed(max_sl * DFLASH_TOP_K * 4)?,
+            cand_i: gpu0.alloc_zeroed(max_sl * DFLASH_TOP_K * 4)?,
+            proj_h: gpu0.alloc_zeroed(max_blk * 256 * 4)?,
+            scores: gpu0.alloc_zeroed(max_sl * DFLASH_TOP_K * DFLASH_TOP_K * 4)?,
+            host_cand_i: HostBuf::new(max_sl * DFLASH_TOP_K * 4, false)?,
+            host_scores: HostBuf::new(max_sl * DFLASH_TOP_K * DFLASH_TOP_K * 4, false)?,
             g1_xq,
             g1_x_scale: None,
             g1_x_gsum: None,
@@ -1069,8 +1108,10 @@ impl DFlash2Engine {
             g1_q2_cand_id,
             g1_tk_part_v,
             g1_tk_part_i,
-            draft_graph_g0: [None, None],
+            draft_graph_g0: [None, None, None, None],
             draft_graph_g1: None,
+            draft_batch_g0: [None, None, None],
+            draft_batch_g1: [None, None, None],
             ring_log_ctx_h: Vec::new(),
             ring_log_len: 0,
         };
@@ -1466,6 +1507,112 @@ impl DFlash2Engine {
                     Arg::P(dl.v_ring.ptr),
                     Arg::P(pos_dev_ptr),
                     Arg::I(0),
+                    Arg::I(n_kv as i32),
+                    Arg::I(SWA_RING_CAP as i32),
+                    Arg::F(500000.0f32),
+                    Arg::F(self.cfg.rms_norm_eps),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// CUDA-Graph-capturable overlapped DFlash-2 context commit reading BOTH `pos` and `slot`
+    /// dynamically from device pointers (for `B in {2, 3, 4}` arbitrary-slot continuous batching!).
+    pub fn enqueue_commit_context_side_dyn(
+        &self,
+        gpu: &Gpu,
+        taps_ptr: u64,
+        pos_dev_ptr: u64,
+        slot_dev_ptr: u64,
+        n_tokens: usize,
+    ) -> Result<()> {
+        assert!(self.is_nvfp4);
+        let h = self.cfg.hidden_size;
+        let q_full = self.cfg.num_attention_heads * self.cfg.head_dim;
+        let kv_full = self.cfg.num_key_value_heads * self.cfg.head_dim;
+        let n_kv = self.cfg.num_key_value_heads;
+        let ring_slot_elems = (self.ring_slot_bytes / 2) as u64;
+
+        let fc_nv = self.fc.as_nvfp4();
+        if n_tokens > 4 {
+            let n_blks = ((n_tokens * (5 * h / 16)) as u32).div_ceil(256);
+            gpu.launch_side(
+                self.k.quant_bf16_to_nvfp4,
+                (n_blks, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(taps_ptr),
+                    Arg::P(self.ctx_x_u8.ptr),
+                    Arg::P(self.ctx_x_sf.ptr),
+                    Arg::I(n_tokens as i32),
+                    Arg::I((5 * h) as i32),
+                ],
+            )?;
+        }
+        self.launch_nvfp4_on(
+            gpu,
+            true,
+            fc_nv.w_u8.ptr,
+            fc_nv.w_sf_tm.ptr,
+            fc_nv.tile_gscale.ptr,
+            self.ctx_x_u8.ptr,
+            self.ctx_x_sf.ptr,
+            taps_ptr,
+            self.ctx_h.ptr,
+            n_tokens,
+            h,
+            5 * h,
+        )?;
+        let bf16_ptr = if n_tokens <= 4 { self.ctx_x_bf16.ptr } else { 0 };
+        gpu.launch_side(
+            self.k.rmsnorm_quant_nvfp4,
+            (n_tokens as u32, 1, 1),
+            256,
+            0,
+            &[
+                Arg::P(self.ctx_h.ptr),
+                Arg::P(self.hidden_norm.ptr),
+                Arg::P(self.ctx_x_u8.ptr),
+                Arg::P(self.ctx_x_sf.ptr),
+                Arg::P(bf16_ptr),
+                Arg::I(h as i32),
+                Arg::F(self.cfg.rms_norm_eps),
+            ],
+        )?;
+        let kv_w_off = (q_full * (h / 2)) as u64;
+        let kv_g_off = ((q_full / 16) * 4) as u64;
+        for l in 0..self.layers.len() {
+            let dl = &self.layers[l];
+            let qkv_nv = dl.qkv_proj.as_nvfp4();
+            self.launch_nvfp4_on(
+                gpu,
+                true,
+                qkv_nv.w_u8.ptr + kv_w_off,
+                dl.kv_w_sf_tm.as_ref().unwrap().ptr,
+                qkv_nv.tile_gscale.ptr + kv_g_off,
+                self.ctx_x_u8.ptr,
+                self.ctx_x_sf.ptr,
+                bf16_ptr,
+                self.ctx_kv.ptr,
+                n_tokens,
+                2 * kv_full,
+                h,
+            )?;
+            gpu.launch_side(
+                self.k.dflash_ctx_kv_write_dyn,
+                (n_kv as u32, n_tokens as u32, 1),
+                128,
+                0,
+                &[
+                    Arg::P(self.ctx_kv.ptr),
+                    Arg::P(dl.k_norm.ptr),
+                    Arg::P(dl.k_ring.ptr),
+                    Arg::P(dl.v_ring.ptr),
+                    Arg::P(pos_dev_ptr),
+                    Arg::P(slot_dev_ptr),
+                    Arg::U64(ring_slot_elems),
                     Arg::I(n_kv as i32),
                     Arg::I(SWA_RING_CAP as i32),
                     Arg::F(500000.0f32),
@@ -3207,6 +3354,654 @@ impl DFlash2Engine {
             q_probs,
             scores,
         })
+    }
+
+    /// Batched GPU1 companion pass for `batch_n in 2..=4` (`M = 32/48/64` MLP + `N = 30/45/60` lm_head)!
+    fn enqueue_g1_draft_batch(
+        &self,
+        gpu1: &Gpu,
+        lm_head_hi: &QuantMatrix,
+        vocab_offset: usize,
+        ex: &Tp2Exchange,
+        flag_val: u32,
+        batch_n: usize,
+    ) -> Result<()> {
+        assert!(self.is_nvfp4 && (2..=4).contains(&batch_n));
+        let k1 = self.k_g1.as_ref().unwrap();
+        let h = self.cfg.hidden_size;
+        let m = batch_n * DFLASH_BLOCK_SIZE;
+        let n_slots = batch_n * DFLASH_NUM_SLOTS;
+        let xu1 = self.g1_x_u8.as_ref().unwrap();
+        let xs1 = self.g1_x_sf.as_ref().unwrap();
+        let gu = self.g1_gu_out.as_ref().unwrap();
+        let dn_u8 = self.g1_dn_x_u8.as_ref().unwrap();
+        let dn_sf = self.g1_dn_x_sf.as_ref().unwrap();
+        let sub_out = self.g1_sub_out.as_ref().unwrap();
+
+        let pull_nv = |rows: usize, slot: usize| -> Result<()> {
+            gpu1.wait_value(ex.flag_g0_to_g1(slot), flag_val)?;
+            let n_u4 = ((rows * (h / 2)) / 16) as u32;
+            gpu1.launch(
+                k1.tp2_pull_df_nvfp4_to_vram,
+                (n_u4.div_ceil(256), 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(ex.df_xq_g0_to_g1()),
+                    Arg::P(ex.df_xq_g0_to_g1() + DF_NVFP4_SF_OFFSET as u64),
+                    Arg::P(xu1.ptr),
+                    Arg::P(xs1.ptr),
+                    Arg::I(rows as i32),
+                    Arg::I(h as i32),
+                ],
+            )
+        };
+
+        for (l, dl) in self.layers.iter().enumerate() {
+            let w_gu = dl.peer_gu.as_ref().unwrap().as_nvfp4();
+            let w_dn = dl.peer_dn.as_ref().unwrap().as_nvfp4();
+            let slot = SYNC_SLOT_DF_MLP + l;
+            let ping = l & 1;
+            let peer_i = w_gu.n / 2;
+            pull_nv(m, slot)?;
+            if m <= 32 {
+                gpu1.launch(
+                    k1.gemm_nvfp4_mma_m32_bn64,
+                    ((w_gu.n / 64) as u32, 1, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(w_gu.w_u8.ptr), Arg::P(w_gu.w_sf_tm.ptr), Arg::P(w_gu.tile_gscale.ptr),
+                        Arg::P(xu1.ptr), Arg::P(xs1.ptr), Arg::P(gu.ptr),
+                        Arg::I(m as i32), Arg::I(w_gu.n as i32), Arg::I(h as i32),
+                    ],
+                )?;
+            } else {
+                gpu1.launch(
+                    k1.gemm_nvfp4_mma_m64_bn64,
+                    (1, (w_gu.n / 64) as u32, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(w_gu.w_u8.ptr), Arg::P(w_gu.w_sf_tm.ptr), Arg::P(w_gu.tile_gscale.ptr),
+                        Arg::P(xu1.ptr), Arg::P(xs1.ptr), Arg::P(gu.ptr),
+                        Arg::I(m as i32), Arg::I(w_gu.n as i32), Arg::I(h as i32),
+                    ],
+                )?;
+            }
+            gpu1.launch(
+                k1.swiglu_quant_nvfp4,
+                (m as u32, 1, 1),
+                512,
+                0,
+                &[
+                    Arg::P(gu.ptr), Arg::P(dn_u8.ptr), Arg::P(dn_sf.ptr),
+                    Arg::P(0), Arg::I(peer_i as i32),
+                ],
+            )?;
+            let buf = ex.buf_g1_to_g0(ping);
+            if m <= 32 {
+                gpu1.launch(
+                    k1.gemm_nvfp4_mma_m32_bn64_q8,
+                    ((w_dn.n / 64) as u32, 1, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(w_dn.w_u8.ptr), Arg::P(w_dn.w_sf_tm.ptr), Arg::P(w_dn.tile_gscale.ptr),
+                        Arg::P(dn_u8.ptr), Arg::P(dn_sf.ptr), Arg::P(sub_out.ptr),
+                        Arg::I(m as i32), Arg::I(w_dn.n as i32), Arg::I(peer_i as i32),
+                        Arg::P(buf), Arg::P(buf + SLOT_SC_OFFSET as u64),
+                    ],
+                )?;
+            } else {
+                gpu1.launch(
+                    k1.gemm_nvfp4_mma_m64_bn64,
+                    (1, (w_dn.n / 64) as u32, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(w_dn.w_u8.ptr), Arg::P(w_dn.w_sf_tm.ptr), Arg::P(w_dn.tile_gscale.ptr),
+                        Arg::P(dn_u8.ptr), Arg::P(dn_sf.ptr), Arg::P(sub_out.ptr),
+                        Arg::I(m as i32), Arg::I(w_dn.n as i32), Arg::I(peer_i as i32),
+                    ],
+                )?;
+                gpu1.launch(
+                    k1.tp2_publish_q8_wc,
+                    (((h * m) as u32).div_ceil(1024), 1, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(sub_out.ptr),
+                        Arg::P(buf),
+                        Arg::P(buf + SLOT_SC_OFFSET as u64),
+                        Arg::I((h * m) as i32),
+                    ],
+                )?;
+            }
+            gpu1.write_value(ex.flag_g1_to_g0(slot), flag_val)?;
+        }
+
+        pull_nv(n_slots, SYNC_SLOT_DF_XQ)?;
+        let lm_nv = lm_head_hi.as_nvfp4();
+        let pv = self.g1_tk_part_v.as_ref().unwrap();
+        let pi = self.g1_tk_part_i.as_ref().unwrap();
+        let lm_ctas = gpu1.lm_head_ctas();
+        let lm_kern = if n_slots <= 32 {
+            k1.lm_head_nvfp4_mma_bm32_bn64_topk
+        } else {
+            k1.lm_head_nvfp4_mma_bm64_bn64_topk
+        };
+        gpu1.launch(
+            lm_kern,
+            (lm_ctas as u32, 1, 1),
+            128,
+            0,
+            &[
+                Arg::P(lm_nv.w_u8.ptr), Arg::P(lm_nv.w_sf_tm.ptr), Arg::P(lm_nv.tile_gscale.ptr),
+                Arg::P(xu1.ptr), Arg::P(xs1.ptr),
+                Arg::P(pv.ptr), Arg::P(pi.ptr),
+                Arg::I(n_slots as i32), Arg::I(lm_nv.n as i32), Arg::I(lm_nv.k as i32),
+                Arg::I(vocab_offset as i32), Arg::F(1.0f32), Arg::F(0.0f32),
+            ],
+        )?;
+        gpu1.launch(
+            k1.topk64_stage2,
+            (n_slots as u32, 1, 1),
+            256,
+            0,
+            &[
+                Arg::P(pv.ptr), Arg::P(pi.ptr),
+                Arg::P(ex.df_topk_val_g1()), Arg::P(ex.df_topk_id_g1()),
+                Arg::I((lm_ctas * 4) as i32), Arg::I(DFLASH_TOP_K as i32),
+            ],
+        )?;
+        gpu1.write_value(ex.flag_g1_to_g0(SYNC_SLOT_DF_TOPK), flag_val)
+    }
+
+    /// Batched GPU0 core for `batch_n in 2..=4` (`M = 32/48/64` in ONE weight read, CUDA-Graph capturable!).
+    fn enqueue_draft_batch_g0(
+        &self,
+        gpu0: &Gpu,
+        lm_head_lo: &QuantMatrix,
+        ex: Option<&Tp2Exchange>,
+        flag_val: u32,
+        batch_n: usize,
+    ) -> Result<()> {
+        assert!(self.is_nvfp4 && (2..=4).contains(&batch_n));
+        let h = self.cfg.hidden_size;
+        let n_q = self.cfg.num_attention_heads;
+        let n_kv = self.cfg.num_key_value_heads;
+        let q_full = n_q * self.cfg.head_dim;
+        let kv_full = n_kv * self.cfg.head_dim;
+        let eps = self.cfg.rms_norm_eps;
+        let scale = 1.0f32 / (self.cfg.head_dim as f32).sqrt();
+        let kproj_out = 4 * (h / 16);
+        let base_side1_off = (2 * h * 2) as u64;
+        let m = batch_n * DFLASH_BLOCK_SIZE;
+        let n_slots = batch_n * DFLASH_NUM_SLOTS;
+        let ring_slot_elems = (self.ring_slot_bytes / 2) as u64;
+
+        let publish = |ex: &Tp2Exchange, rows: usize, slot: usize| -> Result<()> {
+            let n_u4 = ((rows * (h / 2)) / 16) as u32;
+            gpu0.launch(
+                self.k.tp2_publish_df_nvfp4_wc,
+                (n_u4.div_ceil(256), 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.x_u8.ptr),
+                    Arg::P(self.x_sf.ptr),
+                    Arg::P(ex.df_xq_g0_to_g1()),
+                    Arg::P(ex.df_xq_g0_to_g1() + DF_NVFP4_SF_OFFSET as u64),
+                    Arg::I(rows as i32),
+                    Arg::I(h as i32),
+                ],
+            )?;
+            gpu0.write_value(ex.flag_g0_to_g1(slot), flag_val)
+        };
+
+        gpu0.launch(
+            self.k.dflash_init_block_res,
+            (m as u32, 1, 1),
+            256,
+            0,
+            &[
+                Arg::P(self.anchor_emb_dev.ptr),
+                Arg::P(self.mask_emb_dev.ptr),
+                Arg::P(self.res.ptr),
+                Arg::I(h as i32),
+            ],
+        )?;
+
+        let (u_ptr, s_ptr) = if self.use_q_kproj { (self.x_u8.ptr, self.x_sf.ptr) } else { (0, 0) };
+        gpu0.launch(
+            self.k.dflash_rmsnorm_bf16_nvfp4,
+            (m as u32, 1, 1),
+            256,
+            0,
+            &[
+                Arg::P(self.res.ptr),
+                Arg::P(self.layers[0].in_norm.ptr),
+                Arg::P(self.x_norm.ptr),
+                Arg::P(u_ptr),
+                Arg::P(s_ptr),
+                Arg::I(h as i32),
+                Arg::F(eps),
+            ],
+        )?;
+
+        for l in 0..self.layers.len() {
+            let dl = &self.layers[l];
+            match &dl.attn_kproj_q {
+                Some(QuantMatrix::Nvfp4(kp)) => {
+                    gpu0.launch(
+                        self.k.gemm_nvfp4_mma_m32_bn64_f32,
+                        ((kproj_out as u32).div_ceil(64), (m as u32).div_ceil(32), 1),
+                        128,
+                        0,
+                        &[
+                            Arg::P(kp.w_u8.ptr), Arg::P(kp.w_sf_tm.ptr), Arg::P(kp.tile_gscale.ptr),
+                            Arg::P(self.x_u8.ptr), Arg::P(self.x_sf.ptr), Arg::P(self.conv_coeff.ptr),
+                            Arg::I(m as i32), Arg::I(kproj_out as i32), Arg::I(h as i32),
+                        ],
+                    )?;
+                }
+                _ => {
+                    gpu0.gemm_bf16(
+                        self.x_norm.ptr,
+                        dl.attn_kproj.as_ref().unwrap().ptr,
+                        self.conv_coeff.ptr,
+                        m,
+                        h,
+                        kproj_out,
+                        kproj_out,
+                    )?;
+                }
+            }
+            gpu0.launch(
+                self.k.dflash_conv_prepare_quant_nvfp4,
+                (m as u32, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.x_norm.ptr), Arg::P(self.conv_coeff.ptr), Arg::P(dl.attn_base.ptr),
+                    Arg::P(self.x_u8.ptr), Arg::P(self.x_sf.ptr), Arg::I(h as i32),
+                ],
+            )?;
+            let qkv_nv = dl.qkv_proj.as_nvfp4();
+            self.launch_nvfp4_on(
+                gpu0, false, qkv_nv.w_u8.ptr, qkv_nv.w_sf_tm.ptr, qkv_nv.tile_gscale.ptr,
+                self.x_u8.ptr, self.x_sf.ptr, 0, self.qkv_blk.ptr,
+                m, q_full + 2 * kv_full, h,
+            )?;
+            gpu0.launch(
+                self.k.dflash_block_qk_norm_rope,
+                ((n_q + n_kv) as u32, m as u32, 1),
+                128,
+                0,
+                &[
+                    Arg::P(self.qkv_blk.ptr), Arg::P(dl.q_norm.ptr), Arg::P(dl.k_norm.ptr),
+                    Arg::P(self.q_rot.ptr), Arg::P(dl.k_blk.ptr), Arg::P(dl.v_blk.ptr),
+                    Arg::P(self.pos_dev.ptr), Arg::I(n_q as i32), Arg::I(n_kv as i32),
+                    Arg::F(500000.0f32), Arg::F(eps),
+                ],
+            )?;
+            gpu0.launch(
+                self.k.dflash_bidir_attn_tc_s1_b,
+                (n_kv as u32, (batch_n * 4) as u32, DFLASH_ATTN_SPLITS as u32),
+                128,
+                0,
+                &[
+                    Arg::P(self.q_rot.ptr), Arg::P(dl.k_ring.ptr), Arg::P(dl.v_ring.ptr),
+                    Arg::P(dl.k_blk.ptr), Arg::P(dl.v_blk.ptr),
+                    Arg::P(self.df_part_o.ptr), Arg::P(self.df_part_ml.ptr),
+                    Arg::P(self.pos_dev.ptr), Arg::I(n_q as i32), Arg::I(n_kv as i32),
+                    Arg::I(SWA_RING_CAP as i32), Arg::I(self.cfg.sliding_window as i32), Arg::F(scale),
+                    Arg::U64(ring_slot_elems),
+                ],
+            )?;
+            gpu0.launch(
+                self.k.dflash_attn_merge_quant_nvfp4,
+                (m as u32, 1, 1),
+                512,
+                0,
+                &[
+                    Arg::P(self.df_part_o.ptr), Arg::P(self.df_part_ml.ptr),
+                    Arg::P(self.x_u8.ptr), Arg::P(self.x_sf.ptr),
+                    Arg::I(n_q as i32), Arg::I(DFLASH_ATTN_SPLITS as i32),
+                ],
+            )?;
+            let o_nv = dl.o_proj.as_nvfp4();
+            self.launch_nvfp4_on(
+                gpu0, false, o_nv.w_u8.ptr, o_nv.w_sf_tm.ptr, o_nv.tile_gscale.ptr,
+                self.x_u8.ptr, self.x_sf.ptr, 0, self.sub_out.ptr,
+                m, h, q_full,
+            )?;
+            let q_mode_attn = if self.use_q_kproj { 2i32 } else { 0i32 };
+            gpu0.launch(
+                self.k.dflash_conv_finish_add_rmsnorm_nvfp4,
+                (m as u32, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.sub_out.ptr), Arg::P(self.conv_coeff.ptr),
+                    Arg::P(dl.attn_base.ptr + base_side1_off), Arg::P(self.res.ptr),
+                    Arg::P(dl.post_norm.ptr), Arg::P(self.x_norm.ptr),
+                    Arg::P(self.x_u8.ptr), Arg::P(self.x_sf.ptr),
+                    Arg::I(h as i32), Arg::F(eps), Arg::I(q_mode_attn),
+                ],
+            )?;
+
+            match &dl.mlp_kproj_q {
+                Some(QuantMatrix::Nvfp4(kp)) => {
+                    gpu0.launch(
+                        self.k.gemm_nvfp4_mma_m32_bn64_f32,
+                        ((kproj_out as u32).div_ceil(64), (m as u32).div_ceil(32), 1),
+                        128,
+                        0,
+                        &[
+                            Arg::P(kp.w_u8.ptr), Arg::P(kp.w_sf_tm.ptr), Arg::P(kp.tile_gscale.ptr),
+                            Arg::P(self.x_u8.ptr), Arg::P(self.x_sf.ptr), Arg::P(self.conv_coeff.ptr),
+                            Arg::I(m as i32), Arg::I(kproj_out as i32), Arg::I(h as i32),
+                        ],
+                    )?;
+                }
+                _ => {
+                    gpu0.gemm_bf16(
+                        self.x_norm.ptr,
+                        dl.mlp_kproj.as_ref().unwrap().ptr,
+                        self.conv_coeff.ptr,
+                        m,
+                        h,
+                        kproj_out,
+                        kproj_out,
+                    )?;
+                }
+            }
+            let sync_slot = SYNC_SLOT_DF_MLP + l;
+            let local_i = dl.mlp_gu.n() / 2;
+            gpu0.launch(
+                self.k.dflash_conv_prepare_quant_nvfp4,
+                (m as u32, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.x_norm.ptr), Arg::P(self.conv_coeff.ptr), Arg::P(dl.mlp_base.ptr),
+                    Arg::P(self.x_u8.ptr), Arg::P(self.x_sf.ptr), Arg::I(h as i32),
+                ],
+            )?;
+            if let Some(ex) = ex {
+                publish(ex, m, sync_slot)?;
+            }
+            let gu_nv = dl.mlp_gu.as_nvfp4();
+            self.launch_nvfp4_on(
+                gpu0, false, gu_nv.w_u8.ptr, gu_nv.w_sf_tm.ptr, gu_nv.tile_gscale.ptr,
+                self.x_u8.ptr, self.x_sf.ptr, 0, self.mlp_gu_out.ptr,
+                m, gu_nv.n, h,
+            )?;
+            gpu0.launch(
+                self.k.swiglu_quant_nvfp4,
+                (m as u32, 1, 1),
+                512,
+                0,
+                &[
+                    Arg::P(self.mlp_gu_out.ptr), Arg::P(self.x_u8.ptr), Arg::P(self.x_sf.ptr),
+                    Arg::P(0), Arg::I(local_i as i32),
+                ],
+            )?;
+            let dn_nv = dl.mlp_dn.as_nvfp4();
+            self.launch_nvfp4_on(
+                gpu0, false, dn_nv.w_u8.ptr, dn_nv.w_sf_tm.ptr, dn_nv.tile_gscale.ptr,
+                self.x_u8.ptr, self.x_sf.ptr, 0, self.sub_out.ptr,
+                m, h, local_i,
+            )?;
+            if let Some(ex) = ex {
+                let ping = l & 1;
+                let peer_buf = ex.buf_g1_to_g0(ping);
+                gpu0.wait_value(ex.flag_g1_to_g0(sync_slot), flag_val)?;
+                gpu0.launch(
+                    self.k.tp2_add_q8_to_bf16_inplace,
+                    (m as u32, 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(self.sub_out.ptr),
+                        Arg::P(peer_buf),
+                        Arg::P(peer_buf + SLOT_SC_OFFSET as u64),
+                        Arg::I(h as i32),
+                    ],
+                )?;
+            }
+            let is_last = l + 1 == self.layers.len();
+            let next_norm_ptr = if is_last { self.norm.ptr } else { self.layers[l + 1].in_norm.ptr };
+            let q_mode_mlp = if is_last { 1i32 } else if self.use_q_kproj { 2i32 } else { 0i32 };
+            gpu0.launch(
+                self.k.dflash_conv_finish_add_rmsnorm_nvfp4,
+                (m as u32, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.sub_out.ptr), Arg::P(self.conv_coeff.ptr),
+                    Arg::P(dl.mlp_base.ptr + base_side1_off), Arg::P(self.res.ptr),
+                    Arg::P(next_norm_ptr), Arg::P(self.x_norm.ptr),
+                    Arg::P(self.x_u8.ptr), Arg::P(self.x_sf.ptr),
+                    Arg::I(h as i32), Arg::F(eps), Arg::I(q_mode_mlp),
+                ],
+            )?;
+        }
+
+        // 2-GPU split NVFP4 lm_head across all `n_slots = B * 15` rows in ONE single weight pass!
+        let nv = lm_head_lo.as_nvfp4();
+        let lm_ctas = gpu0.lm_head_ctas();
+        let lm_kern = if n_slots <= 32 {
+            self.k.lm_head_nvfp4_mma_bm32_bn64_topk
+        } else {
+            self.k.lm_head_nvfp4_mma_bm64_bn64_topk
+        };
+        if let Some(ex) = ex {
+            publish(ex, n_slots, SYNC_SLOT_DF_XQ)?;
+            gpu0.launch(
+                lm_kern,
+                (lm_ctas as u32, 1, 1),
+                128,
+                0,
+                &[
+                    Arg::P(nv.w_u8.ptr), Arg::P(nv.w_sf_tm.ptr), Arg::P(nv.tile_gscale.ptr),
+                    Arg::P(self.x_u8.ptr), Arg::P(self.x_sf.ptr),
+                    Arg::P(self.tk_part_v.ptr), Arg::P(self.tk_part_i.ptr),
+                    Arg::I(n_slots as i32), Arg::I(nv.n as i32), Arg::I(nv.k as i32),
+                    Arg::I(0), Arg::F(1.0f32), Arg::F(0.0f32),
+                ],
+            )?;
+            gpu0.launch(
+                self.k.topk64_stage2,
+                (n_slots as u32, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.tk_part_v.ptr), Arg::P(self.tk_part_i.ptr),
+                    Arg::P(self.tk_v0.ptr), Arg::P(self.tk_i0.ptr),
+                    Arg::I((lm_ctas * 4) as i32), Arg::I(DFLASH_TOP_K as i32),
+                ],
+            )?;
+            gpu0.gemm_bf16(self.x_norm.ptr, self.sel_hproj.ptr, self.proj_h.ptr, m, h, 256, 256)?;
+            gpu0.wait_value(ex.flag_g1_to_g0(SYNC_SLOT_DF_TOPK), flag_val)?;
+            gpu0.launch(
+                self.k.dflash_merge_two_halves_top16,
+                (n_slots as u32, 1, 1),
+                32,
+                0,
+                &[
+                    Arg::P(self.tk_v0.ptr), Arg::P(self.tk_i0.ptr),
+                    Arg::P(ex.df_topk_val_g1()), Arg::P(ex.df_topk_id_g1()),
+                    Arg::P(self.cand_v.ptr), Arg::P(self.cand_i.ptr),
+                ],
+            )?;
+        } else {
+            gpu0.launch(
+                lm_kern,
+                (lm_ctas as u32, 1, 1),
+                128,
+                0,
+                &[
+                    Arg::P(nv.w_u8.ptr), Arg::P(nv.w_sf_tm.ptr), Arg::P(nv.tile_gscale.ptr),
+                    Arg::P(self.x_u8.ptr), Arg::P(self.x_sf.ptr),
+                    Arg::P(self.tk_part_v.ptr), Arg::P(self.tk_part_i.ptr),
+                    Arg::I(n_slots as i32), Arg::I(nv.n as i32), Arg::I(nv.k as i32),
+                    Arg::I(0), Arg::F(1.0f32), Arg::F(0.0f32),
+                ],
+            )?;
+            gpu0.launch(
+                self.k.topk64_stage2,
+                (n_slots as u32, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.tk_part_v.ptr), Arg::P(self.tk_part_i.ptr),
+                    Arg::P(self.cand_v.ptr), Arg::P(self.cand_i.ptr),
+                    Arg::I((lm_ctas * 4) as i32), Arg::I(DFLASH_TOP_K as i32),
+                ],
+            )?;
+            gpu0.gemm_bf16(self.x_norm.ptr, self.sel_hproj.ptr, self.proj_h.ptr, m, h, 256, 256)?;
+        }
+
+        gpu0.launch(
+            self.k.dflash_selector_scores_b,
+            (DFLASH_NUM_SLOTS as u32, batch_n as u32, 1),
+            256,
+            0,
+            &[
+                Arg::P(self.sel_pred.dev_ptr()),
+                Arg::P(self.sel_succ.dev_ptr()),
+                Arg::P(self.proj_h.ptr),
+                Arg::P(self.cand_i.ptr),
+                Arg::P(self.cand_v.ptr),
+                Arg::P(self.anchor_dev.ptr),
+                Arg::P(self.scores.ptr),
+            ],
+        )?;
+        let cand_slice = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.host_cand_i.host_ptr() as *mut i32,
+                n_slots * DFLASH_TOP_K,
+            )
+        };
+        let score_slice = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.host_scores.host_ptr() as *mut f32,
+                n_slots * DFLASH_TOP_K * DFLASH_TOP_K,
+            )
+        };
+        gpu0.dtoh_async(cand_slice, self.cand_i.ptr)?;
+        gpu0.dtoh_async(score_slice, self.scores.ptr)?;
+        Ok(())
+    }
+
+    /// Single-pass Batched DFlash-2 for `B in 2..=4` concurrent requests (`M=32/48/64` CUDA Graph)!
+    /// Cuts `B=2` draft latency from `6.3 ms -> ~3.7 ms` and `B=4` from `12.6 ms -> ~4.5 ms`!
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn draft_block_batch(
+        &mut self,
+        gpu0: &Gpu,
+        gpu1: Option<&Gpu>,
+        embed: &HostEmbedTable,
+        lm_head_lo: &QuantMatrix,
+        lm_head_hi: Option<&QuantMatrix>,
+        vocab_offset_hi: usize,
+        mut ex: Option<&mut Tp2Exchange>,
+        items: &[(usize, u32, usize, f32, [f32; DFLASH_NUM_SLOTS])],
+        use_graphs: bool,
+    ) -> Result<Vec<DraftBlockResult>> {
+        let b = items.len();
+        anyhow::ensure!((2..=4).contains(&b) && b <= self.batch_slots && self.is_nvfp4);
+        let h = self.cfg.hidden_size;
+        let mut anchors = [0u32; 4];
+        let mut pos_slot = [0i32; 8];
+        let mut anc_i32 = [0i32; 4];
+        for (bi, &(slot, anchor_id, block_pos, _, _)) in items.iter().enumerate() {
+            anyhow::ensure!(slot < self.batch_slots);
+            anchors[bi] = anchor_id;
+            pos_slot[bi] = block_pos as i32;
+            pos_slot[4 + bi] = slot as i32;
+            anc_i32[bi] = anchor_id as i32;
+        }
+        {
+            let dst: &mut [u16] = self.host_anchor_emb.as_mut_slice();
+            embed.gather_into(&anchors[..b], &mut dst[..b * h]);
+        }
+        gpu0.htod_ptr(self.anchor_emb_dev.ptr, self.host_anchor_emb.host_ptr(), b * h * 2)?;
+        gpu0.htod_async(self.pos_dev.ptr, &pos_slot)?;
+        gpu0.htod_async(self.anchor_dev.ptr, &anc_i32[..b])?;
+
+        let g_idx = b - 2;
+        if use_graphs {
+            if self.draft_batch_g0[g_idx].is_none() {
+                gpu0.begin_capture()?;
+                self.enqueue_draft_batch_g0(gpu0, lm_head_lo, ex.as_deref(), 1, b)?;
+                self.draft_batch_g0[g_idx] = Some(gpu0.end_capture()?);
+
+                if let (Some(g1), Some(lm_hi), Some(ex_ref)) = (gpu1, lm_head_hi, ex.as_deref()) {
+                    g1.begin_capture()?;
+                    self.enqueue_g1_draft_batch(g1, lm_hi, vocab_offset_hi, ex_ref, 1, b)?;
+                    self.draft_batch_g1[g_idx] = Some(g1.end_capture()?);
+                }
+            }
+            if let Some(ex_mut) = ex.as_deref_mut() {
+                unsafe {
+                    let flags = ex_mut.flags_buf.host_ptr();
+                    for layer in 0..self.layers.len() {
+                        let offset = (SYNC_SLOT_DF_MLP + layer) * 64;
+                        std::ptr::write_volatile(flags.add(crate::handoff::OFF_FLAGS_G0_TO_G1 + offset) as *mut u32, 0);
+                        std::ptr::write_volatile(flags.add(crate::handoff::OFF_FLAGS_G1_TO_G0 + offset) as *mut u32, 0);
+                    }
+                    std::ptr::write_volatile(flags.add(crate::handoff::OFF_FLAGS_G0_TO_G1 + SYNC_SLOT_DF_XQ * 64) as *mut u32, 0);
+                    std::ptr::write_volatile(flags.add(crate::handoff::OFF_FLAGS_G1_TO_G0 + SYNC_SLOT_DF_TOPK * 64) as *mut u32, 0);
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            if let (Some(g1), Some(gr1)) = (gpu1, self.draft_batch_g1[g_idx].as_ref()) {
+                g1.launch_graph(gr1)?;
+            }
+            gpu0.launch_graph(self.draft_batch_g0[g_idx].as_ref().unwrap())?;
+        } else {
+            let flag_val = ex.as_deref_mut().map(|e| e.next_epoch()).unwrap_or(1);
+            if let (Some(g1), Some(lm_hi), Some(ex_ref)) = (gpu1, lm_head_hi, ex.as_deref()) {
+                self.enqueue_g1_draft_batch(g1, lm_hi, vocab_offset_hi, ex_ref, flag_val, b)?;
+            }
+            self.enqueue_draft_batch_g0(gpu0, lm_head_lo, ex.as_deref(), flag_val, b)?;
+        }
+
+        gpu0.sync()?;
+        if let Some(g1) = gpu1 {
+            g1.sync()?;
+        }
+
+        let cands_raw: &[i32] = self.host_cand_i.as_slice();
+        let scores_raw: &[f32] = self.host_scores.as_slice();
+        let mut results = Vec::with_capacity(b);
+        for (bi, &(_, _, _, temperature, ref uniforms)) in items.iter().enumerate() {
+            let e_base = bi * DFLASH_NUM_SLOTS;
+            let mut cand_ids = [[0u32; DFLASH_TOP_K]; DFLASH_NUM_SLOTS];
+            let mut scores = [[[0.0f32; DFLASH_TOP_K]; DFLASH_TOP_K]; DFLASH_NUM_SLOTS];
+            for e in 0..DFLASH_NUM_SLOTS {
+                let ge = e_base + e;
+                for c in 0..DFLASH_TOP_K {
+                    cand_ids[e][c] = cands_raw[ge * DFLASH_TOP_K + c] as u32;
+                }
+                for p in 0..DFLASH_TOP_K {
+                    let base = (ge * DFLASH_TOP_K + p) * DFLASH_TOP_K;
+                    scores[e][p].copy_from_slice(&scores_raw[base..base + DFLASH_TOP_K]);
+                }
+            }
+            let (draft_ids, q_probs) = selector_markov_walk(&cand_ids, &scores, temperature, uniforms);
+            results.push(DraftBlockResult {
+                draft_ids,
+                cand_ids,
+                q_probs,
+                scores,
+            });
+        }
+        Ok(results)
     }
 
     /// 2-Step Confidence-Gated Chained DFlash-2 (breaks depth-15 ceiling -> depth-30 inside Verify-32!).

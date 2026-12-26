@@ -24,10 +24,10 @@ pub const FLAGS_CLEAR_BYTES: usize = OFF_FLAGS_G1_TO_G0 + MAX_SYNC_SLOTS * 64;
 // Vocab-sharded top-64 return buffer (GPU1 -> GPU0): [MAX_EXCHANGE_TOKENS, 64] f32 + i32
 pub const OFF_TOPK_VAL_G1: usize = (FLAGS_CLEAR_BYTES + 4095) & !4095;
 pub const OFF_TOPK_ID_G1: usize = OFF_TOPK_VAL_G1 + MAX_EXCHANGE_TOKENS * TOPK_EXCHANGE * 4;
-// DFlash-2 2-GPU split lm_head top-16 return buffer (GPU1 -> GPU0): [15, 16] f32 + i32
+// DFlash-2 2-GPU split lm_head top-16 return buffer (GPU1 -> GPU0): up to B=4 ([60, 16] f32 + i32 = 3840 B each!)
 pub const OFF_DF_TOPK_VAL_G1: usize = OFF_TOPK_ID_G1 + MAX_EXCHANGE_TOKENS * TOPK_EXCHANGE * 4;
-pub const OFF_DF_TOPK_ID_G1: usize = OFF_DF_TOPK_VAL_G1 + 1024;
-pub const FLAGS_TOTAL_BYTES: usize = OFF_DF_TOPK_ID_G1 + 1024 + 4096;
+pub const OFF_DF_TOPK_ID_G1: usize = OFF_DF_TOPK_VAL_G1 + 4096;
+pub const FLAGS_TOTAL_BYTES: usize = OFF_DF_TOPK_ID_G1 + 4096 + 4096;
 
 // Write-Combined payload buffer (128B PCIe bursts for BF16/Q8_0 activations + DFlash-2 xq!)
 // Two ping-pong BF16 buffers per direction: [2][MAX_EXCHANGE_TOKENS][HIDDEN_DIM] u16
@@ -37,12 +37,12 @@ pub const OFF_BUF_G0_TO_G1: usize = 0;
 pub const OFF_BUF_G1_TO_G0: usize = 2 * SLOT_BYTES;
 // Q8_0 scale plane inside each slot starts after `MAX_EXCHANGE_TOKENS * HIDDEN_DIM` bytes
 pub const SLOT_SC_OFFSET: usize = MAX_EXCHANGE_TOKENS * HIDDEN_DIM;
-// Shared DFlash activation broadcast (16 MLP rows or 15 lm_head rows, BF16/NVFP4/INT8), plus scales and group sums.
+// Shared DFlash activation broadcast (up to B=4 -> 64 MLP rows or 60 lm_head rows, BF16/NVFP4/INT8).
 pub const OFF_DF_XQ_G0_TO_G1: usize = OFF_BUF_G1_TO_G0 + 2 * SLOT_BYTES;
-pub const DF_NVFP4_SF_OFFSET: usize = 65536; // inside OFF_DF_XQ_G0_TO_G1: u8=0..53248, sf=65536..72192
-pub const OFF_DF_XSC_G0_TO_G1: usize = OFF_DF_XQ_G0_TO_G1 + 16 * HIDDEN_DIM * 2;
-pub const OFF_DF_XGS_G0_TO_G1: usize = OFF_DF_XSC_G0_TO_G1 + 256;
-pub const PAYLOAD_TOTAL_BYTES: usize = OFF_DF_XGS_G0_TO_G1 + 2048 + 4096;
+pub const DF_NVFP4_SF_OFFSET: usize = 262144; // u8 = up to 64*3328 = 212992 B; sf = up to 64*416 = 26624 B
+pub const OFF_DF_XSC_G0_TO_G1: usize = OFF_DF_XQ_G0_TO_G1 + 64 * HIDDEN_DIM * 2;
+pub const OFF_DF_XGS_G0_TO_G1: usize = OFF_DF_XSC_G0_TO_G1 + 1024;
+pub const PAYLOAD_TOTAL_BYTES: usize = OFF_DF_XGS_G0_TO_G1 + 8192 + 4096;
 
 // Dedicated sync slots for PP=2 micro-batched prefill, 2-GPU split DFlash-2 lm_head & Target lm_head
 pub const SYNC_SLOT_PP_MB0: usize = 400; // 400..431 (up to 32 concurrent micro-batches!)

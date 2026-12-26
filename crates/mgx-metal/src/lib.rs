@@ -1252,6 +1252,22 @@ impl MgxEngine {
     }
 
     #[allow(clippy::type_complexity)]
+    pub fn draft_block_batch(
+        &mut self,
+        _items: &[(usize, u32, usize, f32, [f32; DFLASH_NUM_SLOTS])],
+    ) -> Result<Vec<DraftBlockResult>> {
+        bail!("batched DFlash-2 drafting is CUDA-only")
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn forward_batch_tree16(
+        &mut self,
+        _items: &[(usize, usize, &[u32; 16], &[i32; 16], &[u16; 16])],
+    ) -> Result<Vec<Vec<(u32, f32)>>> {
+        bail!("B=2..4 batching is CUDA-only")
+    }
+
+    #[allow(clippy::type_complexity)]
     pub fn forward_batch2_tree16(
         &mut self,
         _pos0: usize,
