@@ -4,38 +4,53 @@ A fast Rust and CUDA inference server for [Meta Muse-Glimmer-1.5-30B](https://hu
 
 Up to 128K context, native 50-layer ViT-G/14 image understanding, thinking, strict JSON Schema output, tool calls, embedded WebUI, and continuous batching for up to 4 concurrent requests. One `2.27 GB` Docker image containing a single `16 MB` stripped Rust binary. No Python or `llama.cpp`.
 
-**Up to 764 tokens/s across 4 concurrent streams. [30B + DFlash-2 + vision in 17.7 GB of VRAM.](#gpu-memory)**
+**Up to 15.7× faster than standard decoding. [30B + DFlash-2 + vision in 17.7 GB of VRAM.](#gpu-memory)**
 
 ## Speed
 
 Measured on **2× RTX 5060 Ti 16 GB** over PCIe (no NVLink) with native Blackwell `sm_120a` NVFP4 weights, thinking always on (`effort=medium`), `--burst-edit`, and strict multilingual JSON validation across English, Spanish, Ukrainian, and Russian.
 
-| Workload | Aggregate | Per stream | Wall / notes |
-| --- | :---: | :---: | :---: |
-| Single stream (`B=1`, `MZE`) | **356–364 tok/s**<br><sub>peaked at 543 tok/s</sub> | **356–364 tok/s** | 12/12 PASS<br><sub>AL 10.3–10.4</sub> |
-| Single stream exact (`B=1`, `ZE` + `Wide64`) | **347 tok/s**<br><sub>peaked at 628 tok/s</sub> | **347 tok/s** | 12/12 PASS<br><sub>100% distribution-exact</sub> |
-| 2 concurrent (`B=2`, batched `M=32` DF2) | **493 tok/s** | **252–270 tok/s** | 7.12 s<br><sub>4/4 exact JSON</sub> |
-| 3 concurrent (`B=3`, batched `M=48` DF2) | **520 tok/s** | **210–226 tok/s** | 4.83 s<br><sub>3/3 exact JSON</sub> |
-| 4 concurrent (`B=4`, batched `M=64` DF2) | **764 tok/s**<br><sub>2.47× faster than serial</sub> | **189–208 tok/s** | **4.89 s**<br><sub>4/4 exact JSON</sub> |
-| 8 simultaneous (`B=4` sustained, 2 waves) | **736 tok/s** | **185–218 tok/s** | **9.94 s**<br><sub>8/8 exact JSON</sub> |
+Standard `M=1` autoregressive decoding (`48.6 tok/s`) → `muse-serve-fast` with DFlash-2 and batched CUDA Graphs:
 
-Cold prompt prefill runs at **3,980–4,150 tok/s** with dual-resident PP=2 enabled (`3,191 tok/s` in low-VRAM mode). Repeated system prompts or JSON schemas hit the host-RAM prefix cache in **30–35 ms** (0 VRAM), even after 1,000+ reasoning tokens.
+| Workload | Speedup | Per stream | Wall / notes |
+| --- | :---: | :---: | :---: |
+| Single stream (`B=1`, `MZE`) | **7.5×**<br><sub>48.6 → 364 tok/s</sub> | **356–364 tok/s**<br><sub>peaked at 543 tok/s</sub> | 12/12 PASS<br><sub>AL 10.3–10.4</sub> |
+| Single stream exact (`B=1`, `ZE` + `Wide64`) | **7.1×**<br><sub>48.6 → 347 tok/s</sub> | **347 tok/s**<br><sub>peaked at 628 tok/s</sub> | 12/12 PASS<br><sub>100% distribution-exact</sub> |
+| 2 concurrent (`B=2`, batched `M=32` DF2) | **10.1×**<br><sub>48.6 → 493 tok/s</sub> | **252–270 tok/s** | 7.12 s<br><sub>4/4 exact JSON</sub> |
+| 3 concurrent (`B=3`, batched `M=48` DF2) | **10.7×**<br><sub>48.6 → 520 tok/s</sub> | **210–226 tok/s** | 4.83 s<br><sub>3/3 exact JSON</sub> |
+| 4 concurrent (`B=4`, batched `M=64` DF2) | **15.7×**<br><sub>48.6 → 764 tok/s</sub> | **189–208 tok/s** | **4.89 s**<br><sub>4/4 exact JSON</sub> |
+| 8 simultaneous (`B=4` sustained, 2 waves) | **15.1×**<br><sub>48.6 → 736 tok/s</sub> | **185–218 tok/s** | **9.94 s**<br><sub>8/8 exact JSON</sub> |
+
+Initial engine baseline → current `muse-serve-fast` on the same 2× RTX 5060 Ti cards:
+
+| Metric | Gain | Before → After |
+| --- | :---: | :---: |
+| 4-request throughput (serial `B=1` → `B=4` batch) | **2.47×** | 309 → **764 tok/s**<br><sub>11.83 → 4.89 s wall</sub> |
+| Single-stream `MZE` (`eval-multi`, 12 tasks) | **1.22×** | 298 → **364 tok/s** |
+| Single-stream exact `ZE` (`eval-multi`, 12 tasks) | **1.16×** | 300 → **347 tok/s** |
+| Cold prefill `pp=512` (`PP2=1`) | **1.16×** | 3,438 → **3,980 tok/s**<br><sub>148.9 → 128.6 ms · 4,150 long doc</sub> |
+| Low-VRAM prefill `pp=512` (`PP2=0`) | **1.18×** | 2,711 → **3,191 tok/s**<br><sub>188.9 → 160.5 ms</sub> |
+| Repeated prompt TTFT (cold → `PrefixCache`) | **5.9× faster** | 163–217 → **28–35 ms**<br><sub>0 VRAM · survives 1,000+ thought tok</sub> |
+| DFlash-2 draft step | **1.37× faster** | 4.19 → **3.05 ms/step** |
+| Verify `M=32` / `M=64` step | **1.18× / 1.10×** | 31.9 → **27.0 ms** · 38.2 → **34.6 ms** |
+| `IQ3_S` prefill `pp=512` (L2-chunked cuBLAS TC) | **4.7×** *(TP2)* / **6.1×** *(1 GPU)* | 224 → **1,060** / 118 → **722 tok/s** |
 
 Image understanding streams the 50-layer ViT-G/14 projector from host RAM in **420–480 ms per image** (`0 ms` on 16-entry cache hit) with **0% slowdown** on text decoding.
 
 ## GPU memory
 
-By default, `compose.yaml` sets `MGX_PP2_PREFILL=0` and `MGX_VISION_HOST=1`. That frees **7.2 GiB of VRAM** from the target model and runs the `1.6 GB` GGUF vision encoder in just **124 MB of permanent GPU memory** while keeping **100% of decode speed**.
+By default, `compose.yaml` sets `MGX_PP2_PREFILL=0` and `MGX_VISION_HOST=1`. That cuts **8.7 GB** from the initial NVFP4 32K baseline (`25.44 → 16.72 GB`), drops live 64K `B=4` + vision VRAM from **25.0 → 17.7 GB** (`-7.2 GiB`), and runs the `1.65 GB` GGUF vision encoder in **124 MB of permanent GPU memory** while keeping **100% of decode speed**.
 
-| Format & mode | Total VRAM | Decode (`B=1` / `B=4`) | Cold prefill | Pass / JSON |
+| Optimization / mode | VRAM change | Total VRAM | Decode (`B=1` / `B=4`) | Cold prefill |
 | --- | :---: | :---: | :---: | :---: |
-| **NVFP4 TP2 (`PP2=0`, default compose)** | **17.7 GB**<br><sub>~8.9 GB/GPU · 64K KV + DF2 + vision</sub> | **356 / 764 tok/s** | 3,191 tok/s | 12/12 |
-| **NVFP4 TP2 (`PP2=1`, max prefill)** | 25.0 GB<br><sub>64K KV + DF2 + vision</sub> | **356–364 / 764 tok/s** | **3,980–4,150 tok/s** | 12/12 |
-| **INT4 `.mgx` TP2** | 22.5 GB<br><sub>32K KV + DF2</sub> | **359 tok/s** | 3,166 tok/s | 12/12 |
-| **GSQ-RCO `IQ3_S` TP2 (`PP2=0`)** | **12.4 GB**<br><sub>6.2 GB/GPU · 32K KV + DF2</sub> | 92 tok/s | 994 tok/s | 12/12 |
-| **GSQ-RCO `IQ3_S` single GPU** | **12.9 GB**<br><sub>fits on one 16 GB card</sub> | 54 tok/s | 676 tok/s | 12/12 |
+| **NVFP4 TP2 (`PP2=0`, default compose)** | **-7.2 GiB**<br><sub>25.0 → 17.7 GB (64K×4 + DF2 + vision)</sub> | **17.7 GB**<br><sub>~8.9 GB/GPU · 16.7 GB @ 32K</sub> | **356 / 764 tok/s** | 3,191 tok/s |
+| **NVFP4 TP2 (`PP2=1`, max prefill)** | **-1.5 GB**<br><sub>25.44 → 23.97 GB @ 32K</sub> | 25.0 GB<br><sub>64K×4 + DF2 + vision</sub> | **356–364 / 764 tok/s** | **3,980–4,150 tok/s** |
+| **Vision `mmproj-Q4_K_M` (`MGX_VISION_HOST=1`)** | **13.3× less**<br><sub>1,650 → 124 MB GPU 0 VRAM</sub> | **+124 MB**<br><sub>420–480 ms/img · 0 ms cached</sub> | **0% loss** | — |
+| **INT4 `.mgx` TP2** | — | 22.5 GB<br><sub>32K KV + DF2</sub> | **359 tok/s** | 3,166 tok/s |
+| **GSQ-RCO `IQ3_S` TP2 (`PP2=0`)** | **2.1× less**<br><sub>25.44 → 12.37 GB</sub> | **12.4 GB**<br><sub>6.2 GB/GPU · 32K KV + DF2</sub> | 92 tok/s | 994 tok/s |
+| **GSQ-RCO `IQ3_S` single GPU** | **fits 1× 16 GB** | **12.9 GB**<br><sub>30B + 32K KV + DF2</sub> | 54 tok/s | 676 tok/s |
 
-Streaming vision layers from RAM (`MGX_VISION_HOST=1`) and pinning DFlash-2 selector tables in host RAM (`MGX_DF_SELECTOR_HOST=1`) keeps every calculation exact while saving ~1.7 GB on GPU 0.
+Removing duplicate row-major NVFP4 scale tensors (`-1.68 GB`), pinning DFlash-2 selector tables in host RAM (`MGX_DF_SELECTOR_HOST=1`, `-207 MB`), and streaming vision layers from RAM (`MGX_VISION_HOST=1`, `-1.53 GB`) keep every calculation exact.
 
 ## Supported hardware
 
