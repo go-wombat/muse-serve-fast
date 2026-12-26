@@ -183,13 +183,16 @@ Point an OpenAI or Anthropic client at `http://127.0.0.1:8891`. Up to 4 requests
 
 | Endpoint | Description |
 | --- | --- |
-| `POST /v1/chat/completions` | OpenAI chat, SSE streaming, `response_format`, tool calls, and images |
+| `POST /v1/chat/completions` | OpenAI Chat Completions (SSE streaming, `response_format`, `tools` / `tool_choice`, images) |
+| `POST /v1/responses` | OpenAI Responses API (SSE streaming, `text.format` JSON Schema, `tools`, `reasoning`, images) |
 | `POST /v1/messages` | Anthropic Messages API (`thinking`, `text`, `tool_use`, and `image` blocks) |
 | `GET /v1/models` | Loaded model ID and context window |
 | `GET /slots` | Live throughput, `batch2/3/4_steps`, and `prefix_cache_hits` |
 | `GET /props` | Server settings and active modalities (`vision`, `speculative`) |
 | `GET /health` | Health check (`{"status":"ok"}`) |
 | `GET /` | Embedded WebUI |
+
+OpenAI endpoints also accept the `/openai/v1` prefix and include permissive CORS headers (`OPTIONS` preflight supported).
 
 ### Chat
 

@@ -15,6 +15,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
+use axum::http::{header, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use mgx_core::chat::{ReasoningEffort, ToolParamSchemas};
@@ -29,8 +32,8 @@ use crate::gaad::VocabBytes;
 use crate::sampling::{SampleParams, SpecMode};
 
 use api::{
-    anthropic_messages, chat_completions, health, list_models, no_streams, no_tools, props, slots,
-    webui_asset,
+    anthropic_messages, chat_completions, health, list_models, no_streams, no_tools,
+    openai_responses, props, slots, webui_asset,
 };
 use scheduler::spawn_engine_worker;
 
@@ -127,6 +130,22 @@ fn req_id(prefix: &str) -> String {
     format!("{prefix}-{}-{n}", unix_ts())
 }
 
+async fn cors_layer(req: axum::extract::Request, next: Next) -> Response {
+    let mut res = if req.method() == Method::OPTIONS {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        next.run(req).await
+    };
+    let h = res.headers_mut();
+    h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    h.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, OPTIONS"),
+    );
+    h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("*"));
+    res
+}
+
 pub async fn serve(cfg: ServeConfig, eng: MgxEngine, tok: Tokenizer) -> Result<()> {
     let tok = Arc::new(tok);
     let vocab = Arc::new(VocabBytes::from_tokenizer(&tok));
@@ -156,10 +175,15 @@ pub async fn serve(cfg: ServeConfig, eng: MgxEngine, tok: Tokenizer) -> Result<(
         .route("/slots", get(slots))
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/responses", post(openai_responses))
+        .route("/openai/v1/models", get(list_models))
+        .route("/openai/v1/chat/completions", post(chat_completions))
+        .route("/openai/v1/responses", post(openai_responses))
         .route("/v1/messages", post(anthropic_messages))
         .route("/v1/tools", get(no_tools))
         .route("/v1/streams", get(no_streams))
         .fallback(get(webui_asset))
+        .layer(middleware::from_fn(cors_layer))
         .with_state(st.clone());
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
