@@ -666,7 +666,6 @@ fn admit_job_into_slot<'a>(
 
     let prep = (|| -> Result<(Vec<u32>, Vec<u32>, Vec<(usize, Arc<EncodedImage>)>)> {
         if !job.images.is_empty() {
-            anyhow::ensure!(slot == 0, "multimodal prefill only supported on slot 0");
             let mut encoded: Vec<(Arc<EncodedImage>, u32)> = Vec::with_capacity(job.images.len());
             for img in &job.images {
                 let enc = eng.encode_image_raw(&img.bytes)?;
@@ -786,7 +785,7 @@ fn admit_job_into_slot<'a>(
         .iter()
         .any(|(s, enc)| *s + enc.n_tokens > prefix_used);
     let first_res = if has_suffix_img {
-        eng.prefill_multimodal_with_dflash(suffix, &img_spans)
+        eng.prefill_multimodal_slot_with_dflash(slot, prefix_used, suffix, &img_spans)
     } else if eng.has_dflash2() {
         eng.prefill_slot_with_dflash(slot, prefix_used, suffix)
     } else {

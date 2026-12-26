@@ -545,6 +545,7 @@ pub struct MgxEngine {
     exchange: Option<Tp2Exchange>,
     graphs: HashMap<(usize, usize, bool, usize, bool), Vec<GraphExec>>,
     pub dflash: Option<DFlash2Engine>,
+    vision: Option<crate::vision::CudaVisionTower>,
     spec_committed_block_start: Option<usize>,
 }
 
@@ -624,6 +625,7 @@ impl MgxEngine {
             exchange,
             graphs: HashMap::new(),
             dflash: None,
+            vision: None,
             spec_committed_block_start: None,
         })
     }
@@ -721,6 +723,7 @@ impl MgxEngine {
             exchange,
             graphs: HashMap::new(),
             dflash: None,
+            vision: None,
             spec_committed_block_start: None,
         })
     }
@@ -4550,6 +4553,21 @@ impl MgxEngine {
         batch2: bool,
         b2_pos: Option<[i32; 8]>,
     ) -> Result<Vec<Vec<(u32, f32)>>> {
+        self.forward_chunk_impl_at_mm(tokens, start_pos, compute_logits, tree_mode, kv_slot, batch2, b2_pos, &[])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_chunk_impl_at_mm(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        compute_logits: bool,
+        tree_mode: bool,
+        kv_slot: usize,
+        batch2: bool,
+        b2_pos: Option<[i32; 8]>,
+        img_spans: &[(usize, std::sync::Arc<mgx_core::vision::EncodedImage>)],
+    ) -> Result<Vec<Vec<(u32, f32)>>> {
         let m = tokens.len();
         let h = self.cfg.hidden_size;
         if kv_slot == 0 && !batch2 {
@@ -4563,7 +4581,28 @@ impl MgxEngine {
 
         {
             let dst: &mut [u16] = self.host_stage.as_mut_slice();
-            self.embed.gather_into(tokens, &mut dst[..m * h]);
+            if img_spans.is_empty() {
+                self.embed.gather_into(tokens, &mut dst[..m * h]);
+            } else {
+                let safe_toks: Vec<u32> = tokens
+                    .iter()
+                    .map(|&t| if (t as usize) < self.cfg.vocab_size { t } else { 0 })
+                    .collect();
+                self.embed.gather_into(&safe_toks, &mut dst[..m * h]);
+                let chunk_end = start_pos + m;
+                for (img_start, enc) in img_spans {
+                    let img_end = img_start + enc.n_tokens;
+                    let ov_s = start_pos.max(*img_start);
+                    let ov_e = chunk_end.min(img_end);
+                    if ov_s < ov_e {
+                        let dst_row = ov_s - start_pos;
+                        let src_row = ov_s - *img_start;
+                        let cnt = ov_e - ov_s;
+                        dst[dst_row * h..(dst_row + cnt) * h]
+                            .copy_from_slice(&enc.embeds_bf16[src_row * h..(src_row + cnt) * h]);
+                    }
+                }
+            }
         }
         let emb_bytes = m * h * 2;
         let pos_i32 = start_pos as i32;
@@ -5203,27 +5242,59 @@ impl MgxEngine {
     }
 
     pub fn supports_vision(&self) -> bool {
-        false
+        self.vision.is_some()
     }
 
-    pub fn attach_vision(&mut self, _vision_mgx: &MgxFile) -> Result<()> {
-        bail!("vision tower is currently implemented on the Metal 4.1 backend (--features metal)")
+    pub fn attach_vision(&mut self, vision_mgx: &MgxFile) -> Result<()> {
+        let (gpu_idx, host_stream) = crate::vision::CudaVisionTower::pick_gpu_and_mode(self.ranks.len());
+        let vis = crate::vision::CudaVisionTower::load_mgx(
+            &self.ranks[gpu_idx].gpu,
+            gpu_idx,
+            host_stream,
+            vision_mgx,
+            self.cfg.hidden_size,
+            self.cfg.rms_norm_eps,
+        )?;
+        self.vision = Some(vis);
+        Ok(())
+    }
+
+    pub fn attach_vision_gguf(&mut self, vision_gguf: &GgufFile) -> Result<()> {
+        let (gpu_idx, host_stream) = crate::vision::CudaVisionTower::pick_gpu_and_mode(self.ranks.len());
+        let vis = crate::vision::CudaVisionTower::load_gguf(
+            &self.ranks[gpu_idx].gpu,
+            gpu_idx,
+            host_stream,
+            vision_gguf,
+            self.cfg.hidden_size,
+            self.cfg.rms_norm_eps,
+        )?;
+        self.vision = Some(vis);
+        Ok(())
     }
 
     pub fn encode_patches_raw(
         &self,
-        _patches_bf16: &[u16],
-        _grid_h: usize,
-        _grid_w: usize,
+        patches_bf16: &[u16],
+        grid_h: usize,
+        grid_w: usize,
     ) -> Result<mgx_core::vision::EncodedImage> {
-        bail!("vision tower is not attached")
+        let vis = self
+            .vision
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("vision tower is not attached (pass --vision <path>)"))?;
+        vis.encode_patches_raw(&self.ranks[vis.gpu_ordinal].gpu, patches_bf16, grid_h, grid_w)
     }
 
     pub fn encode_image_raw(
         &self,
-        _raw_bytes: &[u8],
+        raw_bytes: &[u8],
     ) -> Result<std::sync::Arc<mgx_core::vision::EncodedImage>> {
-        bail!("vision tower is not attached")
+        let vis = self
+            .vision
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("vision tower is not attached (pass --vision <path>)"))?;
+        vis.encode_image_raw(&self.ranks[vis.gpu_ordinal].gpu, raw_bytes)
     }
 
     pub fn prefill_multimodal_with_dflash(
@@ -5231,9 +5302,46 @@ impl MgxEngine {
         tokens: &[u32],
         img_spans: &[(usize, std::sync::Arc<mgx_core::vision::EncodedImage>)],
     ) -> Result<Vec<Vec<(u32, f32)>>> {
-        if !img_spans.is_empty() {
-            bail!("vision prefill is not enabled on this backend");
+        let start_pos = self.pos;
+        self.prefill_multimodal_slot_with_dflash(0, start_pos, tokens, img_spans)
+    }
+
+    pub fn prefill_multimodal_slot_with_dflash(
+        &mut self,
+        slot: usize,
+        start_pos: usize,
+        tokens: &[u32],
+        img_spans: &[(usize, std::sync::Arc<mgx_core::vision::EncodedImage>)],
+    ) -> Result<Vec<Vec<(u32, f32)>>> {
+        if img_spans.is_empty() {
+            return self.prefill_slot_with_dflash(slot, start_pos, tokens);
         }
-        self.prefill_with_dflash(tokens)
+        assert!(!tokens.is_empty());
+        anyhow::ensure!(slot < self.batch_slots());
+        let end = start_pos + tokens.len();
+        let max_lim = if slot == 0 { self.max_ctx } else { self.slot_max_ctx() };
+        if end > max_lim {
+            bail!("slot {slot} multimodal context overflow: {start_pos} + {} > {max_lim}", tokens.len());
+        }
+        let keep_from = end.saturating_sub(2048);
+        let mut cur_pos = start_pos;
+        let mut out = Vec::new();
+        let mut remaining = tokens;
+        while !remaining.is_empty() {
+            let len = remaining.len().min(MAX_CHUNK_M);
+            let (chunk, rest) = remaining.split_at(len);
+            remaining = rest;
+            let last = cur_pos + chunk.len() == end;
+            let taps = self.dflash.is_some() && cur_pos + chunk.len() > keep_from;
+            out = self.forward_chunk_impl_at_mm(chunk, cur_pos, last, false, slot, false, None, img_spans)?;
+            if taps {
+                self.commit_dflash_context_slot(chunk.len(), cur_pos, slot)?;
+            }
+            cur_pos += chunk.len();
+        }
+        if slot == 0 {
+            self.pos = end;
+        }
+        Ok(out)
     }
 }

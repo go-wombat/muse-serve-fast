@@ -181,30 +181,35 @@ pub fn patchify_rgb_u8(rgb: &[u8], height: usize, width: usize) -> Vec<u16> {
 }
 
 /// Precompute all grid-dependent Muse-Glimmer vision tables (pos_embed interp, window indices,
-/// 2D axial RoPE cos/sin, and NAX FlashAttention tile descriptors).
+/// 2D axial RoPE cos/sin, and FlashAttention tile descriptors).
 pub fn compute_vision_geometry(grid_h: usize, grid_w: usize) -> VisionGeometry {
+    compute_vision_geometry_with(grid_h, grid_w, true)
+}
+
+/// Same as `compute_vision_geometry` with explicit `swap_pos_wh`:
+/// - `false` for Muse-Glimmer-1.5 (`use_ij_pos_encoding = true`, row-major `(grid_h, grid_w)`)
+/// - `true` for legacy Muse-Glimmer-1.0 (`use_ij_pos_encoding = false`, swapped `(grid_w, grid_h)`)
+pub fn compute_vision_geometry_with(grid_h: usize, grid_w: usize, swap_pos_wh: bool) -> VisionGeometry {
     let n = grid_h * grid_w;
     let n_pad = (n + 127) & !127;
     let n_tokens = (grid_h / VIS_MERGE) * (grid_w / VIS_MERGE);
     let side = VIS_POS_SIDE as i32;
     let side_f = VIS_POS_SIDE as f32;
 
-    // 1. Bilinear pos_embed interpolation with exact Muse-Glimmer (w, h) swap!
-    //    `modeling_muse_glimmer.py`: `grid_thw[:, [0, 2, 1]]`, align_corners=False, padding="zeros".
-    let h_swapped = grid_w;
-    let w_swapped = grid_h;
-    let mut h_grid = vec![0.0f32; h_swapped];
-    let mut w_grid = vec![0.0f32; w_swapped];
-    for i in 0..h_swapped {
-        h_grid[i] = (i as f32 + 0.5) * (side_f / h_swapped as f32) - 0.5;
+    // 1. Bilinear pos_embed interpolation (align_corners=False, padding="zeros").
+    let (h_dim, w_dim) = if swap_pos_wh { (grid_w, grid_h) } else { (grid_h, grid_w) };
+    let mut h_grid = vec![0.0f32; h_dim];
+    let mut w_grid = vec![0.0f32; w_dim];
+    for i in 0..h_dim {
+        h_grid[i] = (i as f32 + 0.5) * (side_f / h_dim as f32) - 0.5;
     }
-    for j in 0..w_swapped {
-        w_grid[j] = (j as f32 + 0.5) * (side_f / w_swapped as f32) - 0.5;
+    for j in 0..w_dim {
+        w_grid[j] = (j as f32 + 0.5) * (side_f / w_dim as f32) - 0.5;
     }
 
     let mut interp_idx = vec![0i32; n * 4];
     let mut interp_wt = vec![0.0f32; n * 4];
-    for i in 0..h_swapped {
+    for i in 0..h_dim {
         let hg = h_grid[i];
         let h0 = hg.floor() as i32;
         let h1 = h0 + 1;
@@ -213,7 +218,7 @@ pub fn compute_vision_geometry(grid_h: usize, grid_w: usize) -> VisionGeometry {
         let vh1 = h1 >= 0 && h1 < side;
         let h0c = h0.clamp(0, side - 1);
         let h1c = h1.clamp(0, side - 1);
-        for j in 0..w_swapped {
+        for j in 0..w_dim {
             let wg = w_grid[j];
             let w0 = wg.floor() as i32;
             let w1 = w0 + 1;
@@ -223,7 +228,7 @@ pub fn compute_vision_geometry(grid_h: usize, grid_w: usize) -> VisionGeometry {
             let w0c = w0.clamp(0, side - 1);
             let w1c = w1.clamp(0, side - 1);
 
-            let flat = (i * w_swapped + j) * 4;
+            let flat = (i * w_dim + j) * 4;
             interp_idx[flat + 0] = h0c * side + w0c;
             interp_idx[flat + 1] = h0c * side + w1c;
             interp_idx[flat + 2] = h1c * side + w0c;

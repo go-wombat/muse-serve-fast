@@ -784,6 +784,10 @@ impl MgxEngine {
         Ok(())
     }
 
+    pub fn attach_vision_gguf(&mut self, _vision_gguf: &mgx_core::GgufFile) -> Result<()> {
+        bail!("GGUF mmproj vision loader is implemented on the CUDA backend (--features cuda)")
+    }
+
     pub fn encode_patches_raw(
         &self,
         patches_bf16: &[u16],
@@ -1223,6 +1227,16 @@ impl MgxEngine {
 
     pub fn restore_prefix_snapshot_slot(&mut self, _slot: usize, _snap: &KvPrefixSnapshot, _prefix_len: usize) -> Result<()> {
         bail!("prefix KV snapshots unsupported on Metal backend")
+    }
+
+    pub fn prefill_multimodal_slot_with_dflash(
+        &mut self,
+        _slot: usize,
+        _start_pos: usize,
+        tokens: &[u32],
+        img_spans: &[(usize, Arc<EncodedImage>)],
+    ) -> Result<Vec<Vec<(u32, f32)>>> {
+        self.prefill_multimodal_with_dflash(tokens, img_spans)
     }
 
     pub fn prefill_slot_with_dflash(&mut self, _slot: usize, _start_pos: usize, _tokens: &[u32]) -> Result<Vec<Vec<(u32, f32)>>> {

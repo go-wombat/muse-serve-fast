@@ -6,3 +6,4 @@
 #include "dflash2.cuh"
 #include "nvfp4.cuh"
 #include "ggml.cuh"
+#include "vision.cuh"

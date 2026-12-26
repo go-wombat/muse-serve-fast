@@ -284,8 +284,13 @@ fn run(cli: Cli) -> Result<()> {
             let (mut eng, tok_opt) = load_engine_and_tokenizer(&model, draft.as_deref(), topo, ctx, true)?;
             let tok = tok_opt.unwrap();
             if let Some(vpath) = &vision {
-                let v_mgx = MgxFile::open(vpath)?;
-                eng.attach_vision(&v_mgx)?;
+                if is_gguf_path(vpath) {
+                    let v_gguf = GgufFile::open(vpath)?;
+                    eng.attach_vision_gguf(&v_gguf)?;
+                } else {
+                    let v_mgx = MgxFile::open(vpath)?;
+                    eng.attach_vision(&v_mgx)?;
+                }
             }
             let cfg = ServeConfig {
                 model_name,
@@ -470,11 +475,15 @@ fn run(cli: Cli) -> Result<()> {
             bench_image,
             topology,
         } => {
-            let mgx = MgxFile::open(&model)?;
-            let v_mgx = MgxFile::open(&vision)?;
             let topo = Topology::from_str_opt(&topology).unwrap_or(Topology::SingleGpu);
-            let mut eng = mgx_server::backend::MgxEngine::load(&mgx, topo, 4096)?;
-            eng.attach_vision(&v_mgx)?;
+            let (mut eng, _) = load_engine_and_tokenizer(&model, None, topo, 4096, false)?;
+            if is_gguf_path(&vision) {
+                let v_gguf = GgufFile::open(&vision)?;
+                eng.attach_vision_gguf(&v_gguf)?;
+            } else {
+                let v_mgx = MgxFile::open(&vision)?;
+                eng.attach_vision(&v_mgx)?;
+            }
 
             let raw_img = std::fs::read(&image)?;
             // Warmup + timed run

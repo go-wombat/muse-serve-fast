@@ -9,6 +9,7 @@ A pure **Rust + CUDA (`sm_120a` Blackwell & `sm_86`) / Metal 4.1 NAX** inference
 - **`736–764 tok/s`** continuous batching (`B=4`, **`185–209 tok/s` per user**, **2.47×** serial wall-clock) via single-pass batched `M=32/48/64` DFlash-2 + dynamic-slot Target CUDA Graphs
 - **`3,980–4,150 tok/s`** prefill (`PP2=1`) · **`3,191 tok/s`** prefill in **`16.7–17.7 GB` low-VRAM mode (`PP2=0`, `-7.24 GB`)** · **`30–35 ms`** warm `PrefixCache` TTFT (`0` VRAM)
 - **Tri-format native engine:** Blackwell `sm_120a` W4A4 **NVFP4 GGUF**, **INT4 `.mgx`**, and **GSQ-RCO `IQ3_S` GGUF** (fits in **`12.4 GB` TP2** or **`12.9 GB` on 1× 16 GB GPU**)
+- **RAM-streamed CUDA ViT-G/14 Vision (`--vision`):** Native 50-layer multimodal image understanding & OCR directly from GGUF `mmproj` (`Q4_K_M` `1.6 GB` or `BF16` `3.8 GB`) or `.mgx` — double-buffered PCIe streaming uses only **`124 MB` permanent VRAM** (`0.42–0.48 s`/image, 0% text decode loss, 16-entry image LRU cache)
 - **Thinking-safe RFC-8259 JSON-Schema GaaD** (`12/12 PASS` across English, Spanish, Ukrainian, and Russian extraction/categorization tasks with reasoning always enabled)
 
 ---
@@ -60,6 +61,7 @@ All measurements use exact NVFP4 weights, thinking enabled (`effort=medium`, nev
   - Pure-Rust thinking-safe RFC-8259 JSON-Schema **GaaD** (`response_format: { type: "json_schema", ... }`) dormant during `to=self` reasoning and enforced strictly after `to=user<|message|>`.
 - **Native Mixed-Precision GGML Engine (`ggml.cuh`):** 17 GGML formats (`IQ3_S`, `IQ4_NL`, `Q4_K`, `Q5_K`, `Q6_K`, `Q2_0`, ...) with L2-chunked dequant + cuBLAS BF16 TC prefill.
 - **Modern Pure Rust (`1.101.0`, Edition `2024`):** `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = "symbols"`, `-C target-cpu=native`, `mimalloc 3.7.3`, `foldhash 0.2.0`, `smallvec 1.16.7`, `tokenizers 1.0.1`, `tokio 1.55.0`, `axum 0.8.9`, `cudarc 0.19.10` — zero C `onig`, zero Python, zero compiler warnings.
+- **Native CUDA 50-Layer ViT-G/14 Vision Tower (`vision.cuh`, `vision.rs`):** Direct GGUF `mmproj` (`Q4_1`/`Q8_0`/`BF16`/`F16`/`F32`/GGML) and `.mgx` loader with NORM interleaved & NEOX 2D axial RoPE, Muse-Glimmer-1.5 row-major `use_ij_pos_encoding`, native BF16 `m16n8k16` Tensor Core Bidirectional FlashAttention-2 (`head_dim = 96`, 0 SMEM for `P`), chunked MLP, and double-buffered Host-RAM layer streaming (`MGX_VISION_HOST=1`, **`124 MB` permanent GPU0 VRAM**, `420–480 ms`/image, transient scratch freed immediately after encode).
 - **Apple Silicon Metal 4.1 NAX Backend (`crates/mgx-metal`):** Preserved from upstream `mgx` (M5 Ultra NAX + BF16 ViT-G/14 vision tower).
 
 ---
@@ -118,7 +120,9 @@ docker run --rm --gpus all \
 
 | Variable | Default | Effect |
 |---|---|---|
-| `MGX_PP2_PREFILL` | `1` | `1`: dual-resident PP=2 prefill (`3,980–4,150 tok/s`). `0`: frees **`-7.24 GB`** VRAM (`~17.7 GB` total) with `0.0%` decode loss (`3,191 tok/s` prefill). |
+| `MGX_PP2_PREFILL` | `0` *(compose)* / `1` *(bin)* | `0`: frees **`-7.22 GiB`** VRAM (`~17.6 GiB` total, `~8.8 GiB/GPU`) with `0.0%` decode loss (`3,191 tok/s` prefill). `1`: dual-resident PP=2 prefill (`3,980–4,150 tok/s`). |
+| `MGX_VISION_HOST` | `1` | `1`: double-buffered Host-RAM streaming of 50L ViT-G/14 (`124 MB` VRAM, `0.42–0.48 s`/img). `0`: keeps `mmproj` resident in GPU VRAM. |
+| `MGX_VISION_GPU` | auto | GPU ordinal for vision tower (`0` default for RAM streaming over faster PCIe x8; `1` default for GPU-resident TP2). |
 | `MGX_BATCH_SLOTS` | `4` | Max concurrent continuous-batching slots (`1..=4`; `MGX_BATCH2=0` forces `1`). |
 | `MGX_PREFIX_CACHE` | `1` | Zero-VRAM host-RAM multi-prefix LRU KV cache (`30–35 ms` warm TTFT). |
 | `MGX_Q2_HEAD` | `1` | Hybrid 2-bit `Q2` proxy screen + 0-ULP exact NVFP4 top-128 `lm_head` rescore (`0` saves `420 MB` VRAM). |

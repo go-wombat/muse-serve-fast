@@ -23,10 +23,13 @@ services:
     environment:
       HOME: /tmp
       RAYON_NUM_THREADS: ${RAYON_NUM_THREADS:-10}
-      # MGX_PP2_PREFILL=1: 3,980-4,150 tok/s prefill, 356-364 tok/s B=1 MZE / 347 tok/s ZE, 736-764 tok/s B=4 (~25.0 GB VRAM)
-      # MGX_PP2_PREFILL=0: 3,191 tok/s prefill, identical decode & B=4 speed (~17.7 GB VRAM, -7.24 GB!)
-      MGX_PP2_PREFILL: ${MGX_PP2_PREFILL:-1}
+      # MGX_PP2_PREFILL=0 (default): ~17.6 GiB Muse VRAM (-7.22 GiB!), 0% decode loss, 3,191 tok/s prefill, 736-764 tok/s B=4
+      # MGX_PP2_PREFILL=1: ~25.0 GiB Muse VRAM, 3,980-4,150 tok/s cold prefill
+      MGX_PP2_PREFILL: ${MGX_PP2_PREFILL:-0}
       MGX_PP2_MB: ${MGX_PP2_MB:-128}
+      # MGX_VISION_HOST=1 (default): streams 50L ViT-G/14 GGUF mmproj from Host RAM (~124 MB VRAM, ~0.42s/image)
+      # MGX_VISION_HOST=0: keeps mmproj weights resident in GPU VRAM
+      MGX_VISION_HOST: ${MGX_VISION_HOST:-1}
     command:
       - serve
       # Mode 1 (Default): Native Blackwell W4A4 NVFP4 GGUF (exact NVFP4, 356-364 tok/s B=1, 736-764 tok/s B=4)
@@ -40,6 +43,8 @@ services:
       - /models/nvfp4/Muse-Glimmer-1.5-30B-NVFP4.gguf
       - --draft
       - /models/nvfp4/dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf
+      - --vision
+      - /models/nvfp4/mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf
       - --model-name
       - muse-glimmer-1.5-30b
       - --topology
