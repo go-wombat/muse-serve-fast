@@ -1,5 +1,6 @@
 //! OpenAI (`/v1/chat/completions`, `/v1/models`), Anthropic (`/v1/messages`), and WebUI HTTP handlers.
 
+use std::future::Future;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -9,8 +10,9 @@ use axum::http::{header, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use mgx_core::chat::{
-    extract_tool_param_schemas, render_chat_prompt, render_chat_prompt_with_tools, ChatMessage,
-    ReasoningEffort, ToolCall, ToolParamSchemas, IMG_SENTINEL,
+    extract_tool_param_schemas, normalize_anthropic_tools, render_chat_prompt_with_tool_choice,
+    resolve_tools_for_choice, ChatMessage, ReasoningEffort, ToolCall, ToolChoice,
+    ToolParamSchemas, IMG_SENTINEL,
 };
 use mgx_core::vision::ImageInput;
 use serde::Deserialize;
@@ -299,12 +301,16 @@ pub(super) struct ChatReq {
     stop: Option<Value>,
     #[serde(default)]
     reasoning_effort: Option<String>,
+    #[serde(default, alias = "thinking_budget", alias = "reasoning_budget")]
+    max_reasoning_tokens: Option<usize>,
     #[serde(default)]
     enable_thinking: Option<bool>,
     #[serde(default)]
     chat_template_kwargs: Option<Value>,
     #[serde(default)]
     tools: Option<Vec<Value>>,
+    #[serde(default)]
+    tool_choice: Option<Value>,
     #[serde(default)]
     response_format: Option<Value>,
 }
@@ -443,6 +449,20 @@ pub(super) async fn webui_asset(State(st): State<Arc<AppState>>, uri: Uri) -> Re
     res
 }
 
+async fn recv_until_disconnect(
+    ev_rx: &mut mpsc::UnboundedReceiver<StreamEvent>,
+    byte_tx: &mpsc::Sender<Result<Bytes, std::convert::Infallible>>,
+) -> Option<StreamEvent> {
+    let mut closed = std::pin::pin!(byte_tx.closed());
+    std::future::poll_fn(|cx| {
+        if closed.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(None);
+        }
+        ev_rx.poll_recv(cx)
+    })
+    .await
+}
+
 pub(super) async fn chat_completions(
     State(st): State<Arc<AppState>>,
     axum::Json(req): axum::Json<ChatReq>,
@@ -465,8 +485,19 @@ pub(super) async fn chat_completions(
         .and_then(|v| v.get("enable_thinking"))
         .and_then(|v| v.as_bool())
         .map(|b| !b);
+    let max_reasoning_tokens = req.max_reasoning_tokens.or_else(|| {
+        req.chat_template_kwargs
+            .as_ref()
+            .and_then(|v| {
+                v.get("max_reasoning_tokens")
+                    .or_else(|| v.get("thinking_budget"))
+                    .or_else(|| v.get("reasoning_budget"))
+            })
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+    });
     let eff_str = req.reasoning_effort.as_deref();
-    let no_think = if matches!(eff_str, Some("none" | "off")) {
+    let no_think = if max_reasoning_tokens == Some(0) || matches!(eff_str, Some("none" | "off")) {
         true
     } else if let Some(b) = req.enable_thinking {
         !b
@@ -479,13 +510,42 @@ pub(super) async fn chat_completions(
         .and_then(ReasoningEffort::from_str_opt)
         .unwrap_or(st.cfg.default_effort);
 
-    let tools_slice = req.tools.as_deref();
-    let has_tools = tools_slice.map_or(false, |t| !t.is_empty());
-    let force_user_recipient = no_think && !has_tools;
+    let tool_choice = match req.tool_choice.as_ref() {
+        Some(v) => match ToolChoice::from_openai_value(v) {
+            Ok(tc) => tc,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    axum::Json(json!({"error": {"message": e}})),
+                )
+                    .into_response();
+            }
+        },
+        None => ToolChoice::Auto,
+    };
+    let resolved_tools = match resolve_tools_for_choice(req.tools.as_deref(), &tool_choice) {
+        Ok(ts) => ts,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({"error": {"message": e}})),
+            )
+                .into_response();
+        }
+    };
+    let tools_slice = resolved_tools.as_deref();
+    let has_tools = tools_slice.is_some_and(|t| !t.is_empty());
+    let forced_recipient = tool_choice.forced_name().map(str::to_string);
+    let force_user_recipient = no_think && (!has_tools || forced_recipient.is_some());
     let tool_schemas = extract_tool_param_schemas(tools_slice);
 
-    let rendered =
-        render_chat_prompt_with_tools(&msgs, tools_slice, effort, force_user_recipient);
+    let rendered = render_chat_prompt_with_tool_choice(
+        &msgs,
+        tools_slice,
+        &tool_choice,
+        effort,
+        force_user_recipient,
+    );
     let prompt_ids: Vec<u32> = match st.tok.encode(rendered.as_str(), &EncodeOptions::no_specials()).wait() {
         Ok(encs) => encs[0].ids().to_vec(),
         Err(e) => {
@@ -517,7 +577,9 @@ pub(super) async fn chat_completions(
             prompt_ids,
             images,
             max_tokens,
+            max_reasoning_tokens: max_reasoning_tokens.filter(|&n| n > 0),
             force_user_recipient,
+            forced_recipient,
             tool_schemas,
             response_format: req.response_format,
             params,
@@ -540,7 +602,7 @@ pub(super) async fn chat_completions(
         let (byte_tx, byte_rx) = mpsc::channel::<Result<Bytes, std::convert::Infallible>>(64);
         tokio::spawn(async move {
             let mut sent_role = false;
-            while let Some(ev) = ev_rx.recv().await {
+            while let Some(ev) = recv_until_disconnect(&mut ev_rx, &byte_tx).await {
                 match ev {
                     StreamEvent::Delta { reasoning, content } => {
                         let mut delta = serde_json::Map::new();
@@ -774,6 +836,12 @@ pub(super) struct AnthropicReq {
     top_k: Option<usize>,
     #[serde(default)]
     thinking: Option<Value>,
+    #[serde(default, alias = "thinking_budget", alias = "reasoning_budget")]
+    max_reasoning_tokens: Option<usize>,
+    #[serde(default)]
+    tools: Option<Vec<Value>>,
+    #[serde(default)]
+    tool_choice: Option<Value>,
     #[serde(default)]
     stop_sequences: Option<Vec<String>>,
 }
@@ -806,12 +874,62 @@ pub(super) async fn anthropic_messages(
     };
     msgs.extend(parsed_msgs);
 
-    let no_think = match req.thinking.as_ref().and_then(|v| v.get("type")).and_then(|v| v.as_str()) {
-        Some("disabled") => true,
-        Some("enabled") => false,
-        _ => st.cfg.default_no_think,
+    let max_reasoning_tokens = req.max_reasoning_tokens.or_else(|| {
+        req.thinking
+            .as_ref()
+            .and_then(|v| v.get("budget_tokens"))
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+    });
+    let no_think = if max_reasoning_tokens == Some(0) {
+        true
+    } else {
+        match req.thinking.as_ref().and_then(|v| v.get("type")).and_then(|v| v.as_str()) {
+            Some("disabled") => true,
+            Some("enabled") => false,
+            _ => st.cfg.default_no_think,
+        }
     };
-    let rendered = render_chat_prompt(&msgs, st.cfg.default_effort, no_think);
+    let norm_tools = req.tools.as_deref().map(normalize_anthropic_tools);
+    let tool_choice = match req.tool_choice.as_ref() {
+        Some(v) => match ToolChoice::from_anthropic_value(v) {
+            Ok(tc) => tc,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    axum::Json(json!({"type": "error", "error": {"type": "invalid_request_error", "message": e}})),
+                )
+                    .into_response();
+            }
+        },
+        None => ToolChoice::Auto,
+    };
+    let resolved_tools = match resolve_tools_for_choice(norm_tools.as_deref(), &tool_choice) {
+        Ok(ts) => ts,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({"type": "error", "error": {"type": "invalid_request_error", "message": e}})),
+            )
+                .into_response();
+        }
+    };
+    let tools_slice = resolved_tools.as_deref();
+    let has_tools = tools_slice.is_some_and(|t| !t.is_empty());
+    let forced_recipient = tool_choice.forced_name().map(str::to_string);
+    let force_user_recipient = no_think && (!has_tools || forced_recipient.is_some());
+    let tool_schemas = if has_tools {
+        extract_tool_param_schemas(tools_slice)
+    } else {
+        ToolParamSchemas::new()
+    };
+    let rendered = render_chat_prompt_with_tool_choice(
+        &msgs,
+        tools_slice,
+        &tool_choice,
+        st.cfg.default_effort,
+        force_user_recipient,
+    );
     let prompt_ids: Vec<u32> = match st.tok.encode(rendered.as_str(), &EncodeOptions::no_specials()).wait() {
         Ok(encs) => encs[0].ids().to_vec(),
         Err(e) => {
@@ -840,8 +958,10 @@ pub(super) async fn anthropic_messages(
             prompt_ids,
             images,
             max_tokens,
-            force_user_recipient: no_think,
-            tool_schemas: ToolParamSchemas::new(),
+            max_reasoning_tokens: max_reasoning_tokens.filter(|&n| n > 0),
+            force_user_recipient,
+            forced_recipient,
+            tool_schemas,
             response_format: None,
             params,
             stop,
@@ -868,7 +988,7 @@ pub(super) async fn anthropic_messages(
             let mut block_idx: usize = 0;
             let mut cur_kind: Option<&'static str> = None;
 
-            while let Some(ev) = ev_rx.recv().await {
+            while let Some(ev) = recv_until_disconnect(&mut ev_rx, &byte_tx).await {
                 match ev {
                     StreamEvent::Delta { reasoning, content } => {
                         for (kind, text) in [("thinking", reasoning), ("text", content)] {

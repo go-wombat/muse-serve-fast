@@ -5,10 +5,11 @@ use std::time::Instant;
 
 use anyhow::Result;
 use mgx_core::chat::{
-    StreamSegmentParser, TOK_EOS, TOK_EOT, TOK_IMAGE_END, TOK_IMAGE_START, TOK_PATCH,
+    StreamSegmentParser, TOK_EOM, TOK_EOS, TOK_EOT, TOK_IMAGE_END, TOK_IMAGE_START, TOK_MESSAGE,
+    TOK_PATCH, TOK_START,
 };
 use mgx_core::vision::{image_prefix_tag, EncodedImage};
-use tokenizers::{DecodeOptions, Tokenizer};
+use tokenizers::{DecodeOptions, EncodeOptions, Tokenizer};
 use tokio::sync::mpsc;
 
 use crate::backend::{
@@ -44,6 +45,8 @@ struct ActiveSeq<'a> {
     decoder: Box<dyn FnMut(u32) -> Result<Option<String>> + 'a>,
     acc_content: String,
     completion_tokens: usize,
+    reasoning_tokens: usize,
+    reasoning_capped: bool,
     n_steps: usize,
     tool_call_count: usize,
     finish_reason: &'static str,
@@ -60,10 +63,17 @@ struct ActiveSeq<'a> {
 impl<'a> ActiveSeq<'a> {
     fn is_done(&self, has_dflash2: bool, ctx_lim: usize) -> bool {
         let min_room = if has_dflash2 { DFLASH_BLOCK_SIZE } else { 1 };
-        self.stopped || self.completion_tokens >= self.max_tok || self.pos + min_room >= ctx_lim
+        self.stopped
+            || self.job.tx.is_closed()
+            || self.completion_tokens >= self.max_tok
+            || self.pos + min_room >= ctx_lim
     }
 
     fn emit_token(&mut self, tid: u32) -> bool {
+        if self.job.tx.is_closed() {
+            self.finish_reason = "cancelled";
+            return true;
+        }
         let is_end = tid == TOK_EOS || tid == TOK_EOT;
         let mut should_stop = false;
         let piece_opt = if is_end {
@@ -82,6 +92,9 @@ impl<'a> ActiveSeq<'a> {
         };
         if let Some(piece) = piece_opt {
             let d = self.parser.push(tid, &piece);
+            if self.parser.is_reasoning() && tid < 200000 {
+                self.reasoning_tokens += 1;
+            }
             if let Some(ref mut g) = self.gaad {
                 g.on_committed_token(tid, self.parser.in_user_content());
             }
@@ -145,6 +158,9 @@ impl<'a> ActiveSeq<'a> {
                 }
             }
         } else if !should_stop {
+            if self.parser.is_reasoning() && tid < 200000 {
+                self.reasoning_tokens += 1;
+            }
             if let Some(ref mut g) = self.gaad {
                 if self.parser.in_user_content() {
                     g.on_committed_token(tid, true);
@@ -156,7 +172,7 @@ impl<'a> ActiveSeq<'a> {
 
     fn finish(self, slot_cached: &mut Vec<u32>, stats: &Arc<Mutex<LiveStats>>) {
         *slot_cached = self.history;
-        if self.had_error {
+        if self.had_error || self.job.tx.is_closed() {
             return;
         }
         let decode_ms = self.t_dec0.elapsed().as_secs_f64() * 1e3;
@@ -270,6 +286,9 @@ pub(super) fn spawn_engine_worker(
                         None => break,
                     },
                 };
+                if job.tx.is_closed() {
+                    continue;
+                }
                 match admit_job_into_slot(
                     0,
                     &mut eng,
@@ -311,6 +330,9 @@ pub(super) fn spawn_engine_worker(
                         Err(_) => break,
                     },
                 };
+                if next_job.tx.is_closed() {
+                    continue;
+                }
                 if !can_run_concurrent_multi(&eng, spec_mode, &active, &next_job) {
                     pending = Some(next_job);
                     break;
@@ -345,6 +367,24 @@ pub(super) fn spawn_engine_worker(
                 }
             }
 
+            // 2b. Immediately evict any slot whose HTTP client disconnected before launching GPU work!
+            for slot in 0..n_slots {
+                if active[slot]
+                    .as_ref()
+                    .is_some_and(|s| s.job.tx.is_closed())
+                {
+                    let mut seq = active[slot].take().unwrap();
+                    seq.finish_reason = "cancelled";
+                    let over_half = slot == 0 && seq.history.len() > eng.slot_max_ctx();
+                    seq.finish(&mut slot_cached[slot], &stats);
+                    if over_half {
+                        for sc in &mut slot_cached[1..n_slots] {
+                            sc.clear();
+                        }
+                    }
+                }
+            }
+
             // 3. Step active request(s): packed B in {2,3,4} M=32/48/64 CUDA Graph OR full-speed B=1 solo!
             let active_ids: smallvec::SmallVec<[usize; MAX_BATCH_SLOTS]> = (0..n_slots)
                 .filter(|&s| active[s].is_some())
@@ -364,7 +404,8 @@ pub(super) fn spawn_engine_worker(
                         step_slot0_solo(&mut eng, burst_edit, spec_mode, seq)
                     } else {
                         step_slot_n_solo(slot, &mut eng, burst_edit, spec_mode, seq)
-                    };
+                    }
+                    .and_then(|()| maybe_cap_reasoning(slot, &mut eng, &tok, spec_mode, seq));
                     if let Err(e) = res {
                         let _ = seq.job.tx.send(StreamEvent::Error(format!("{e:#}")));
                         seq.had_error = true;
@@ -393,7 +434,9 @@ pub(super) fn spawn_engine_worker(
                         if step_ids.len() == 1 {
                             let s = step_ids[0];
                             let seq = active[s].as_mut().unwrap();
-                            if let Err(e) = step_slot_n_solo(s, &mut eng, burst_edit, spec_mode, seq) {
+                            if let Err(e) = step_slot_n_solo(s, &mut eng, burst_edit, spec_mode, seq)
+                                .and_then(|()| maybe_cap_reasoning(s, &mut eng, &tok, spec_mode, seq))
+                            {
                                 let _ = seq.job.tx.send(StreamEvent::Error(format!("{e:#}")));
                                 seq.had_error = true;
                                 seq.stopped = true;
@@ -421,6 +464,16 @@ pub(super) fn spawn_engine_worker(
                                         let _ = seq.job.tx.send(StreamEvent::Error(msg.clone()));
                                         seq.had_error = true;
                                         seq.stopped = true;
+                                    }
+                                }
+                            } else {
+                                for &s in &step_ids {
+                                    if let Some(seq) = active[s].as_mut() {
+                                        if let Err(e) = maybe_cap_reasoning(s, &mut eng, &tok, spec_mode, seq) {
+                                            let _ = seq.job.tx.send(StreamEvent::Error(format!("{e:#}")));
+                                            seq.had_error = true;
+                                            seq.stopped = true;
+                                        }
                                     }
                                 }
                             }
@@ -626,8 +679,12 @@ fn admit_job_into_slot<'a>(
     }
 
     let mut rng = XorShift64::new(job.params.seed);
+    let initial_recipient = job
+        .force_user_recipient
+        .then(|| job.forced_recipient.as_deref().unwrap_or("user"));
+    let gaad_start_active = initial_recipient == Some("user");
     let gaad = job.response_format.as_ref().and_then(|rf| {
-        GaaDRuntime::from_response_format(rf, tok.clone(), vocab.clone(), job.force_user_recipient)
+        GaaDRuntime::from_response_format(rf, tok.clone(), vocab.clone(), gaad_start_active)
     });
     let p0 = target_dist_gaad(
         &first[first.len() - 1],
@@ -642,7 +699,7 @@ fn admit_job_into_slot<'a>(
         sample_from_dist(&p0, rng.next_f32())
     };
     let parser =
-        StreamSegmentParser::with_tool_schemas(job.force_user_recipient, job.tool_schemas.clone());
+        StreamSegmentParser::with_initial_recipient(initial_recipient, job.tool_schemas.clone());
     let mut raw_dec = tok.decode_stream(Vec::new(), DecodeOptions::keep_specials());
     let decoder: Box<dyn FnMut(u32) -> Result<Option<String>> + 'a> =
         Box::new(move |tid| raw_dec.step(&[tid]).map_err(|e| anyhow::anyhow!("{e}")));
@@ -672,6 +729,8 @@ fn admit_job_into_slot<'a>(
         decoder,
         acc_content: String::new(),
         completion_tokens: 0,
+        reasoning_tokens: 0,
+        reasoning_capped: false,
         n_steps: 0,
         tool_call_count: 0,
         finish_reason: "length",
@@ -693,6 +752,91 @@ fn admit_job_into_slot<'a>(
         seq.completion_tokens += 1;
     }
     Ok(seq)
+}
+
+/// If `max_reasoning_tokens` was reached while still inside `to=self`, cleanly close reasoning
+/// and bridge Target + DFlash-2 KV into `<|eom|><|start|>assistant to=<recipient><|message|>`
+/// so the model immediately writes its final answer (with active GaaD JSON schema if configured).
+fn maybe_cap_reasoning(
+    slot: usize,
+    eng: &mut MgxEngine,
+    tok: &Arc<Tokenizer>,
+    spec_mode: SpecMode,
+    seq: &mut ActiveSeq<'_>,
+) -> Result<()> {
+    let Some(cap) = seq.job.max_reasoning_tokens else {
+        return Ok(());
+    };
+    if seq.stopped
+        || seq.reasoning_capped
+        || seq.job.tx.is_closed()
+        || !seq.parser.is_reasoning()
+        || seq.reasoning_tokens < cap
+        || seq.completion_tokens >= seq.max_tok
+    {
+        return Ok(());
+    }
+    let ctx_lim = if slot == 0 { eng.max_ctx } else { eng.slot_max_ctx() };
+    let target_rec = seq.job.forced_recipient.as_deref().unwrap_or("user");
+    let hdr_str = format!("assistant to={target_rec}");
+    let hdr_ids: Vec<u32> = tok
+        .encode(hdr_str.as_str(), &EncodeOptions::no_specials())
+        .wait()
+        .map_err(|e| anyhow::anyhow!("encode reasoning cap header: {e}"))?
+        .first()
+        .map(|e| e.ids().to_vec())
+        .unwrap_or_default();
+
+    let mut bridge = Vec::with_capacity(hdr_ids.len() + 4);
+    bridge.push(seq.anchor);
+    bridge.push(TOK_EOM);
+    bridge.push(TOK_START);
+    bridge.extend_from_slice(&hdr_ids);
+    bridge.push(TOK_MESSAGE);
+
+    if seq.pos + bridge.len() + DFLASH_BLOCK_SIZE >= ctx_lim {
+        return Ok(());
+    }
+
+    let out = if eng.has_dflash2() {
+        eng.prefill_slot_with_dflash(slot, seq.pos, &bridge)?
+    } else {
+        eng.forward(&bridge)?
+    };
+    seq.history.extend_from_slice(&bridge);
+    seq.pos += bridge.len();
+    seq.reasoning_capped = true;
+
+    // Feed transition control/header tokens through parser & GaaD (activates GaaD on TOK_MESSAGE!).
+    for &tid in &bridge[1..] {
+        if seq.emit_token(tid) {
+            seq.stopped = true;
+            return Ok(());
+        }
+    }
+
+    let logits = &out[out.len() - 1];
+    let p_next = target_dist_gaad(
+        logits,
+        seq.job.params.temperature,
+        seq.job.params.top_k,
+        seq.job.params.top_p,
+        seq.gaad
+            .as_ref()
+            .and_then(|g| g.active.then_some((g, &g.state))),
+    );
+    let next_tok = if spec_mode != SpecMode::Linear && seq.job.params.temperature > 1e-5 {
+        exp_race_draw(&p_next, seq.job.params.seed, seq.pos).0
+    } else {
+        sample_from_dist(&p_next, seq.rng.next_f32())
+    };
+    if seq.emit_token(next_tok) {
+        seq.stopped = true;
+    } else {
+        seq.completion_tokens += 1;
+        seq.anchor = next_tok;
+    }
+    Ok(())
 }
 
 fn draft_slot_tree16(

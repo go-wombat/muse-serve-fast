@@ -63,8 +63,15 @@ pub enum SchemaNode {
     },
     Boolean,
     Null,
+    Const {
+        /// Exact compact JSON literal bytes (e.g. `"invoice"`, `42`, `true`, `null`).
+        bytes: Vec<u8>,
+    },
     Nullable {
         inner: usize,
+    },
+    Union {
+        variants: Vec<usize>,
     },
     AnyJson,
 }
@@ -113,11 +120,7 @@ impl CompiledSchema {
 
     pub fn from_schema(root_val: &Value, strict_compact: bool) -> Self {
         let mut nodes = Vec::new();
-        let defs = root_val
-            .get("$defs")
-            .or_else(|| root_val.get("definitions"))
-            .and_then(Value::as_object);
-        let root = Self::compile_node(root_val, defs, &mut nodes, 0);
+        let root = Self::compile_node(root_val, root_val, &mut nodes, 0);
         Self {
             nodes,
             root,
@@ -125,92 +128,255 @@ impl CompiledSchema {
         }
     }
 
+    fn resolve_ref<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
+        if reference == "#" {
+            return Some(root);
+        }
+        if let Some(ptr) = reference.strip_prefix("#/") {
+            let mut cur = root;
+            for raw_seg in ptr.split('/') {
+                let seg = raw_seg.replace("~1", "/").replace("~0", "~");
+                cur = cur.get(&seg)?;
+            }
+            return Some(cur);
+        }
+        // Fallback: match bare name in `$defs` or `definitions`
+        let name = reference.rsplit('/').next()?;
+        root.get("$defs")
+            .and_then(|d| d.get(name))
+            .or_else(|| root.get("definitions").and_then(|d| d.get(name)))
+    }
+
+    fn merge_all_of(alts: &[Value], root_val: &Value) -> Value {
+        let mut merged = serde_json::Map::new();
+        let mut merged_props = serde_json::Map::new();
+        let mut merged_req: Vec<Value> = Vec::new();
+        for item in alts {
+            let resolved = item
+                .get("$ref")
+                .and_then(Value::as_str)
+                .and_then(|r| Self::resolve_ref(root_val, r))
+                .unwrap_or(item);
+            if let Some(obj) = resolved.as_object() {
+                for (k, val) in obj {
+                    if k == "properties" {
+                        if let Some(pm) = val.as_object() {
+                            for (pk, pv) in pm {
+                                merged_props.insert(pk.clone(), pv.clone());
+                            }
+                        }
+                    } else if k == "required" {
+                        if let Some(arr) = val.as_array() {
+                            for r in arr {
+                                if !merged_req.contains(r) {
+                                    merged_req.push(r.clone());
+                                }
+                            }
+                        }
+                    } else if k != "$ref" && k != "$defs" && k != "definitions" {
+                        merged.insert(k.clone(), val.clone());
+                    }
+                }
+            }
+        }
+        if !merged_props.is_empty() {
+            merged.insert("type".into(), Value::String("object".into()));
+            merged.insert("properties".into(), Value::Object(merged_props));
+        }
+        if !merged_req.is_empty() {
+            merged.insert("required".into(), Value::Array(merged_req));
+        }
+        Value::Object(merged)
+    }
+
+    fn wrap_nullable(id: usize, nullable: bool, nodes: &mut Vec<SchemaNode>) -> usize {
+        if !nullable || matches!(nodes[id], SchemaNode::Null | SchemaNode::Nullable { .. }) {
+            return id;
+        }
+        let nid = nodes.len();
+        nodes.push(SchemaNode::Nullable { inner: id });
+        nid
+    }
+
     fn compile_node(
         v: &Value,
-        defs: Option<&serde_json::Map<String, Value>>,
+        root_val: &Value,
         nodes: &mut Vec<SchemaNode>,
         depth: usize,
     ) -> usize {
-        if depth > 16 {
+        if depth > 20 {
             let id = nodes.len();
             nodes.push(SchemaNode::AnyJson);
             return id;
         }
-        // Resolve local $ref: "#/$defs/Foo" or "#/definitions/Foo"
+        let explicit_nullable = v.get("nullable").and_then(Value::as_bool) == Some(true);
+
+        // Resolve local JSON Pointer `$ref` (e.g. "#/$defs/Foo", "#/definitions/Bar", nested pointers)
         if let Some(r) = v.get("$ref").and_then(Value::as_str) {
-            if let Some(name) = r.rsplit('/').next() {
-                if let Some(target) = defs.and_then(|d| d.get(name)) {
-                    return Self::compile_node(target, defs, nodes, depth + 1);
-                }
+            if let Some(target) = Self::resolve_ref(root_val, r) {
+                let inner = Self::compile_node(target, root_val, nodes, depth + 1);
+                return Self::wrap_nullable(inner, explicit_nullable, nodes);
             }
         }
-        // Handle anyOf / oneOf with nullable [T, null]
+
+        // Handle `allOf` (common in Pydantic when attaching description/default to a `$ref` or combining mixins)
+        if let Some(all) = v.get("allOf").and_then(Value::as_array) {
+            if all.len() == 1 {
+                let inner = Self::compile_node(&all[0], root_val, nodes, depth + 1);
+                return Self::wrap_nullable(inner, explicit_nullable, nodes);
+            } else if !all.is_empty() {
+                let merged = Self::merge_all_of(all, root_val);
+                let inner = Self::compile_node(&merged, root_val, nodes, depth + 1);
+                return Self::wrap_nullable(inner, explicit_nullable, nodes);
+            }
+        }
+
+        // Handle `const` (exact JSON literal: string, number, bool, null)
+        if let Some(cval) = v.get("const") {
+            let id = if cval.is_null() {
+                let id = nodes.len();
+                nodes.push(SchemaNode::Null);
+                id
+            } else if let Ok(s) = serde_json::to_string(cval) {
+                let id = nodes.len();
+                nodes.push(SchemaNode::Const {
+                    bytes: s.into_bytes(),
+                });
+                id
+            } else {
+                let id = nodes.len();
+                nodes.push(SchemaNode::AnyJson);
+                id
+            };
+            return Self::wrap_nullable(id, explicit_nullable, nodes);
+        }
+
+        // Handle `anyOf` / `oneOf`: both nullable `[T, null]` AND general multi-branch unions!
         if let Some(alts) = v
             .get("anyOf")
             .or_else(|| v.get("oneOf"))
             .and_then(Value::as_array)
         {
             let mut non_null = Vec::new();
-            let mut has_null = false;
+            let mut has_null = explicit_nullable;
             for a in alts {
-                if a.get("type").and_then(Value::as_str) == Some("null") {
+                let resolved = a
+                    .get("$ref")
+                    .and_then(Value::as_str)
+                    .and_then(|r| Self::resolve_ref(root_val, r))
+                    .unwrap_or(a);
+                if resolved.get("type").and_then(Value::as_str) == Some("null")
+                    || resolved.get("const").is_some_and(Value::is_null)
+                {
                     has_null = true;
                 } else {
                     non_null.push(a);
                 }
             }
-            if non_null.len() == 1 {
-                let inner = Self::compile_node(non_null[0], defs, nodes, depth + 1);
-                if has_null {
-                    let id = nodes.len();
-                    nodes.push(SchemaNode::Nullable { inner });
-                    return id;
-                }
-                return inner;
-            }
-        }
-        // String enum
-        if let Some(en) = v.get("enum").and_then(Value::as_array) {
-            let mut vals: Vec<Vec<u8>> = Vec::new();
-            for item in en {
-                if let Some(s) = item.as_str() {
-                    if let Ok(quoted) = serde_json::to_string(s) {
-                        // Strip outer quotes
-                        let inner = &quoted[1..quoted.len() - 1];
-                        vals.push(inner.as_bytes().to_vec());
-                    }
-                }
-            }
-            if !vals.is_empty() {
+            if non_null.is_empty() && has_null {
                 let id = nodes.len();
-                nodes.push(SchemaNode::EnumString { values: vals });
+                nodes.push(SchemaNode::Null);
                 return id;
             }
+            if non_null.len() == 1 {
+                let inner = Self::compile_node(non_null[0], root_val, nodes, depth + 1);
+                return Self::wrap_nullable(inner, has_null, nodes);
+            }
+            if non_null.len() > 1 {
+                let mut variants: Vec<usize> = non_null
+                    .iter()
+                    .map(|a| Self::compile_node(a, root_val, nodes, depth + 1))
+                    .collect();
+                let uid = nodes.len();
+                nodes.push(SchemaNode::Union { variants: std::mem::take(&mut variants) });
+                return Self::wrap_nullable(uid, has_null, nodes);
+            }
         }
-        // Check type (string or ["T", "null"])
+
+        // Enum: string enum (with optional `null`), or mixed scalar const union
+        if let Some(en) = v.get("enum").and_then(Value::as_array) {
+            let mut str_vals: Vec<Vec<u8>> = Vec::new();
+            let mut has_null = explicit_nullable;
+            let mut all_strings = true;
+            for item in en {
+                if item.is_null() {
+                    has_null = true;
+                } else if let Some(s) = item.as_str() {
+                    if let Ok(quoted) = serde_json::to_string(s) {
+                        let inner = &quoted[1..quoted.len() - 1];
+                        str_vals.push(inner.as_bytes().to_vec());
+                    }
+                } else {
+                    all_strings = false;
+                }
+            }
+            if all_strings && !str_vals.is_empty() {
+                let id = nodes.len();
+                nodes.push(SchemaNode::EnumString { values: str_vals });
+                return Self::wrap_nullable(id, has_null, nodes);
+            }
+            if !all_strings && !en.is_empty() {
+                let mut variants = Vec::new();
+                for item in en {
+                    if item.is_null() {
+                        has_null = true;
+                    } else if let Ok(s) = serde_json::to_string(item) {
+                        let cid = nodes.len();
+                        nodes.push(SchemaNode::Const {
+                            bytes: s.into_bytes(),
+                        });
+                        variants.push(cid);
+                    }
+                }
+                if variants.len() == 1 {
+                    return Self::wrap_nullable(variants[0], has_null, nodes);
+                } else if variants.len() > 1 {
+                    let uid = nodes.len();
+                    nodes.push(SchemaNode::Union { variants });
+                    return Self::wrap_nullable(uid, has_null, nodes);
+                }
+            }
+        }
+
+        // Check `type` (string or array like `["string", "null"]` or `["string", "integer"]`)
         let (ty_str, nullable) = match v.get("type") {
-            Some(Value::String(s)) => (s.as_str(), false),
+            Some(Value::String(s)) => (s.as_str(), explicit_nullable),
             Some(Value::Array(arr)) => {
-                let mut primary = "object";
-                let mut is_null = false;
+                let mut non_null_types: Vec<&str> = Vec::new();
+                let mut is_null = explicit_nullable;
                 for item in arr {
                     if let Some(s) = item.as_str() {
                         if s == "null" {
                             is_null = true;
                         } else {
-                            primary = s;
+                            non_null_types.push(s);
                         }
                     }
                 }
+                if non_null_types.len() > 1 {
+                    let mut variants = Vec::new();
+                    for t in non_null_types {
+                        let mut sub = v.clone();
+                        if let Some(m) = sub.as_object_mut() {
+                            m.insert("type".into(), Value::String(t.to_string()));
+                            m.remove("nullable");
+                        }
+                        variants.push(Self::compile_node(&sub, root_val, nodes, depth + 1));
+                    }
+                    let uid = nodes.len();
+                    nodes.push(SchemaNode::Union { variants });
+                    return Self::wrap_nullable(uid, is_null, nodes);
+                }
+                let primary = non_null_types.first().copied().unwrap_or("null");
                 (primary, is_null)
             }
             _ => {
                 if v.get("properties").is_some() {
-                    ("object", false)
+                    ("object", explicit_nullable)
                 } else if v.get("items").is_some() {
-                    ("array", false)
+                    ("array", explicit_nullable)
                 } else {
-                    ("any", false)
+                    ("any", explicit_nullable)
                 }
             }
         };
@@ -227,7 +393,7 @@ impl CompiledSchema {
                         for r in req {
                             if let Some(k) = r.as_str() {
                                 if let Some(pv) = pmap.get(k) {
-                                    let pid = Self::compile_node(pv, defs, nodes, depth + 1);
+                                    let pid = Self::compile_node(pv, root_val, nodes, depth + 1);
                                     props.push((k.to_string(), pid, true));
                                     seen.push(k.to_string());
                                 }
@@ -236,8 +402,7 @@ impl CompiledSchema {
                     }
                     for (k, pv) in pmap {
                         if !seen.iter().any(|s| s == k) {
-                            let pid = Self::compile_node(pv, defs, nodes, depth + 1);
-                            // Treat properties in strict schemas in deterministic order
+                            let pid = Self::compile_node(pv, root_val, nodes, depth + 1);
                             props.push((k.clone(), pid, false));
                         }
                     }
@@ -253,7 +418,7 @@ impl CompiledSchema {
                 let id = nodes.len();
                 nodes.push(SchemaNode::AnyJson);
                 let item = match v.get("items") {
-                    Some(iv) => Self::compile_node(iv, defs, nodes, depth + 1),
+                    Some(iv) => Self::compile_node(iv, root_val, nodes, depth + 1),
                     None => {
                         let any = nodes.len();
                         nodes.push(SchemaNode::AnyJson);
@@ -295,13 +460,7 @@ impl CompiledSchema {
             }
         };
 
-        if nullable {
-            let nid = nodes.len();
-            nodes.push(SchemaNode::Nullable { inner: inner_id });
-            nid
-        } else {
-            inner_id
-        }
+        Self::wrap_nullable(inner_id, nullable, nodes)
     }
 }
 
@@ -343,6 +502,7 @@ enum Frame {
     ObjectAfterProp { schema_id: usize, next_idx: usize },
     ArrayExpect { schema_id: usize, empty: bool },
     NullableStart { inner: usize },
+    Union { alts: Vec<GaaDState> },
     AnyJson { containers: Vec<GenCont>, expecting_val: bool },
 }
 
@@ -375,6 +535,9 @@ impl GaaDState {
         match self.stack.last() {
             None => true,
             Some(Frame::Number { state, .. }) => self.stack.len() == 1 && state.can_end(),
+            Some(Frame::Union { alts }) => {
+                self.stack.len() == 1 && alts.iter().any(|a| a.is_done())
+            }
             Some(Frame::AnyJson { containers, expecting_val }) => {
                 containers.is_empty() && !expecting_val
             }
@@ -463,10 +626,25 @@ impl GaaDState {
                                 pos: 0,
                             });
                         }
+                        SchemaNode::Const { bytes } => {
+                            let bytes = bytes.clone();
+                            self.stack.pop();
+                            self.stack.push(Frame::Literal { bytes, pos: 0 });
+                        }
                         SchemaNode::Nullable { inner } => {
                             let inner = *inner;
                             self.stack.pop();
                             self.stack.push(Frame::NullableStart { inner });
+                        }
+                        SchemaNode::Union { variants } => {
+                            let alts = variants
+                                .iter()
+                                .map(|&v| GaaDState {
+                                    stack: vec![Frame::Value(v)],
+                                })
+                                .collect();
+                            self.stack.pop();
+                            self.stack.push(Frame::Union { alts });
                         }
                         SchemaNode::AnyJson => {
                             self.stack.pop();
@@ -781,6 +959,34 @@ impl GaaDState {
                     self.stack.pop();
                     self.stack.push(Frame::Value(inner));
                     continue;
+                }
+                Frame::Union { alts } => {
+                    let mut next_alts = Vec::with_capacity(alts.len());
+                    for alt in alts.iter() {
+                        let mut sim = alt.clone();
+                        if sim.advance_byte(schema, b) {
+                            next_alts.push(sim);
+                        }
+                    }
+                    if next_alts.is_empty() {
+                        if alts.iter().any(|a| a.is_done()) {
+                            self.stack.pop();
+                            continue;
+                        }
+                        return false;
+                    }
+                    if next_alts.len() == 1 {
+                        let only = next_alts.pop().unwrap();
+                        self.stack.pop();
+                        self.stack.extend(only.stack);
+                        return true;
+                    }
+                    if next_alts.iter().all(|a| a.stack.is_empty()) {
+                        self.stack.pop();
+                        return true;
+                    }
+                    *alts = next_alts;
+                    return true;
                 }
                 Frame::ArrayExpect { schema_id, empty } => {
                     let sid = *schema_id;
@@ -1153,6 +1359,17 @@ impl GaaDRuntime {
                                 return tid;
                             }
                         }
+                    }
+                }
+            }
+            Some(Frame::Union { alts }) => {
+                if let Some(first_alt) = alts.first() {
+                    let mut probe = norm.clone();
+                    probe.stack.pop();
+                    probe.stack.extend(first_alt.stack.clone());
+                    let cand = self.fallback_token(&probe);
+                    if cand != TOK_EOT && self.try_advance_from(st, cand).is_some() {
+                        return cand;
                     }
                 }
             }

@@ -193,10 +193,10 @@ Point an OpenAI or Anthropic client at `http://127.0.0.1:8891`. Up to 4 requests
 
 ### Chat
 
-- **Streaming.** Set `stream: true` for Server-Sent Events.
-- **Thinking.** Read `reasoning_content` separately from `content`. Control depth with `reasoning_effort` (`low`, `medium`, `high`), or toggle with `enable_thinking` / `chat_template_kwargs.enable_thinking`.
-- **Tools.** Pass OpenAI `tools` definitions; structured tool arguments are extracted automatically.
-- **Structured JSON.** Pass `response_format: {"type": "json_object"}` or `{"type": "json_schema", "json_schema": ...}` for RFC-8259 grammar-constrained final output.
+- **Streaming.** Set `stream: true` for Server-Sent Events; disconnecting a client aborts generation immediately and frees its batch slot.
+- **Thinking.** Read `reasoning_content` separately from `content`. Control depth with `reasoning_effort` (`low`, `medium`, `high`), cap reasoning length with `max_reasoning_tokens` (or Anthropic `thinking.budget_tokens`), or toggle with `enable_thinking` / `chat_template_kwargs.enable_thinking`.
+- **Tools.** Pass OpenAI or Anthropic `tools` definitions and optional `tool_choice` (`"auto"`, `"none"`, `"required"`, or a specific function).
+- **Structured JSON.** Pass `response_format: {"type": "json_object"}` or `{"type": "json_schema", "json_schema": ...}` for RFC-8259 grammar-constrained final output (supporting `$defs`/`$ref`, `allOf`, `const`, `nullable`, and `anyOf`/`oneOf` unions).
 - **Vision.** Attach PNG, JPEG, or WebP images as `image_url` (`data:image/...;base64,...`) in OpenAI messages or base64 `image` blocks in Anthropic messages.
 
 ## Options

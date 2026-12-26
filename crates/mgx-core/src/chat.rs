@@ -69,6 +69,142 @@ impl ReasoningEffort {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolChoice {
+    Auto,
+    None,
+    Required,
+    Function(String),
+}
+
+impl ToolChoice {
+    /// Parse OpenAI `tool_choice`: `"auto"`, `"none"`, `"required"`, or
+    /// `{"type": "function", "function": {"name": "..."}}`.
+    pub fn from_openai_value(v: &Value) -> Result<Self, String> {
+        match v {
+            Value::String(s) => match s.as_str() {
+                "auto" => Ok(Self::Auto),
+                "none" => Ok(Self::None),
+                "required" => Ok(Self::Required),
+                other => Err(format!("unsupported tool_choice '{other}'")),
+            },
+            Value::Object(m) => {
+                if let Some(name) = m
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                    .or_else(|| m.get("name").and_then(Value::as_str))
+                {
+                    if name.is_empty() {
+                        return Err("tool_choice function name cannot be empty".into());
+                    }
+                    return Ok(Self::Function(name.to_string()));
+                }
+                if let Some(ty) = m.get("type").and_then(Value::as_str) {
+                    match ty {
+                        "auto" => return Ok(Self::Auto),
+                        "none" => return Ok(Self::None),
+                        "any" | "required" => return Ok(Self::Required),
+                        _ => {}
+                    }
+                }
+                Err("invalid tool_choice object".into())
+            }
+            _ => Err("tool_choice must be a string or object".into()),
+        }
+    }
+
+    /// Parse Anthropic `tool_choice`: `{"type": "auto"|"any"|"none"}` or `{"type": "tool", "name": "..."}`.
+    pub fn from_anthropic_value(v: &Value) -> Result<Self, String> {
+        Self::from_openai_value(v)
+    }
+
+    pub fn forced_name(&self) -> Option<&str> {
+        match self {
+            Self::Function(name) => Some(name.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// Normalize Anthropic `{name, description, input_schema}` tool definitions to OpenAI shape.
+pub fn normalize_anthropic_tools(tools: &[Value]) -> Vec<Value> {
+    tools
+        .iter()
+        .map(|t| {
+            if t.get("function").is_some() || t.get("type").and_then(Value::as_str) == Some("namespace") {
+                t.clone()
+            } else {
+                let mut f = Map::new();
+                if let Some(n) = t.get("name") {
+                    f.insert("name".into(), n.clone());
+                }
+                if let Some(d) = t.get("description") {
+                    f.insert("description".into(), d.clone());
+                }
+                if let Some(p) = t.get("input_schema").or_else(|| t.get("parameters")) {
+                    f.insert("parameters".into(), p.clone());
+                }
+                let mut wrap = Map::new();
+                wrap.insert("type".into(), Value::String("function".into()));
+                wrap.insert("function".into(), Value::Object(f));
+                Value::Object(wrap)
+            }
+        })
+        .collect()
+}
+
+/// Filter `tools` according to `tool_choice` and validate requested tool names.
+pub fn resolve_tools_for_choice(
+    tools: Option<&[Value]>,
+    choice: &ToolChoice,
+) -> Result<Option<Vec<Value>>, String> {
+    match choice {
+        ToolChoice::None => Ok(None),
+        ToolChoice::Auto => Ok(tools.filter(|t| !t.is_empty()).map(|t| t.to_vec())),
+        ToolChoice::Required => {
+            let Some(ts) = tools.filter(|t| !t.is_empty()) else {
+                return Err("tool_choice='required' requires non-empty tools".into());
+            };
+            Ok(Some(ts.to_vec()))
+        }
+        ToolChoice::Function(target) => {
+            let Some(ts) = tools.filter(|t| !t.is_empty()) else {
+                return Err(format!("tool_choice requested '{target}' but no tools were provided"));
+            };
+            let mut matched = Vec::new();
+            for t in ts {
+                if t.get("type").and_then(Value::as_str) == Some("namespace") {
+                    let ns = t.get("name").and_then(Value::as_str).unwrap_or("");
+                    if let Some(members) = t.get("tools").and_then(Value::as_array) {
+                        for m in members {
+                            let f = m.get("function").unwrap_or(m);
+                            let mname = f.get("name").and_then(Value::as_str).unwrap_or("");
+                            let full = format!("{ns}.{mname}");
+                            if full == *target || mname == *target {
+                                let mut cloned = t.clone();
+                                if let Some(obj) = cloned.as_object_mut() {
+                                    obj.insert("tools".into(), Value::Array(vec![m.clone()]));
+                                }
+                                matched.push(cloned);
+                            }
+                        }
+                    }
+                } else {
+                    let f = t.get("function").unwrap_or(t);
+                    if f.get("name").and_then(Value::as_str) == Some(target.as_str()) {
+                        matched.push(t.clone());
+                    }
+                }
+            }
+            if matched.is_empty() {
+                return Err(format!("tool_choice requested unknown function '{target}'"));
+            }
+            Ok(Some(matched))
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ToolCall {
     pub id: String,
@@ -290,7 +426,7 @@ You can only invoke one tool call in a single message. To invoke multiple tools 
     out
 }
 
-fn render_valid_recipients(tools: Option<&[Value]>) -> String {
+fn render_valid_recipients(tools: Option<&[Value]>, tool_choice: &ToolChoice) -> String {
     let mut recipients: Vec<String> = vec!["\"self\"".into(), "\"commentary\"".into()];
     let mut out = String::from(
         "Use the appropriate recipient for each message:\n\n\
@@ -311,7 +447,11 @@ fn render_valid_recipients(tools: Option<&[Value]>) -> String {
                     let f = t.get("function").unwrap_or(t);
                     if let Some(n) = f.get("name").and_then(|v| v.as_str()) {
                         first_loose = Some(n.to_string());
-                        names.insert(format!("[func_name] (e.g., {n})"));
+                        if let Some(forced) = tool_choice.forced_name() {
+                            names.insert(forced.to_string());
+                        } else {
+                            names.insert(format!("[func_name] (e.g., {n})"));
+                        }
                     }
                 }
             }
@@ -322,10 +462,25 @@ fn render_valid_recipients(tools: Option<&[Value]>) -> String {
         }
     }
 
-    recipients.push("\"user\"".into());
-    out.push_str(
-        "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: ",
-    );
+    match tool_choice {
+        ToolChoice::Required => {
+            out.push_str(
+                "\nTool choice is required: you MUST invoke at least one available tool in this turn rather than replying directly to \"user\".\n\n# Valid recipients: ",
+            );
+        }
+        ToolChoice::Function(name) => {
+            out.push_str(&format!(
+                "\nTool choice is forced: you MUST invoke the function \"{}\" in this turn (do not reply directly to \"user\").\n\n# Valid recipients: ",
+                esc_header(name)
+            ));
+        }
+        ToolChoice::Auto | ToolChoice::None => {
+            recipients.push("\"user\"".into());
+            out.push_str(
+                "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: ",
+            );
+        }
+    }
     out.push_str(&recipients.join(", "));
     out.push('.');
     out
@@ -374,6 +529,23 @@ pub fn render_chat_prompt_with_tools(
     effort: ReasoningEffort,
     force_user_recipient: bool,
 ) -> String {
+    render_chat_prompt_with_tool_choice(
+        messages,
+        tools,
+        &ToolChoice::Auto,
+        effort,
+        force_user_recipient,
+    )
+}
+
+/// Render chat messages + optional `tools` + `tool_choice` using Muse Glimmer 1.5 template rules.
+pub fn render_chat_prompt_with_tool_choice(
+    messages: &[ChatMessage],
+    tools: Option<&[Value]>,
+    tool_choice: &ToolChoice,
+    effort: ReasoningEffort,
+    force_user_recipient: bool,
+) -> String {
     let has_tools = tools.map_or(false, |t| !t.is_empty());
     let mut out = String::with_capacity(4096);
     out.push_str("<|begin_of_text|>");
@@ -419,7 +591,7 @@ pub fn render_chat_prompt_with_tools(
     if !has_strength {
         sys_parts.push(format!("Reasoning strength: {}.", effort.strength()));
     }
-    sys_parts.push(render_valid_recipients(tools));
+    sys_parts.push(render_valid_recipients(tools, tool_choice));
 
     out.push_str("<|start|>system<|message|>");
     out.push_str(&sys_parts.join("\n\n"));
@@ -503,8 +675,16 @@ pub fn render_chat_prompt_with_tools(
         }
     }
 
-    if force_user_recipient && !has_tools {
-        out.push_str("<|start|>assistant to=user<|message|>");
+    if force_user_recipient {
+        if let Some(forced) = tool_choice.forced_name() {
+            out.push_str("<|start|>assistant to=");
+            out.push_str(&esc_header(forced));
+            out.push_str("<|message|>");
+        } else if !has_tools {
+            out.push_str("<|start|>assistant to=user<|message|>");
+        } else {
+            out.push_str("<|start|>assistant");
+        }
     } else {
         out.push_str("<|start|>assistant");
     }
@@ -742,18 +922,21 @@ impl StreamSegmentParser {
     }
 
     pub fn with_tool_schemas(force_user_recipient: bool, tool_schemas: ToolParamSchemas) -> Self {
+        Self::with_initial_recipient(force_user_recipient.then_some("user"), tool_schemas)
+    }
+
+    pub fn with_initial_recipient(
+        initial_recipient: Option<&str>,
+        tool_schemas: ToolParamSchemas,
+    ) -> Self {
         Self {
-            in_header: !force_user_recipient,
+            in_header: initial_recipient.is_none(),
             header_buf: String::new(),
-            current_recipient: if force_user_recipient {
-                "user".into()
-            } else {
-                String::new()
-            },
+            current_recipient: initial_recipient.unwrap_or("").to_string(),
             tool_buf: String::new(),
             tool_schemas,
             next_call_id: 1,
-            started_in_user: force_user_recipient,
+            started_in_user: initial_recipient == Some("user"),
         }
     }
 
