@@ -1843,29 +1843,23 @@ impl MgxEngine {
         match rs.w.kind {
             WeightKind::Nvfp4 => {
                 let bf16_ptr = if m <= 4 || quant_last_only { rs.s.x_bf16.ptr } else { 0u64 };
-                rs.gpu.launch(
-                    rs.k.tp2_reduce_postnorm_res_fused_nvfp4,
-                    (m as u32, 1, 1),
-                    256,
-                    0,
-                    &[
-                        Arg::P(h_ptr),
-                        Arg::P(rs.s.partial_h.ptr),
-                        Arg::P(peer_bf16),
-                        Arg::P(peer_qs),
-                        Arg::P(peer_sc),
-                        Arg::P(post_norm_ptr),
-                        Arg::P(next_pre_norm_ptr),
-                        Arg::P(rs.s.x_u8.ptr),
-                        Arg::P(rs.s.x_sf.ptr),
-                        Arg::P(bf16_ptr),
-                        Arg::I(h as i32),
-                        Arg::F(post_eps),
-                        Arg::F(next_eps),
-                        Arg::I(peer_mode),
-                        Arg::I(quant_last_only as i32),
-                    ],
-                )
+                postnorm::Nvfp4Postnorm {
+                    residual: h_ptr,
+                    local: rs.s.partial_h.ptr,
+                    peer_bf16,
+                    peer_qs,
+                    peer_sc,
+                    post_norm: post_norm_ptr,
+                    next_norm: next_pre_norm_ptr,
+                    x_u8: rs.s.x_u8.ptr,
+                    x_sf: rs.s.x_sf.ptr,
+                    y_bf16: bf16_ptr,
+                    width: h,
+                    post_eps,
+                    next_eps,
+                    peer_mode,
+                    quant_last_only,
+                }.launch(rs, m)
             }
             WeightKind::Gguf => rs.gpu.launch(
                 rs.k.tp2_reduce_postnorm_res_fused_bf16,

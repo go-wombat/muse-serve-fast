@@ -1,3 +1,4 @@
+mod abliteration;
 pub mod config;
 #[cfg(feature = "cuda")]
 pub mod dflash2;

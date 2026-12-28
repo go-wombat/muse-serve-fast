@@ -237,19 +237,23 @@ impl MgxEngine {
         };
         match wkind {
             WeightKind::Nvfp4 => {
-                rs.gpu.launch(
-                    rs.k.tp2_reduce_postnorm_res_fused_nvfp4,
-                    (eff_m as u32, 1, 1),
-                    256,
-                    0,
-                    &[
-                        Arg::P(eff_h_ptr), Arg::P(rs.s.partial_h.ptr), Arg::P(rs.s.partial_peer.ptr),
-                        Arg::P(0), Arg::P(0), Arg::P(lw.post_attn_norm.ptr), Arg::P(lw.pre_ffn_norm.ptr),
-                        Arg::P(rs.s.x_u8.ptr), Arg::P(rs.s.x_sf.ptr), Arg::P(0),
-                        Arg::I(h as i32), Arg::F(cfg.post_norm_eps), Arg::F(cfg.rms_norm_eps),
-                        Arg::I(3), Arg::I(0),
-                    ],
-                )?;
+                postnorm::Nvfp4Postnorm {
+                    residual: eff_h_ptr,
+                    local: rs.s.partial_h.ptr,
+                    peer_bf16: rs.s.partial_peer.ptr,
+                    peer_qs: 0,
+                    peer_sc: 0,
+                    post_norm: lw.post_attn_norm.ptr,
+                    next_norm: lw.pre_ffn_norm.ptr,
+                    x_u8: rs.s.x_u8.ptr,
+                    x_sf: rs.s.x_sf.ptr,
+                    y_bf16: 0,
+                    width: h,
+                    post_eps: cfg.post_norm_eps,
+                    next_eps: cfg.rms_norm_eps,
+                    peer_mode: 3,
+                    quant_last_only: false,
+                }.launch(rs, eff_m)?;
             }
             WeightKind::Gguf => {
                 rs.gpu.launch(
@@ -351,19 +355,23 @@ impl MgxEngine {
         match wkind {
             WeightKind::Nvfp4 => {
                 let bf16_ptr = if quant_last_only { rs.s.x_bf16.ptr } else { 0u64 };
-                rs.gpu.launch(
-                    rs.k.tp2_reduce_postnorm_res_fused_nvfp4,
-                    (eff_m as u32, 1, 1),
-                    256,
-                    0,
-                    &[
-                        Arg::P(eff_h_ptr), Arg::P(rs.s.partial_h.ptr), Arg::P(rs.s.partial_peer.ptr),
-                        Arg::P(0), Arg::P(0), Arg::P(lw.post_ffn_norm.ptr), Arg::P(next_norm_ptr),
-                        Arg::P(rs.s.x_u8.ptr), Arg::P(rs.s.x_sf.ptr), Arg::P(bf16_ptr),
-                        Arg::I(h as i32), Arg::F(cfg.post_norm_eps), Arg::F(cfg.rms_norm_eps),
-                        Arg::I(3), Arg::I(if eff_qlo { 1 } else { 0 }),
-                    ],
-                )
+                postnorm::Nvfp4Postnorm {
+                    residual: eff_h_ptr,
+                    local: rs.s.partial_h.ptr,
+                    peer_bf16: rs.s.partial_peer.ptr,
+                    peer_qs: 0,
+                    peer_sc: 0,
+                    post_norm: lw.post_ffn_norm.ptr,
+                    next_norm: next_norm_ptr,
+                    x_u8: rs.s.x_u8.ptr,
+                    x_sf: rs.s.x_sf.ptr,
+                    y_bf16: bf16_ptr,
+                    width: h,
+                    post_eps: cfg.post_norm_eps,
+                    next_eps: cfg.rms_norm_eps,
+                    peer_mode: 3,
+                    quant_last_only: eff_qlo,
+                }.launch(rs, eff_m)
             }
             WeightKind::Gguf => rs.gpu.launch(
                 rs.k.tp2_reduce_postnorm_res_fused_bf16,

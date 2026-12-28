@@ -10,6 +10,7 @@
 mod batch;
 mod kv;
 mod pp2;
+mod postnorm;
 mod profile;
 mod step;
 
@@ -240,6 +241,8 @@ struct RankState {
     kv: RankKv,
     pp_peer_kv: Option<RankKv>,
     s: RankScratch,
+    // Graphs retain this device pointer. Each GPU owns a copy for the engine lifetime.
+    abliteration: postnorm::Abliteration,
     attn_rx: Option<(Event, Event)>,
 }
 
@@ -280,6 +283,7 @@ pub struct MgxEngine {
 impl MgxEngine {
     pub fn load(mgx: &MgxFile, topology: Topology, max_ctx: usize) -> Result<Self> {
         let cfg: MuseGlimmerConfig = serde_json::from_value(mgx.header.config.clone())?;
+        let alpha = RuntimeConfig::global().target_alpha(false, cfg.hidden_size, cfg.num_hidden_layers)?;
         let embed = HostEmbedTable::from_mgx(mgx)?;
         let tp_size = match topology {
             Topology::Tp2 => 2,
@@ -325,7 +329,8 @@ impl MgxEngine {
                 (w.vram_bytes + kv_tot) as f64 / 1e9
             );
             let attn_rx = if tp_size == 2 { Some((gpu.event()?, gpu.event()?)) } else { None };
-            ranks.push(RankState { gpu, k, w, kv, pp_peer_kv, s, attn_rx });
+            let abliteration = postnorm::Abliteration::new(&gpu, alpha)?;
+            ranks.push(RankState { gpu, k, w, kv, pp_peer_kv, s, attn_rx, abliteration });
         }
 
         ranks[0].gpu.bind();
@@ -361,6 +366,9 @@ impl MgxEngine {
     /// Load native Blackwell `sm_120a` W4A4 NVFP4 `Muse-Glimmer-1.5-30B-NVFP4.gguf` (TP=2 + PP=2)!
     pub fn load_gguf(gf: &GgufFile, topology: Topology, max_ctx: usize) -> Result<Self> {
         let cfg = gf.muse_config()?;
+        let alpha = RuntimeConfig::global().target_alpha(
+            gf.is_nvfp4_model(), cfg.hidden_size, cfg.num_hidden_layers,
+        )?;
         let embed = HostEmbedTable::from_gguf(gf)?;
         let tp_size = match topology {
             Topology::Tp2 => 2,
@@ -417,7 +425,8 @@ impl MgxEngine {
                 (w.vram_bytes + kv_tot) as f64 / 1e9
             );
             let attn_rx = if tp_size == 2 { Some((gpu.event()?, gpu.event()?)) } else { None };
-            ranks.push(RankState { gpu, k, w, kv, pp_peer_kv, s, attn_rx });
+            let abliteration = postnorm::Abliteration::new(&gpu, alpha)?;
+            ranks.push(RankState { gpu, k, w, kv, pp_peer_kv, s, attn_rx, abliteration });
         }
 
         ranks[0].gpu.bind();

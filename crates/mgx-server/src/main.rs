@@ -25,6 +25,10 @@ use tokenizers::{DecodeOptions, EncodeOptions, Tokenizer};
 #[derive(Parser)]
 #[command(name = "mgx", about = "Native Rust + CUDA SM86 / Metal 4.1 NAX engine for Muse-Glimmer-1.5-30B")]
 struct Cli {
+    /// NVFP4 target projection strength (0 off, 1.22 experimental). Overrides MGX_ABLITERATION_ALPHA.
+    #[cfg(feature = "cuda")]
+    #[arg(long, global = true, value_name = "ALPHA")]
+    abliteration_alpha: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -1021,5 +1025,9 @@ fn run(_cli: Cli) -> Result<()> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    #[cfg(feature = "cuda")]
+    if let Some(alpha) = cli.abliteration_alpha.as_deref() {
+        mgx_server::backend::RuntimeConfig::set_abliteration_alpha(alpha)?;
+    }
     run(cli)
 }

@@ -208,6 +208,7 @@ OpenAI endpoints also accept the `/openai/v1` prefix and include permissive CORS
 
 | Flag | Default | What it does |
 | --- | --- | --- |
+| `--abliteration-alpha ALPHA` | `0` | Experimental CUDA NVFP4 target projection. CLI overrides `MGX_ABLITERATION_ALPHA`. |
 | `--model PATH` | required | Target model weights (NVFP4 GGUF, INT4 `.mgx`, or GGML GGUF). |
 | `--draft PATH` | none | DFlash-2 speculative drafter (`.gguf` or `.mgx`). |
 | `--vision PATH` | none | ViT-G/14 vision projector (`mmproj-*.gguf` or `.mgx`). |
@@ -223,6 +224,7 @@ All CUDA runtime flags are parsed once on startup in [`RuntimeConfig`](crates/mg
 
 | Variable | Default | Effect |
 | --- | --- | --- |
+| `MGX_ABLITERATION_ALPHA` | `0` | Set to `1.22` for the [NVFP4 experiment](experiments/nvfp4-abliteration/README.md). Restart the process to change it. |
 | `MGX_PP2_PREFILL` | `0` *(compose)* / `1` *(bin)* | `0` frees 7.2 GiB VRAM with 0% decode loss; `1` enables dual-resident PP=2 prefill. |
 | `MGX_VISION_HOST` | `1` | Streams 50L ViT-G/14 layers from host RAM (`124 MB` permanent VRAM); `0` keeps weights on GPU. |
 | `MGX_VISION_GPU` | auto | GPU ordinal for the vision tower (`0` default when RAM-streaming; `1` when GPU-resident). |
@@ -232,6 +234,10 @@ All CUDA runtime flags are parsed once on startup in [`RuntimeConfig`](crates/mg
 | `MGX_DF_SELECTOR_HOST` | `1` | Pins DFlash-2 selector tables in zero-copy host RAM (`-207 MB` GPU 0 VRAM). |
 | `MGX_WIDE64` | auto | Auto-on for exact `ZE` (2-step chained DFlash-2 + Verify-32/64), auto-off for `MZE`. |
 | `RAYON_NUM_THREADS` | host CPUs | CPU threads for pure-Rust BPE tokenization, suffix automaton, and JSON grammar. |
+
+### Optional NVFP4 runtime abliteration
+
+After rebuilding the CUDA image, use `MGX_ABLITERATION_ALPHA=1.22 docker compose up -d --force-recreate` to enable it. Use `0` to disable it. The server projects attention and FFN outputs before post-RMSNorm. All requests in a process share the setting. The GGUFs stay read-only. This can change refusal behavior and general quality. See the [experiment protocol and runner](experiments/nvfp4-abliteration/README.md) before deploying.
 
 ## How it works
 

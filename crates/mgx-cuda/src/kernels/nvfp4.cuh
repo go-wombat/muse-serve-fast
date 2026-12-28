@@ -307,7 +307,9 @@ extern "C" __global__ void tp2_reduce_postnorm_res_fused_nvfp4(
     float post_eps,
     float next_eps,
     int peer_mode,
-    int quant_last_only
+    int quant_last_only,
+    const float* __restrict__ direction,
+    float alpha
 ) {
     int t = blockIdx.x;
     uint16_t* res_row = residual + (size_t)t * H;
@@ -437,6 +439,36 @@ extern "C" __global__ void tp2_reduce_postnorm_res_fused_nvfp4(
             }
             sv4[v * 2] = *reinterpret_cast<const uint4*>(o0);
             sv4[v * 2 + 1] = *reinterpret_cast<const uint4*>(o1);
+        }
+    }
+
+    // One block per token. All peer formats have now produced the full BF16
+    // output of o_proj or down_proj. Project it ONCE, before post-RMSNorm,
+    // leaving the residual and the peer exchange buffers untouched.
+    if (direction != nullptr) {
+        __shared__ float correction;
+        __syncthreads(); // peer decoders write different tiles than the loop below
+        float dot = 0.0f;
+        for (int i = threadIdx.x; i < H; i += 256) {
+            dot = __fmaf_rn(bf16_to_f32(s_v[i]), direction[i], dot);
+        }
+        dot = warp_sum(dot);
+        if (lane == 0) smem[wid] = dot;
+        __syncthreads();
+        if (wid == 0) {
+            float sum = warp_sum(lane < 8 ? smem[lane] : 0.0f);
+            if (lane == 0) correction = -alpha * sum;
+        }
+        __syncthreads();
+
+        // RMS must use the corrected, rounded row. Its block reduction below
+        // synchronizes the writes to s_v before the vectorized residual pass.
+        ss = 0.0f;
+        for (int i = threadIdx.x; i < H; i += 256) {
+            uint16_t y = f32_to_bf16(__fmaf_rn(correction, direction[i], bf16_to_f32(s_v[i])));
+            s_v[i] = y;
+            float v = bf16_to_f32(y);
+            ss = __fmaf_rn(v, v, ss);
         }
     }
 

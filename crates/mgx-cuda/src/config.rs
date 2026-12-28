@@ -5,8 +5,12 @@
 
 use std::sync::OnceLock;
 
+static CONFIG: OnceLock<RuntimeConfig> = OnceLock::new();
+
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
+    /// Rank-one target activation edit. Resolve errors only when loading the target.
+    abliteration_alpha: Result<f32, &'static str>,
     /// Dual-resident PP=2 prefill mirror (`MGX_PP2_PREFILL`, default `true`).
     pub pp2_prefill: bool,
     /// PP=2 micro-batch size (`MGX_PP2_MB`: 64 | 128 | 256, default `128`).
@@ -69,6 +73,11 @@ impl RuntimeConfig {
             .filter(|&v| v == 64 || v == 128 || v == 256)
             .unwrap_or(128);
         Self {
+            abliteration_alpha: match std::env::var("MGX_ABLITERATION_ALPHA") {
+                Ok(value) => crate::abliteration::parse_alpha(&value),
+                Err(std::env::VarError::NotPresent) => Ok(0.0),
+                Err(_) => Err("invalid MGX_ABLITERATION_ALPHA"),
+            },
             pp2_prefill: env_ne_zero("MGX_PP2_PREFILL"),
             pp2_mb,
             q2_head_nvfp4: env_ne_zero("MGX_Q2_HEAD"),
@@ -97,8 +106,24 @@ impl RuntimeConfig {
 
     #[inline]
     pub fn global() -> &'static Self {
-        static CFG: OnceLock<RuntimeConfig> = OnceLock::new();
-        CFG.get_or_init(Self::from_env)
+        CONFIG.get_or_init(Self::from_env)
+    }
+
+    /// Apply a CLI override before any model, worker or CUDA graph exists.
+    pub fn set_abliteration_alpha(value: &str) -> anyhow::Result<()> {
+        let alpha = crate::abliteration::parse_alpha(value).map_err(anyhow::Error::msg)?;
+        let config = Self {
+            abliteration_alpha: Ok(alpha),
+            ..Self::from_env()
+        };
+        CONFIG.set(config).map_err(|_| anyhow::anyhow!("CUDA runtime already configured"))
+    }
+
+    /// Validate before allocating device weights or capturing any graphs.
+    pub fn target_alpha(&self, nvfp4: bool, width: usize, layers: usize) -> anyhow::Result<f32> {
+        let alpha = self.abliteration_alpha.map_err(anyhow::Error::msg)?;
+        crate::abliteration::validate(alpha, nvfp4, width, layers)?;
+        Ok(alpha)
     }
 
     /// Resolve continuous-batching slot count (`1..=4`) for NVFP4 target / DFlash-2.

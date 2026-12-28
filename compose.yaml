@@ -22,6 +22,8 @@ services:
       - ${MODELS_DIR:-./models}/muse-gsq-rco:/models/iq3:ro
     environment:
       HOME: /tmp
+      # Optional NVFP4 target edit. Change only between process starts.
+      MGX_ABLITERATION_ALPHA: ${MGX_ABLITERATION_ALPHA:-0}
       RAYON_NUM_THREADS: ${RAYON_NUM_THREADS:-10}
       # MGX_PP2_PREFILL=0 (default): ~17.6 GiB Muse VRAM (-7.22 GiB!), 0% decode loss, 3,191 tok/s prefill, 736-764 tok/s B=4
       # MGX_PP2_PREFILL=1: ~25.0 GiB Muse VRAM, 3,980-4,150 tok/s cold prefill
